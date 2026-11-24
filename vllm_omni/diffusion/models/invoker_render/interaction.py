@@ -12,15 +12,16 @@ from .proxy import PROXY_MODALITY, ProxyPacket, ProxySequence
 
 
 class ProxyQueue:
-    def __init__(self, size: tuple[int, int]) -> None:
+    def __init__(self, size: tuple[int, int], *, paired_packets: bool = False) -> None:
         self.size = size
+        self.paired_packets = paired_packets
         self.sequence = ProxySequence()
         self.pending: deque[ProxyPacket] = deque()
 
     def packet(self, payload: InteractionPayload) -> ProxyPacket:
         if not isinstance(payload, Mapping):
             raise ValueError("Invoker-Render proxy packet must be an object")
-        return ProxyPacket.parse(payload, payload.get("rgb"), size=self.size)
+        return ProxyPacket.parse(payload, payload.get("rgb"), size=self.size, paired_packets=self.paired_packets)
 
     def append(self, packet: ProxyPacket) -> None:
         self.sequence.append(packet)

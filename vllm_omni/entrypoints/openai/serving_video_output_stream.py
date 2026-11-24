@@ -50,7 +50,13 @@ from pydantic import ValidationError
 from vllm.logger import init_logger
 
 from vllm_omni.diffusion.models.invoker_render.assets import FPS, PACKET_FRAMES, TAIL_FRAMES
-from vllm_omni.diffusion.models.invoker_render.proxy import BOOTSTRAP_KEY, PROXY_FRAME_LIMIT, PROXY_MODALITY
+from vllm_omni.diffusion.models.invoker_render.proxy import (
+    BOOTSTRAP_KEY,
+    PAIRED_PACKET_FRAMES,
+    PAIRED_PACKETS_KEY,
+    PROXY_FRAME_LIMIT,
+    PROXY_MODALITY,
+)
 from vllm_omni.entrypoints.async_omni import AsyncOmni
 from vllm_omni.entrypoints.async_omni_base import ABORT_TIMEOUT_S
 from vllm_omni.entrypoints.openai.errors import InvalidInputReferenceError
@@ -196,8 +202,13 @@ class OmniStreamingVideoOutputHandler:
                 return
             request, output_format = start
             pacing = request.streaming_pacing
-            proxy = ProxyIngress(self._proxy_size) if self._proxy_size is not None else None
-            if proxy is not None:
+            proxy = None
+            if self._proxy_size is not None:
+                paired_packets = (request.extra_params or {}).get(PAIRED_PACKETS_KEY, False)
+                if type(paired_packets) is not bool:
+                    await self._send_error(websocket, f"{PAIRED_PACKETS_KEY} must be a boolean")
+                    return
+                proxy = ProxyIngress(self._proxy_size, paired_packets=paired_packets)
                 video_params = request.resolve_video_params()
                 if request.streaming_buffer_seconds is not None or video_params.num_frames is not None:
                     await self._send_error(websocket, "Proxy sessions use source-driven pacing and finish at EOS")
@@ -235,6 +246,11 @@ class OmniStreamingVideoOutputHandler:
                                     "packet_frames": PACKET_FRAMES,
                                     "tail_frames": TAIL_FRAMES,
                                     "credit_frames": PROXY_FRAME_LIMIT,
+                                    **(
+                                        {"continuation_packet_frames": PAIRED_PACKET_FRAMES}
+                                        if proxy.paired_packets
+                                        else {}
+                                    ),
                                 }
                             }
                             if proxy is not None
@@ -1187,6 +1203,7 @@ class OmniStreamingVideoOutputHandler:
         if not lora_requests:
             return
 
+        assert lora_scales is not None
         gen_params.lora_request = lora_requests
         gen_params.lora_scale = lora_scales
 

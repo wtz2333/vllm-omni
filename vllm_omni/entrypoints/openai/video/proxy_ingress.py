@@ -7,15 +7,16 @@ from vllm_omni.diffusion.models.invoker_render.proxy import ProxyPacket, ProxySe
 
 
 class ProxyIngress:
-    def __init__(self, size: tuple[int, int]) -> None:
+    def __init__(self, size: tuple[int, int], *, paired_packets: bool = False) -> None:
         self.size = size
+        self.paired_packets = paired_packets
         self.sequence = ProxySequence()
         self.initial: list[dict] = []
         self.bootstrap_ready = asyncio.Event()
         self.engine_ready = asyncio.Event()
 
     def receive(self, header: dict, rgb: bytes) -> ProxyPacket | None:
-        packet = ProxyPacket.parse(header, rgb, size=self.size)
+        packet = ProxyPacket.parse(header, rgb, size=self.size, paired_packets=self.paired_packets)
         self.sequence.append(packet)
         if packet.input_seq < 2:
             self.initial.append(packet.event())

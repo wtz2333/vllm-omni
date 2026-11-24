@@ -11,6 +11,8 @@ from .assets import PACKET_FRAMES, TAIL_FRAMES
 
 PROXY_MODALITY = "invoker_proxy"
 BOOTSTRAP_KEY = "invoker_render_bootstrap"
+PAIRED_PACKETS_KEY = "invoker_render_paired_packets"
+PAIRED_PACKET_FRAMES = (5, 8, 5, 8, 8)
 PROXY_FRAME_LIMIT = 3 * PACKET_FRAMES + TAIL_FRAMES
 
 
@@ -24,14 +26,19 @@ class ProxyPacket:
 
     @property
     def frame_count(self) -> int:
-        return TAIL_FRAMES if self.eos else PACKET_FRAMES
+        return len(self.capture_ms)
 
     @classmethod
-    def parse(cls, header: Mapping, rgb: object, *, size: tuple[int, int]) -> "ProxyPacket":
+    def parse(
+        cls, header: Mapping, rgb: object, *, size: tuple[int, int], paired_packets: bool = False
+    ) -> "ProxyPacket":
         seq, start, eos = header.get("input_seq"), header.get("frame_start"), header.get("eos")
         if type(seq) is not int or seq < 0 or type(start) is not int or start < 0 or type(eos) is not bool:
             raise ValueError("Proxy input_seq and frame_start must be nonnegative integers and eos must be boolean")
-        count = TAIL_FRAMES if eos else PACKET_FRAMES
+        if paired_packets and seq >= 2:
+            count = PAIRED_PACKET_FRAMES[(seq - 2) % len(PAIRED_PACKET_FRAMES)]
+        else:
+            count = TAIL_FRAMES if eos else PACKET_FRAMES
         if type(header.get("num_frames")) is not int or header["num_frames"] != count:
             raise ValueError(f"Proxy packet requires {count} frames")
         timestamps = header.get("capture_ms")

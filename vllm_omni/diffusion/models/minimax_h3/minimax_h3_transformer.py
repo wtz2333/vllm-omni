@@ -810,6 +810,13 @@ class MiniMaxH3DiTModel(nn.Module):
         )
         if type(enabled) is not bool:
             raise ValueError("minimax_h3_adaln_cache must be a boolean")
+        self._adaln_batch_votes = (
+            cache_config.get("minimax_h3_adaln_batch_votes", False)
+            if isinstance(cache_config, Mapping)
+            else getattr(cache_config, "minimax_h3_adaln_batch_votes", False)
+        )
+        if type(self._adaln_batch_votes) is not bool:
+            raise ValueError("minimax_h3_adaln_batch_votes must be a boolean")
         offload = resolve_offload(od_config)
         conflicting_offload = (
             offload.strategy is not OffloadStrategy.NONE and offload.offloads(DIT_COMPONENT)
@@ -1605,6 +1612,14 @@ class MiniMaxH3DiTModel(nn.Module):
             )
         if getattr(self, "adaln_cache", None) is not None:
             self.adaln_cache.prepare(t_emb)
+            if getattr(self, "_adaln_batch_votes", False) and not torch.compiler.is_compiling():
+                adaln_projections = [block.adaln_proj for block in self.blocks]
+                adaln_projections.append(self.final_layer.adaln_proj)
+                self.adaln_cache.prepare_tp_projection_votes(
+                    t_emb,
+                    [(proj._cache_name, proj.linear) for proj in adaln_projections],
+                    allowed=not self.adaln_cache._has_forward_hooks(self),
+                )
 
         for block_index, block in enumerate(self.blocks):
             hidden = block(
