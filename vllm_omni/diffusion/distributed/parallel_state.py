@@ -30,6 +30,7 @@ If you only need to use the distributed environment without model parallelism,
 """
 
 import inspect
+import os
 import sys
 from math import prod
 
@@ -1050,6 +1051,10 @@ def _initialize_model_parallel(
     assert vllm_parallel_state._TP is None, "Tensor parallel group is already initialized"
     tp_group_ranks = get_rank_groups("tp")
     if use_moe_parallel_mapping or (tensor_parallel_size > 1 and current_omni_platform.is_cuda() and backend == "nccl"):
+        if not use_moe_parallel_mapping:
+            # Avoid lazy multi-minute FlashInfer MNNVL JIT compilation during the first streaming request;
+            # CustomAllreduce, SymmMem multimem, and PyNccl remain enabled with zero JIT startup cost.
+            os.environ.setdefault("VLLM_ALLREDUCE_USE_FLASHINFER", "0")
         vllm_parallel_state._TP = init_vllm_model_parallel_group(
             group_ranks=tp_group_ranks,
             local_rank=get_world_group().local_rank,
