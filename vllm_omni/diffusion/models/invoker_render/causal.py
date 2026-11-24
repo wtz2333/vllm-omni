@@ -8,6 +8,7 @@ from dataclasses import dataclass
 
 import torch
 
+from vllm_omni.diffusion.distributed.comm import all_to_all_5D
 from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import MiniMaxH3DiTModel
 from vllm_omni.diffusion.models.minimax_h3.packed_sequence import _axis_from_sqrt_area, _video_t_grid, _video_t_span
 from vllm_omni.diffusion.models.minimax_h3.packed_tokens import (
@@ -15,6 +16,7 @@ from vllm_omni.diffusion.models.minimax_h3.packed_tokens import (
     minimax_h3_unpatchify_video_tokens,
 )
 from vllm_omni.diffusion.models.taomate_h3.attention import (
+    _STREAM_CONTEXT,
     StreamContext,
     StreamMode,
     TaoMateH3StreamingAttention,
@@ -32,6 +34,42 @@ class _CausalContext(StreamContext):
 
 
 class InvokerRenderAttention(TaoMateH3StreamingAttention):
+    def can_stage_kv_only(self) -> bool:
+        context = _STREAM_CONTEXT.get()
+        return (
+            isinstance(context, _CausalContext)
+            and context.mode is StreamMode.CLEAN_COMMIT
+            and context.proxy_tokens == 0
+            and context.media_span is not None
+            and self.layer_name is not None
+            and self.layer_index is not None
+            and self.vdn is None
+            and self.to_gate_compress is None
+        )
+
+    @torch.compiler.disable
+    def stage_kv_only(self, x: torch.Tensor, *, rope_table: torch.Tensor | None) -> None:
+        context = _STREAM_CONTEXT.get()
+        if not isinstance(context, _CausalContext) or context.media_span is None or self.layer_index is None:
+            raise RuntimeError("Invalid Invoker-Render KV staging context")
+        if rope_table is None:
+            raise ValueError("Invoker-Render streaming attention requires the phase RoPE table")
+        _, k, v, _, _ = self._project_qkv(x, rope_table)
+        if self.ulysses_world_size > 1:
+            stacked = all_to_all_5D(
+                torch.stack((k, v), dim=1).unsqueeze(0),
+                scatter_idx=3,
+                gather_idx=1,
+                group=self.ulysses_group,
+            )
+            k, v = stacked[0].unbind(1)
+        if k.shape[0] != context.seq_len:
+            raise RuntimeError("Invalid Invoker-Render packed attention context")
+        _, used = context.media_span
+        context.cache.assemble(self.layer_index, k[used:used], v[used:used], k[:used], v[:used])
+        context.cache.stage(self.layer_index)
+
+    @torch.compiler.disable
     def _streaming_attention(self, q, k, v, context: _CausalContext):
         if q.shape[0] != context.seq_len or context.media_span is None or self.layer_index is None:
             raise RuntimeError("Invalid Invoker-Render packed attention context")
@@ -43,18 +81,21 @@ class InvokerRenderAttention(TaoMateH3StreamingAttention):
         )
         if not context.read_history:
             keys, values = keys[-used:], values[-used:]
-        output = torch.zeros_like(q)
         # Q/K/V are already sharded by head by the streaming attention path.
         metadata = self.attention._with_kv_cache_dtype(None)
-        if proxy_tokens:
-            # Proxy queries attend to history and the current proxy rows.
-            proxy_key_end = keys.shape[0] - (used - proxy_tokens)
-            output[:proxy_tokens] = self.attention._run_local_attention(
-                q[None, :proxy_tokens], keys[None, :proxy_key_end], values[None, :proxy_key_end], metadata
+        if proxy_tokens == 0 and used == q.shape[0]:
+            output = self.attention._run_local_attention(q[None], keys[None], values[None], metadata)[0]
+        else:
+            output = torch.zeros_like(q)
+            if proxy_tokens:
+                # Proxy queries attend to history and the current proxy rows.
+                proxy_key_end = keys.shape[0] - (used - proxy_tokens)
+                output[:proxy_tokens] = self.attention._run_local_attention(
+                    q[None, :proxy_tokens], keys[None, :proxy_key_end], values[None, :proxy_key_end], metadata
+                )[0]
+            output[proxy_tokens:used] = self.attention._run_local_attention(
+                q[None, proxy_tokens:used], keys[None], values[None], metadata
             )[0]
-        output[proxy_tokens:used] = self.attention._run_local_attention(
-            q[None, proxy_tokens:used], keys[None], values[None], metadata
-        )[0]
         if context.mode is StreamMode.CLEAN_COMMIT:
             context.cache.stage(self.layer_index)
         return output
@@ -114,6 +155,7 @@ class CausalSession:
         )
         sigmas = torch.arange(1, 0, -0.25, dtype=torch.float64, device=self.device)
         self.sigmas = torch.cat((12 * sigmas / (1 + 11 * sigmas), sigmas.new_zeros(1)))
+        self._context_time = torch.tensor(0.999, dtype=torch.float32, device=self.device)
         height, width = image.shape[-2:]
         area = (height * width) ** 0.5
         self.spatial = torch.stack(
@@ -125,6 +167,16 @@ class CausalSession:
         self.handles: list[tuple[int | None, SegmentHandle]] = []
         self.shift = 0.0
         self.source_clip = 0
+        self._rope_cache: tuple[tuple[object, ...], torch.Tensor, torch.Tensor] | None = None
+
+    @property
+    def sigmas(self) -> torch.Tensor:
+        return self._sigmas
+
+    @sigmas.setter
+    def sigmas(self, value: torch.Tensor) -> None:
+        self._sigmas = value
+        self._sigmas_cpu = tuple(float(item) for item in value.tolist())
 
     def append(self, proxy: torch.Tensor, *, eos: bool, paired_packet: bool = False) -> tuple[Window, ...]:
         expected = 2 if eos or paired_packet else 5
@@ -186,6 +238,7 @@ class CausalSession:
             proxies=window.start == 0 or fuse_proxy,
             latents=latents,
             sigma=self.sigmas[step],
+            sigma_float=self._sigmas_cpu[step],
             commit=fuse_proxy,
             fuse_proxy=fuse_proxy,
         )
@@ -221,29 +274,35 @@ class CausalSession:
         retain_start: int | None = None,
         latents: torch.Tensor | None = None,
         sigma: torch.Tensor | None = None,
+        sigma_float: float | None = None,
         fuse_proxy: bool = False,
     ) -> torch.Tensor:
-        rows, tags, times, rope = [], [], [], []
+        rows, tags, rope = [], [], []
         image_rows, text_rows, output_rows = [], [], []
+        target_spans: list[tuple[int, int]] = []
+        has_context_time = False
         segments: list[tuple[int | None, int]] = []
         text_len = len(self.features)
         cursor = 0
+        target_time = None if sigma is None else (1.0 - sigma.float())
+        context_time = self._context_time
 
         def indices(count: int) -> torch.Tensor:
             return torch.arange(cursor, cursor + count, device=self.device)
 
         def add(value: torch.Tensor, noise: torch.Tensor, position: int, origin: float, *, target: bool = False):
-            nonlocal cursor
+            nonlocal cursor, has_context_time
             value = minimax_h3_patchify_video_latent(value[None], patch_size=(1, 2, 2)).to(torch.bfloat16)
             count = value.shape[0]
-            time = 1.0 - sigma.float() if target else value.new_tensor(0.999, dtype=torch.float32)
             if target:
+                assert target_time is not None
                 rows.append(value.float())
                 output_rows.append(indices(count))
+                target_spans.append((cursor, cursor + count))
             else:
+                has_context_time = True
                 epsilon = minimax_h3_patchify_video_latent(noise[None], patch_size=(1, 2, 2)).to(torch.bfloat16)
-                rows.append(time.expand(count, 1) * value + (1 - time.expand(count, 1)) * epsilon)
-            times.append(time.expand(count))
+                rows.append(context_time.expand(count, 1) * value + (1 - context_time.expand(count, 1)) * epsilon)
             tags.append(torch.zeros(count, dtype=torch.long, device=self.device))
             time_pos = origin + position // 5 * _video_t_span(5) + _video_t_grid(5, 0.0)[position % 5]
             rope.append(torch.cat((self.spatial.new_full((count, 1), time_pos), self.spatial), dim=1))
@@ -251,8 +310,8 @@ class CausalSession:
             cursor += count
 
         if static:
+            has_context_time = True
             rows.append(torch.zeros(text_len, self.image.shape[0] * 4, device=self.device))
-            times.append(torch.full((text_len,), 0.999, device=self.device))
             tags.append(self.tags)
             text_rows.append(indices(text_len))
             pos = torch.zeros(text_len, 3, dtype=torch.float64)
@@ -282,14 +341,37 @@ class CausalSession:
         used = cursor
         padding = self.ulysses - used % self.ulysses if self.ulysses > 1 else 0
         if padding:
+            has_context_time = True
             rows.append(rows[0].new_zeros(padding, rows[0].shape[-1]))
-            times.append(torch.full((padding,), 0.999, device=self.device))
             tags.append(torch.full((padding,), -1, device=self.device, dtype=torch.long))
             rope.append(torch.zeros(padding, 3, dtype=torch.float64))
+        total_len = used + padding
         empty = torch.empty(0, device=self.device, dtype=torch.long)
         image_ids = torch.cat(image_rows) if image_rows else empty
         outputs = torch.cat(output_rows) if output_rows else empty
-        unique, inverse = torch.unique(torch.cat(times), return_inverse=True)
+        if not target_spans:
+            unique = context_time.reshape(1)
+            inverse = torch.zeros(total_len, dtype=torch.long, device=self.device)
+        elif not has_context_time:
+            assert target_time is not None
+            unique = target_time.reshape(1)
+            inverse = torch.zeros(total_len, dtype=torch.long, device=self.device)
+        else:
+            assert target_time is not None
+            t_val = (1.0 - sigma_float) if sigma_float is not None else float(target_time.item())
+            if abs(t_val - 0.999) < 1e-7:
+                unique = context_time.reshape(1)
+                inverse = torch.zeros(total_len, dtype=torch.long, device=self.device)
+            elif t_val < 0.999:
+                unique = torch.stack((target_time, context_time))
+                inverse = torch.ones(total_len, dtype=torch.long, device=self.device)
+                for start_row, stop_row in target_spans:
+                    inverse[start_row:stop_row] = 0
+            else:
+                unique = torch.stack((context_time, target_time))
+                inverse = torch.zeros(total_len, dtype=torch.long, device=self.device)
+                for start_row, stop_row in target_spans:
+                    inverse[start_row:stop_row] = 1
         offsets = (0, used, used + padding) if padding else (0, used)
         staged_tokens = proxy_tokens or used
         cache.prepare_layer_views(staged_tokens, used - staged_tokens)
@@ -304,33 +386,50 @@ class CausalSession:
             read_history=not prefix,
             proxy_tokens=proxy_tokens,
         )
+        rope_key = (
+            positions,
+            static,
+            self.shift if static else 0.0,
+            bool(proxies and video and not fuse_proxy),
+            fuse_proxy,
+            padding,
+        )
+        rope_table: torch.Tensor | None = None
+        if self._rope_cache is not None and self._rope_cache[0] == rope_key:
+            img_position_ids, rope_table = self._rope_cache[1], self._rope_cache[2]
+        else:
+            img_position_ids = torch.cat(rope)[None].to(self.device)
+            if isinstance(self.model, MiniMaxH3DiTModel):
+                rope_table = self.model.prepare_rope_table(img_position_ids, seq_len=total_len)
+                self._rope_cache = (rope_key, img_position_ids, rope_table)
+        model_kwargs = {
+            "x": torch.cat(rows)[None],
+            "audio_x": rows[0].new_zeros(1, used + padding, self.model.arch.audio_latents_dim),
+            "img_position_ids": img_position_ids,
+            "unique_timesteps": unique,
+            "inverse_indices": inverse,
+            "token_tags": torch.cat(tags),
+            "prompt_embeds": self.features if static else self.features[:0],
+            "img_pos_info": {"position_ids": image_ids},
+            "text_pos_info": {"position_ids": text_rows[0] if text_rows else empty},
+            "audio_pos_info": {"position_ids": empty},
+            "img_pos_for_infer_output_info": {"position_ids": outputs},
+            "update_mask": torch.ones(outputs.numel(), dtype=torch.bool, device=self.device),
+            "packed_seq_params": {
+                "cu_seqlens_q": torch.tensor(offsets, dtype=torch.int32, device=self.device),
+                "cu_seqlens_q_host": offsets,
+                "max_seqlen_q": used,
+            },
+            "refiner_packed_seq_params": {
+                "cu_seqlens_q": torch.tensor((0, text_len if static else 0), dtype=torch.int32, device=self.device),
+                "max_seqlen_q": text_len if static else 0,
+            },
+        }
+        if rope_table is not None:
+            model_kwargs["rope_table"] = rope_table
         try:
             with stream_context(context):
-                logits, _ = self.model(
-                    x=torch.cat(rows)[None],
-                    audio_x=rows[0].new_zeros(1, used + padding, self.model.arch.audio_latents_dim),
-                    img_position_ids=torch.cat(rope)[None].to(self.device),
-                    unique_timesteps=unique,
-                    inverse_indices=inverse,
-                    token_tags=torch.cat(tags),
-                    prompt_embeds=self.features if static else self.features[:0],
-                    img_pos_info={"position_ids": image_ids},
-                    text_pos_info={"position_ids": text_rows[0] if text_rows else empty},
-                    audio_pos_info={"position_ids": empty},
-                    img_pos_for_infer_output_info={"position_ids": outputs},
-                    update_mask=torch.ones(outputs.numel(), dtype=torch.bool, device=self.device),
-                    packed_seq_params={
-                        "cu_seqlens_q": torch.tensor(offsets, dtype=torch.int32, device=self.device),
-                        "cu_seqlens_q_host": offsets,
-                        "max_seqlen_q": used,
-                    },
-                    refiner_packed_seq_params={
-                        "cu_seqlens_q": torch.tensor(
-                            (0, text_len if static else 0), dtype=torch.int32, device=self.device
-                        ),
-                        "max_seqlen_q": text_len if static else 0,
-                    },
-                )
+                logits, _ = self.model(**model_kwargs)
             if commit:
                 new = [(index, handle) for (index, _), handle in zip(segments, pending, strict=True)]
                 if prefix:

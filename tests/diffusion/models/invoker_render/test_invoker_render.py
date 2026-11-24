@@ -146,15 +146,15 @@ def test_tae_encoder_preserves_packet_and_eos_latent_counts(tmp_path):
     pipeline.assets = Mock(proxy_resize=None)
     pipeline.proxy_encoder = encoder
     source = np.random.default_rng(42).integers(0, 256, size=(34, 16, 32, 3), dtype=np.uint8)
-    session = Mock(proxy_prefix=None)
+    session = Mock(tae_state=None)
     batches = np.split(source, [5, 13, 18, 26])
     paired = torch.cat([pipeline._encode_paired_proxy(session, part) for part in batches], dim=1)
+    assert session.tae_state is not None and session.tae_state.block_frames == 0
     full_clips = torch.cat(
         [encoder(invoker_pipeline.prepare_rgb(part, pipeline.device, None), eos=False) for part in np.split(source, 2)],
         dim=1,
     )
     torch.testing.assert_close(paired, full_clips, rtol=0, atol=0)
-    assert session.proxy_prefix is None
     with pytest.raises(ValueError, match="expects 17 frames"):
         encoder(tail, eos=False)
     del checkpoint["encoder.0.weight"]
@@ -417,6 +417,60 @@ def test_fused_first_denoise_publishes_proxy_rows_once():
     torch.testing.assert_close(model.call_args.kwargs["img_pos_for_infer_output_info"]["position_ids"], torch.arange(5))
 
 
+def test_static_timesteps_avoid_torch_unique(monkeypatch):
+    def forward(**kwargs):
+        target_rows = kwargs["img_pos_for_infer_output_info"]["position_ids"]
+        return torch.zeros(len(target_rows), 4), None
+
+    model = Mock(side_effect=forward)
+    model.arch.audio_latents_dim = 1
+    session = CausalSession(
+        model,
+        features=torch.zeros(2, 1),
+        tags=torch.ones(2, dtype=torch.long),
+        image=torch.zeros(1, 1, 2, 2),
+        seed=42,
+        ulysses=1,
+        fuse_proxy_prefill=True,
+    )
+    for _ in range(3):
+        session.append(torch.zeros(1, 5, 2, 2), eos=False)
+    cache = Mock()
+    cache.begin_commit.side_effect = lambda lengths: tuple(SegmentHandle(n) for n in lengths)
+    monkeypatch.setattr(torch, "unique", Mock(side_effect=AssertionError("torch.unique must not be called")))
+
+    # Bootstrap (static text + image + proxies + noisy targets): two sorted unique timesteps.
+    boot_window = Window(0, 9, False)
+    latents = session.prepare(cache, boot_window)
+    session.predict(cache, boot_window, latents, 1)
+    boot_kwargs = model.call_args.kwargs
+    expected_t = (1.0 - session.sigmas[1].float()).item()
+    torch.testing.assert_close(boot_kwargs["unique_timesteps"], torch.tensor([expected_t, 0.999]))
+    assert boot_kwargs["inverse_indices"][:3].tolist() == [1, 1, 1]
+    assert int((boot_kwargs["inverse_indices"] == 0).sum()) == 9
+    session.commit(cache, boot_window, latents)
+
+    # Steady-state denoise only (no static, no proxy): single unique timestep.
+    session.handles = [(None, SegmentHandle(3))]
+    cont_window = Window(9, 14, False)
+    cont_latents = session.prepare(cache, cont_window)
+    session.predict(cache, cont_window, cont_latents, 0)
+    fused_kwargs = model.call_args.kwargs
+    torch.testing.assert_close(fused_kwargs["unique_timesteps"], torch.tensor([0.0, 0.999]))
+    assert fused_kwargs["inverse_indices"].tolist() == [1] * 5 + [0] * 5
+
+    session.predict(cache, cont_window, cont_latents, 2)
+    denoise_kwargs = model.call_args.kwargs
+    torch.testing.assert_close(denoise_kwargs["unique_timesteps"], (1.0 - session.sigmas[2].float()).reshape(1))
+    assert denoise_kwargs["inverse_indices"].tolist() == [0] * 5
+
+    # History commit (context only): single 0.999 timestep.
+    session.commit(cache, cont_window, cont_latents)
+    commit_kwargs = model.call_args.kwargs
+    torch.testing.assert_close(commit_kwargs["unique_timesteps"], torch.tensor([0.999]))
+    assert commit_kwargs["inverse_indices"].tolist() == [0] * 5
+
+
 @pytest.mark.parametrize("shift", [0, 8])
 def test_decoder_window_partition_keeps_spatial_geometry(shift):
     values = torch.arange(2 * 17 * 31 * 6).view(1, 2, 17, 31, 2, 3)
@@ -594,3 +648,209 @@ def test_mixed_matroska_upload_preserves_full_proxy(bundle, monkeypatch):
     )
     proxy = pre_process(request).prompt["multi_modal_data"]["video"]
     np.testing.assert_array_equal(proxy[:, 0, 0, 0], np.arange(39))
+
+
+def test_cache_only_forward_skips_final_layer_and_last_block_tail(monkeypatch):
+    import vllm_omni.diffusion.models.minimax_h3.minimax_h3_blocks as h3_blocks
+    import vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer as h3
+    from tests.diffusion.models.minimax_h3.test_minimax_h3_quantization import (
+        _FakeAttention,
+        _small_od_config,
+    )
+    from vllm_omni.diffusion.models.taomate_h3.attention import stream_context
+
+    class _RunnableLinear(torch.nn.Module):
+        def __init__(self, *args, bias=False, params_dtype=torch.float32, **kwargs):
+            super().__init__()
+            if "total_num_heads" in kwargs:
+                in_dim = kwargs["hidden_size"]
+                self.num_heads = kwargs["total_num_heads"]
+                self.num_kv_heads = kwargs["total_num_kv_heads"]
+                out_dim = (self.num_heads + 2 * self.num_kv_heads) * kwargs["head_size"]
+            else:
+                in_dim = args[0]
+                out_arg = args[1]
+                out_dim = sum(out_arg) if isinstance(out_arg, list) else out_arg
+            self.weight = torch.nn.Parameter(torch.randn(out_dim, in_dim, dtype=params_dtype) * 0.02)
+            self.bias = torch.nn.Parameter(torch.zeros(out_dim, dtype=params_dtype)) if bias else None
+
+        def forward(self, x):
+            return torch.nn.functional.linear(x, self.weight, self.bias), None
+
+    for name in ("ColumnParallelLinear", "RowParallelLinear"):
+        monkeypatch.setattr(h3, name, _RunnableLinear)
+    for name in ("ColumnParallelLinear", "RowParallelLinear", "MergedColumnParallelLinear", "QKVParallelLinear"):
+        monkeypatch.setattr(h3_blocks, name, _RunnableLinear)
+    monkeypatch.setattr(h3_blocks, "Attention", _FakeAttention)
+    monkeypatch.setattr(h3, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(h3.current_omni_platform, "is_cuda", lambda: False)
+
+    config = _small_od_config()
+    config.tf_model_config.update(
+        {
+            "num_layers": 2,
+            "hidden_size": 32,
+            "num_attention_heads": 2,
+            "attention_head_dim": 16,
+            "ffn_hidden_size": 64,
+            "time_embed_hidden_size": 32,
+            "adaln_out_features": 18 * 32,
+            "final_adaln_out_features": 2 * 32,
+        }
+    )
+    model = h3.MiniMaxH3DiTModel(config, diffusers_weights=False, attention_cls=InvokerRenderAttention)
+    for idx, block in enumerate(model.blocks):
+        block.attn.layer_name = f"blocks.{idx}.attn"
+        block.attn.layer_index = idx
+        block.attn.attention._with_kv_cache_dtype = lambda _meta: None
+        block.attn.attention._run_local_attention = lambda q, _k, _v, _m: q
+
+    monkeypatch.setattr(
+        model.final_layer,
+        "forward",
+        Mock(side_effect=AssertionError("final_layer must be skipped when no outputs are requested")),
+    )
+    monkeypatch.setattr(
+        model.blocks[-1].attn.out_proj,
+        "forward",
+        Mock(side_effect=AssertionError("last block out_proj must be skipped")),
+    )
+    monkeypatch.setattr(
+        model.blocks[-1].mlp,
+        "forward",
+        Mock(side_effect=AssertionError("last block mlp must be skipped")),
+    )
+
+    assembled: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+    staged: list[int] = []
+    cache = Mock()
+    cache.assemble.side_effect = lambda layer_idx, _kc, _vc, km, vm: (
+        assembled.setdefault(layer_idx, (km.clone(), vm.clone()))
+    )
+    cache.stage.side_effect = lambda layer_idx: staged.append(layer_idx)
+
+    seq_len = 4
+    empty = torch.empty(0, dtype=torch.long)
+    img_ids = torch.arange(seq_len, dtype=torch.long)
+    ctx = _CausalContext(
+        cache=cache,
+        mode=StreamMode.CLEAN_COMMIT,
+        condition_rows=empty,
+        media_rows=img_ids,
+        seq_len=seq_len,
+        media_span=(0, seq_len),
+        read_history=True,
+        proxy_tokens=0,
+    )
+    video_width = model.arch.latents_dim * 4
+    with stream_context(ctx):
+        video_logits, audio_logits = model(
+            x=torch.randn(1, seq_len, video_width),
+            audio_x=torch.zeros(1, seq_len, model.arch.audio_latents_dim),
+            img_position_ids=torch.zeros(1, seq_len, 3, dtype=torch.float64),
+            unique_timesteps=torch.tensor([0.999]),
+            inverse_indices=torch.zeros(seq_len, dtype=torch.long),
+            update_mask=torch.empty(0, dtype=torch.float32),
+            token_tags=torch.zeros(seq_len, dtype=torch.long),
+            prompt_embeds=torch.zeros(0, model.arch.text_dim),
+            img_pos_info={"position_ids": img_ids},
+            audio_pos_info={"position_ids": empty},
+            text_pos_info={"position_ids": empty},
+            img_pos_for_infer_output_info={"position_ids": empty},
+            packed_seq_params={
+                "cu_seqlens_q": torch.tensor([0, seq_len], dtype=torch.int32),
+                "max_seqlen_q": seq_len,
+            },
+            refiner_packed_seq_params={
+                "cu_seqlens_q": torch.tensor([0], dtype=torch.int32),
+                "max_seqlen_q": 0,
+            },
+        )
+    assert video_logits.shape == (0, video_width)
+    assert audio_logits.shape == (0, model.arch.audio_latents_dim)
+    assert staged == [0, 1]
+    assert set(assembled) == {0, 1}
+
+
+def test_decoder_pixel_output_false_skips_pixel_head_and_preserves_frame_counts():
+    decoder = CausalVideoDecoder.__new__(CausalVideoDecoder)
+    torch.nn.Module.__init__(decoder)
+    decoder._pixel_output = False
+    decoder._packed_fa_options = None
+    decoder._compiled_ops = None
+    decoder._silu_and_mul = None
+    decoder.latents_mean = torch.zeros(24)
+    decoder.latents_std = torch.ones(24)
+    decoder.post_quant_conv = torch.nn.Identity()
+    decoder.x_embedder = torch.nn.Linear(24, 8)
+    decoder.register_tokens = torch.nn.Parameter(torch.zeros(1, 2, 8), requires_grad=False)
+    decoder.blocks = torch.nn.ModuleList()
+    decoder.rope = lambda pos: (torch.ones(1, pos.shape[1], 4), torch.zeros(1, pos.shape[1], 4))
+    decoder.norm_out = Mock(side_effect=AssertionError("norm_out must be skipped when pixel_output=False"))
+    decoder.proj_out = Mock(side_effect=AssertionError("proj_out must be skipped when pixel_output=False"))
+
+    state = decoder.start()
+    counts = []
+    # Positions 0..2 (1+4), 2..4 (4+4), 4..6 (4+1), then EOS tail at position 6 (4 frames).
+    for frames, eos in ((2, False), (2, False), (2, False), (1, True)):
+        out = decoder.decode(state, torch.zeros(24, frames, 1, 1), eos=eos)
+        assert out.device.type == "cpu" and out.dtype == torch.uint8 and out.shape[1:] == (0, 0, 3)
+        counts.append(len(out))
+    assert counts == [5, 8, 5, 4]
+
+
+def test_cuda_nccl_tp_uses_vllm_model_parallel_group(monkeypatch):
+    from types import SimpleNamespace
+
+    import vllm_omni.diffusion.distributed.parallel_state as parallel_state
+
+    calls: list[tuple[str, str | None]] = []
+
+    def fake_init_omni(group_ranks, local_rank, backend, parallel_mode=None, **kwargs):
+        del local_rank, backend, kwargs
+        calls.append(("omni", parallel_mode))
+        return SimpleNamespace(world_size=len(group_ranks[0]), group_ranks=group_ranks)
+
+    def fake_init_vllm(group_ranks, local_rank, backend, group_name, use_all2all=False):
+        del local_rank, backend, use_all2all
+        calls.append(("vllm", group_name))
+        return SimpleNamespace(world_size=len(group_ranks[0]), group_ranks=group_ranks, is_vllm=True)
+
+    fake_world = SimpleNamespace(rank_in_group=0, local_rank=0, device_group=object())
+    monkeypatch.setattr(parallel_state.torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(parallel_state.torch.distributed, "get_world_size", lambda: 4)
+    monkeypatch.setattr(parallel_state.torch.distributed, "get_backend", lambda *_a, **_k: "nccl")
+    monkeypatch.setattr(parallel_state.torch.distributed, "new_group", lambda ranks: tuple(ranks))
+    monkeypatch.setattr(parallel_state, "get_world_group", lambda: fake_world)
+    monkeypatch.setattr(parallel_state.current_omni_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(parallel_state, "init_model_parallel_group", fake_init_omni)
+    monkeypatch.setattr(parallel_state, "init_vllm_model_parallel_group", fake_init_vllm)
+    for name in ("_DP", "_CFG", "_SP", "_PP", "_EXPERT_PARALLEL_GROUP_RANKS"):
+        monkeypatch.setattr(parallel_state, name, None)
+    for name in ("_TP", "_PCP", "_DP", "_EP", "_PP"):
+        monkeypatch.setattr(parallel_state.vllm_parallel_state, name, None, raising=False)
+
+    parallel_state.initialize_model_parallel(tensor_parallel_size=4, backend="nccl")
+    assert getattr(parallel_state.vllm_parallel_state._TP, "is_vllm", False) is True
+    assert ("vllm", "tp") in calls
+
+
+def test_row_parallel_decoder_linear_uses_coordinator_all_reduce():
+    from vllm_omni.diffusion.models.invoker_render.codec import _RowParallelDecoderLinear
+
+    src = torch.nn.Linear(8, 4, bias=True).to(torch.bfloat16)
+    x = torch.randn(2, 3, 8, dtype=torch.bfloat16)
+    reduced = []
+
+    class _FakeCoordinator:
+        def all_reduce(self, tensor):
+            reduced.append(tensor.dtype)
+            return tensor.clone()
+
+    rank0 = _RowParallelDecoderLinear(src, _FakeCoordinator(), 0, 2)
+    rank1 = _RowParallelDecoderLinear(src, _FakeCoordinator(), 1, 2)
+    out0 = rank0(x[..., :4]) - src.bias
+    out1 = rank1(x[..., 4:]) - src.bias
+    expected = src(x)
+    assert reduced == [torch.bfloat16, torch.bfloat16]
+    torch.testing.assert_close((out0 + out1 + src.bias).float(), expected.float(), rtol=2e-2, atol=2e-2)

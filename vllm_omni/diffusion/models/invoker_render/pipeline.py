@@ -49,7 +49,7 @@ from .codec import CausalVideoDecoder, DecodeState, encode_rgb, prepare_rgb
 from .interaction import ProxyQueue
 from .proxy import BOOTSTRAP_KEY, PAIRED_PACKETS_KEY, PROXY_MODALITY
 from .schedule import DEFAULT_RECENT_LATENTS, Window
-from .tae import TAEProxyEncoder
+from .tae import TAEProxyEncoder, TAEStreamState
 
 
 def validate_proxy(rgb: np.ndarray, size: tuple[int, int]) -> np.ndarray:
@@ -171,7 +171,7 @@ class _Session:
     delivered: int = 0
     windows: deque[Window] = field(default_factory=deque)
     active: Window | None = None
-    proxy_prefix: np.ndarray | None = None
+    tae_state: TAEStreamState | None = None
     pending_history_commit: tuple[Window, torch.Tensor] | None = None
 
 
@@ -246,7 +246,8 @@ class InvokerRenderPipeline(nn.Module, InteractionMixin):
             self.vae,
             self.device,
             packed_windows=packed_decoder,
-            tp_group=tp_group.device_group if decoder_tp else None,
+            tp_group=tp_group if decoder_tp else None,
+            pixel_output=not decoder_tp or tp_group.rank_in_group == 0,
         )
         sample = self.processor.image_processor(images=[Image.new("RGB", VIDEO_SIZE)], return_tensors="pt")
         self.text_rows = len(self._presentation(sample)[0])
@@ -354,17 +355,10 @@ class InvokerRenderPipeline(nn.Module, InteractionMixin):
         encoder = self.proxy_encoder
         if encoder is None:
             raise RuntimeError("Invoker-Render paired proxy packets require the TAE encoder")
-        latents = []
-        while len(pixels):
-            prefix = session.proxy_prefix
-            prefix_frames = 0 if prefix is None else len(prefix)
-            count = min(len(pixels), PACKET_FRAMES - prefix_frames)
-            block = pixels[:count] if prefix is None else np.concatenate((prefix, pixels[:count]))
-            values = prepare_rgb(block, self.device, self.assets.proxy_resize)
-            latents.append(encoder.encode_prefix(values)[:, (prefix_frames + 3) // 4 :])
-            session.proxy_prefix = None if len(block) == PACKET_FRAMES else block
-            pixels = pixels[count:]
-        return torch.cat(latents, dim=1)
+        if session.tae_state is None:
+            session.tae_state = encoder.start_stream()
+        values = prepare_rgb(pixels, self.device, self.assets.proxy_resize)
+        return encoder.encode_stream_chunk(session.tae_state, values)
 
     def _append(self, session: _Session, pixels: np.ndarray, *, eos: bool, paired_packet: bool = False):
         if paired_packet:
@@ -398,8 +392,11 @@ class InvokerRenderPipeline(nn.Module, InteractionMixin):
             try:
                 with current_omni_platform.stream(decoder_stream):
                     frames = self.decoder.decode_to_device(state, latents, eos=False)
-                    video = torch.empty_like(frames, device="cpu", pin_memory=True)
-                    video.copy_(frames, non_blocking=True)
+                    if frames.device.type == "cuda" and frames.numel() > 0:
+                        video = torch.empty_like(frames, device="cpu", pin_memory=True)
+                        video.copy_(frames, non_blocking=True)
+                    else:
+                        video = frames.cpu()
                 session.causal.commit(cache, window, latents)
             finally:
                 decoder_stream.synchronize()

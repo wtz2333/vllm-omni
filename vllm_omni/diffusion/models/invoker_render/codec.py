@@ -7,6 +7,7 @@ import json
 from dataclasses import dataclass
 from importlib import import_module
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import torch
@@ -17,6 +18,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from vllm_omni.diffusion.attention.backends.utils.fa import flash_attn_varlen_func, vllm_varlen_version_kwargs
+from vllm_omni.diffusion.layers.activation import SiluAndMul
 from vllm_omni.diffusion.models.minimax_h3.vae import MiniMaxH3VideoVAE
 from vllm_omni.platforms import current_omni_platform
 
@@ -82,22 +84,99 @@ def _column_shard(source: nn.Linear, rank: int, ranks: int, *, parts: int = 1) -
 
 
 class _RowParallelDecoderLinear(nn.Module):
-    def __init__(self, source: nn.Linear, group: dist.ProcessGroup, rank: int, ranks: int):
+    def __init__(self, source: nn.Linear, group: Any, rank: int, ranks: int):
         super().__init__()
         if source.in_features % ranks:
             raise ValueError("Invoker-Render decoder input projection width must divide across TP ranks")
         self.group = group
+        self._has_coordinator = hasattr(group, "all_reduce")
         self.weight = nn.Parameter(source.weight.chunk(ranks, dim=1)[rank].contiguous(), requires_grad=False)
         self.bias = source.bias
 
     def forward(self, values: torch.Tensor) -> torch.Tensor:
-        # Reduce the FP32 partial sums before rounding to the decoder compute dtype.
         with torch.autocast(device_type=values.device.type, enabled=False):
-            output = torch.mm(values.reshape(-1, values.shape[-1]), self.weight.T, out_dtype=torch.float32)
-            dist.all_reduce(output, group=self.group)
+            output = torch.mm(values.reshape(-1, values.shape[-1]), self.weight.T)
+            if self._has_coordinator:
+                output = self.group.all_reduce(output)
+            else:
+                dist.all_reduce(output, group=self.group)
             if self.bias is not None:
-                output.add_(self.bias.float())
-        return output.to(values.dtype).reshape(*values.shape[:-1], self.weight.shape[0])
+                output = output + self.bias.to(output.dtype)
+        return output.reshape(*values.shape[:-1], self.weight.shape[0])
+
+
+def _qkv_norm_rope_impl(
+    qkv_vals: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    heads: int,
+    head_dim: int,
+    q_eps: float | None,
+    k_eps: float | None,
+    q_weight: torch.Tensor | None,
+    k_weight: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    batch, seq_len = qkv_vals.shape[:2]
+    q, k, v = qkv_vals.reshape(batch, seq_len, heads, 3 * head_dim).chunk(3, dim=-1)
+    if q_eps is not None:
+        q = F.rms_norm(q, (head_dim,), q_weight, q_eps)
+        k = F.rms_norm(k, (head_dim,), k_weight, k_eps)
+    rot_dim = cos.shape[-1]
+    half = rot_dim // 2
+    c1, c2 = cos[..., :half], cos[..., half:]
+    s1, s2 = sin[..., :half], sin[..., half:]
+    q1, q2 = q[..., :half], q[..., half:rot_dim]
+    k1, k2 = k[..., :half], k[..., half:rot_dim]
+    q_rot = torch.cat((q1 * c1 - q2 * s1, q2 * c2 + q1 * s2, q[..., rot_dim:]), dim=-1)
+    k_rot = torch.cat((k1 * c1 - k2 * s1, k2 * c2 + k1 * s2, k[..., rot_dim:]), dim=-1)
+    return q_rot, k_rot, v.contiguous()
+
+
+def _residual_scale_norm_impl(
+    tokens: torch.Tensor,
+    delta: torch.Tensor,
+    scale: torch.Tensor,
+    norm_weight: torch.Tensor | None,
+    norm_eps: float,
+    out_dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    updated = tokens.float() + delta.float() * scale.float()
+    normed = F.rms_norm(updated, (updated.shape[-1],), norm_weight, norm_eps).to(out_dtype)
+    return updated, normed
+
+
+_COMPILED_QKV_NORM_ROPE = None
+_COMPILED_RESIDUAL_SCALE_NORM = None
+
+
+def _get_compiled_decoder_ops():
+    global _COMPILED_QKV_NORM_ROPE, _COMPILED_RESIDUAL_SCALE_NORM
+    if _COMPILED_QKV_NORM_ROPE is None:
+        _COMPILED_QKV_NORM_ROPE = torch.compile(_qkv_norm_rope_impl, dynamic=True)
+        _COMPILED_RESIDUAL_SCALE_NORM = torch.compile(_residual_scale_norm_impl, dynamic=True)
+    return _COMPILED_QKV_NORM_ROPE, _COMPILED_RESIDUAL_SCALE_NORM
+
+
+def _apply_rotary_inplace(tensor: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    rot_dim = cos.shape[-1]
+    half = rot_dim // 2
+    x1 = tensor[..., :half]
+    x2 = tensor[..., half:rot_dim]
+    c1, c2 = cos[..., :half], cos[..., half:]
+    s1, s2 = sin[..., :half], sin[..., half:]
+    out1 = x1 * c1 - x2 * s1
+    out2 = x2 * c2 + x1 * s2
+    tensor[..., :half] = out1
+    tensor[..., half:rot_dim] = out2
+    return tensor
+
+
+def _apply_qk_norm(tensor: torch.Tensor, norm: nn.Module, dtype: torch.dtype) -> torch.Tensor:
+    if tensor.device.type == "cuda" and isinstance(norm, nn.RMSNorm):
+        weight = norm.weight.to(dtype) if norm.weight is not None else None
+        with torch.autocast(device_type="cuda", enabled=False):
+            return F.rms_norm(tensor.to(dtype), norm.normalized_shape, weight, norm.eps)
+    return norm(tensor.float()).to(dtype)
 
 
 class CausalVideoDecoder(nn.Module):
@@ -110,12 +189,21 @@ class CausalVideoDecoder(nn.Module):
         device: torch.device,
         *,
         packed_windows: bool = False,
-        tp_group: dist.ProcessGroup | None = None,
+        tp_group: Any | None = None,
+        pixel_output: bool = True,
     ):
         super().__init__()
-        if tp_group is not None and (
-            device.type != "cuda" or not current_omni_platform.is_cuda() or dist.get_world_size(tp_group) < 2
-        ):
+        self._pixel_output = bool(pixel_output)
+        tp_world_size = 1
+        tp_rank = 0
+        if tp_group is not None:
+            if hasattr(tp_group, "world_size") and hasattr(tp_group, "rank_in_group"):
+                tp_world_size = int(tp_group.world_size)
+                tp_rank = int(tp_group.rank_in_group)
+            else:
+                tp_world_size = dist.get_world_size(tp_group)
+                tp_rank = dist.get_rank(tp_group)
+        if tp_group is not None and (device.type != "cuda" or not current_omni_platform.is_cuda() or tp_world_size < 2):
             raise ValueError("Invoker-Render decoder TP requires CUDA and at least two TP ranks")
         self._packed_fa_options: dict[str, int] | None = None
         self._packed_layouts: dict[
@@ -176,15 +264,19 @@ class CausalVideoDecoder(nn.Module):
             self.register_buffer(name, values, persistent=False)
         self.load_state_dict(load_file(str(weights_file), device="cpu"), strict=True, assign=True)
         if tp_group is not None:
-            self._shard_blocks(tp_group, dist.get_rank(tp_group), dist.get_world_size(tp_group))
+            self._shard_blocks(tp_group, tp_rank, tp_world_size)
         self.to(device=device, dtype=torch.float32).eval().requires_grad_(False)
+        self._silu_and_mul = SiluAndMul() if device.type == "cuda" else None
+        self._compiled_ops = (
+            _get_compiled_decoder_ops() if device.type == "cuda" and self._packed_fa_options is not None else None
+        )
         if device.type == "cuda":
             # Decoder block linears always run under BF16 autocast on CUDA.
             for module in self.blocks.modules():
                 if isinstance(module, (nn.Linear, _RowParallelDecoderLinear)):
                     module.to(dtype=torch.bfloat16)
 
-    def _shard_blocks(self, group: dist.ProcessGroup, rank: int, ranks: int) -> None:
+    def _shard_blocks(self, group: Any, rank: int, ranks: int) -> None:
         if self.heads % ranks:
             raise ValueError(f"Invoker-Render decoder cannot divide {self.heads} heads across {ranks} TP ranks")
         self.heads //= ranks
@@ -199,7 +291,12 @@ class CausalVideoDecoder(nn.Module):
         return DecodeState([None] * len(self.blocks), [None] * len(self.blocks))
 
     def decode(self, state: DecodeState, latents: torch.Tensor, *, eos: bool) -> torch.Tensor:
-        return self.decode_to_device(state, latents, eos=eos).cpu()
+        frames = self.decode_to_device(state, latents, eos=eos)
+        if frames.device.type == "cuda" and frames.numel() > 0:
+            pinned = torch.empty_like(frames, device="cpu", pin_memory=True)
+            pinned.copy_(frames, non_blocking=False)
+            return pinned
+        return frames.cpu()
 
     def decode_to_device(self, state: DecodeState, latents: torch.Tensor, *, eos: bool) -> torch.Tensor:
         if state.finished:
@@ -214,9 +311,13 @@ class CausalVideoDecoder(nn.Module):
             state.pending = tail.clone() if tail.shape[1] else None
             if eos and state.pending is not None:
                 count = 1 if state.position % 5 == 0 else 4
-                pixels.append(self._decode_pair(tail.repeat(1, 2, 1, 1, 1), state)[:, :, :count])
+                tail_out = self._decode_pair(tail.repeat(1, 2, 1, 1, 1), state)
+                pixels.append(tail_out[:, :, :count] if self._pixel_output else tail_out[:count])
                 state.pending = None
         state.finished = eos
+        if not self._pixel_output:
+            total_frames = sum(len(chunk) for chunk in pixels)
+            return torch.empty((total_frames, 0, 0, 3), dtype=torch.uint8)
         if not pixels:
             return torch.empty(
                 (0, values.shape[-2] * 16, values.shape[-1] * 16, 3), dtype=torch.uint8, device=values.device
@@ -330,10 +431,56 @@ class CausalVideoDecoder(nn.Module):
         )
         return output.index_select(0, restore).reshape(*query.shape[:4], -1)
 
+    def _packed_spatial_attention_flat(
+        self,
+        query: torch.Tensor,
+        key_all: torch.Tensor,
+        value_all: torch.Tensor,
+        *,
+        q_tile: tuple[int, int, int],
+        kv_frames: int,
+        suffix_count: int,
+        shift: int,
+    ) -> torch.Tensor:
+        if query.shape[0] != 1:
+            raise ValueError("Invoker-Render packed decoder windows require batch size one")
+        assert self._packed_fa_options is not None and flash_attn_varlen_func is not None
+        device = query.device
+        shape = (q_tile, kv_frames, suffix_count, shift, device)
+        layout = self._packed_layouts.get(shape)
+        if layout is None:
+            query_indices = self._packed_window_indices(q_tile, shift, 0, device)
+            kv_indices = self._packed_window_indices((kv_frames, q_tile[1], q_tile[2]), shift, suffix_count, device)
+            layout = query_indices, kv_indices, query_indices.rows.argsort()
+            self._packed_layouts[shape] = layout
+        query_indices, kv_indices, restore = layout
+        q = query[0].index_select(0, query_indices.rows)
+        k = key_all[0].index_select(0, kv_indices.rows)
+        v = value_all[0].index_select(0, kv_indices.rows)
+        output = flash_attn_varlen_func(
+            q,
+            k,
+            v,
+            cu_seqlens_q=query_indices.offsets,
+            cu_seqlens_k=kv_indices.offsets,
+            max_seqlen_q=query_indices.max_tokens,
+            max_seqlen_k=kv_indices.max_tokens,
+            causal=False,
+            **self._packed_fa_options,
+        )
+        return output.index_select(0, restore).reshape(1, query.shape[1], -1)
+
+    def _run_ff(self, ff: nn.Module, values: torch.Tensor) -> torch.Tensor:
+        if self._silu_and_mul is not None and ff.use_gated and isinstance(ff.act_fn, nn.SiLU):
+            return ff.w2(self._silu_and_mul(ff.w1(values)))
+        return ff(values)
+
     def _decode_pair(self, latents: torch.Tensor, state: DecodeState) -> torch.Tensor:
         batch, time, _, height, width = latents.shape
         device = latents.device
         current = state.position
+        hw = height * width
+        spatial_tokens = time * hw
         dtype = torch.get_autocast_dtype(device.type) if torch.is_autocast_enabled(device.type) else latents.dtype
         raw = latents * self.latents_std.view(1, 1, -1, 1, 1) + self.latents_mean.view(1, 1, -1, 1, 1)
         raw = self.post_quant_conv(raw.transpose(1, 2))
@@ -343,50 +490,127 @@ class CausalVideoDecoder(nn.Module):
             (self.register_tokens.expand(batch, -1, -1), hidden.new_zeros(batch, 1, hidden.shape[-1])), dim=1
         ).to(dtype)
         suffix_count = suffix.shape[1]
+        tokens = torch.cat((hidden.flatten(1, 3), suffix), dim=1)
         times = (torch.arange(current, current + time, device=device, dtype=torch.float32) + 0.5) / 7 * 2 - 1
         suffix_pos = torch.zeros(1, suffix_count, 3, dtype=torch.float32, device=device)
         suffix_pos[..., 0] = times[0]
-        suffix_rope = self.rope(suffix_pos)
+        cos_s, sin_s = self.rope(suffix_pos)
         rotary_by_shift = {}
         for shift in (0, 8):
             grid = [((torch.arange(n, device=device) + shift) % 16 + 0.5) / 8 - 1 for n in (height, width)]
             positions = torch.stack(torch.meshgrid(times, *grid, indexing="ij"), dim=-1).reshape(1, -1, 3)
-            rotary_by_shift[shift] = self.rope(positions)
+            cos_h, sin_h = self.rope(positions)
+            rotary_by_shift[shift] = (
+                torch.cat((cos_h, cos_s), dim=1).to(dtype),
+                torch.cat((sin_h, sin_s), dim=1).to(dtype),
+            )
 
-        def qkv(block, tensor):
-            values = block.attn.to_qkv(block.norm1(tensor.float()).to(dtype))
-            query, key, value = values.reshape(*tensor.shape[:-1], self.heads, 3 * self.head_dim).chunk(3, dim=-1)
-            if block.attn.norm_q is not None:
-                query = block.attn.norm_q(query.float()).to(dtype)
-                key = block.attn.norm_k(key.float()).to(dtype)
-            return query, key, value
+        use_fused = self._compiled_ops is not None and all(
+            isinstance(block.norm1, nn.RMSNorm)
+            and isinstance(block.norm2, nn.RMSNorm)
+            and (block.attn.norm_q is None or isinstance(block.attn.norm_q, nn.RMSNorm))
+            for block in self.blocks
+        )
+        if use_fused:
+            qkv_norm_rope_fn, res_scale_norm_fn = self._compiled_ops
+        norm1_out = self.blocks[0].norm1(tokens.float()).to(dtype) if self.blocks else tokens
 
         for i, block in enumerate(self.blocks):
             shift = 8 if i % 2 else 0
-            rotary = rotary_by_shift[shift]
-            q, k, v = qkv(block, hidden)
-            qs, ks, vs = qkv(block, suffix)
-            q = self.apply_rotary(q.flatten(1, 3), rotary).reshape_as(q)
-            k = self.apply_rotary(k.flatten(1, 3), rotary).reshape_as(k)
-            qs, ks = self.apply_rotary(qs, suffix_rope), self.apply_rotary(ks, suffix_rope)
+            cos, sin = rotary_by_shift[shift]
+            qkv_vals = block.attn.to_qkv(norm1_out)
+            if use_fused:
+                q_norm, k_norm = block.attn.norm_q, block.attn.norm_k
+                with torch.autocast(device_type="cuda", enabled=False):
+                    q, k, v = qkv_norm_rope_fn(
+                        qkv_vals.to(dtype),
+                        cos,
+                        sin,
+                        self.heads,
+                        self.head_dim,
+                        None if q_norm is None else q_norm.eps,
+                        None if k_norm is None else k_norm.eps,
+                        None if q_norm is None or q_norm.weight is None else q_norm.weight.to(dtype),
+                        None if k_norm is None or k_norm.weight is None else k_norm.weight.to(dtype),
+                    )
+            else:
+                q, k, v = qkv_vals.reshape(batch, -1, self.heads, 3 * self.head_dim).chunk(3, dim=-1)
+                if block.attn.norm_q is not None:
+                    q = _apply_qk_norm(q, block.attn.norm_q, dtype)
+                    k = _apply_qk_norm(k, block.attn.norm_k, dtype)
+                _apply_rotary_inplace(q, cos, sin)
+                _apply_rotary_inplace(k, cos, sin)
             if state.keys[i] is not None:
-                k = torch.cat((state.keys[i], k), dim=1)
-                v = torch.cat((state.values[i], v), dim=1)
-            out = self._spatial_attention(q, k, v, ks, vs, shift)
-            suffix_out = F.scaled_dot_product_attention(
-                qs.transpose(1, 2),
-                torch.cat((k.flatten(1, 3), ks), dim=1).transpose(1, 2),
-                torch.cat((v.flatten(1, 3), vs), dim=1).transpose(1, 2),
-            ).transpose(1, 2)
-            hidden = hidden + block.attn.to_out(out) * block.scale1
-            suffix = suffix + block.attn.to_out(suffix_out.flatten(-2)) * block.scale1
-            hidden = hidden + block.ff(block.norm2(hidden.float()).to(dtype)) * block.scale2
-            suffix = suffix + block.ff(block.norm2(suffix.float()).to(dtype)) * block.scale2
-            state.keys[i], state.values[i] = k[:, -4:].clone(), v[:, -4:].clone()
-        hidden = self.norm_out(hidden)
+                hist_k, hist_v = state.keys[i], state.values[i]
+                assert hist_k is not None and hist_v is not None
+                k_all = torch.cat((hist_k, k), dim=1)
+                v_all = torch.cat((hist_v, v), dim=1)
+            else:
+                k_all, v_all = k, v
+            total_spatial = k_all.shape[1] - suffix_count
+            total_frames = total_spatial // hw
+            q_spatial, qs = q[:, :spatial_tokens], q[:, spatial_tokens:]
+            if self._packed_fa_options is not None:
+                spatial_out = self._packed_spatial_attention_flat(
+                    q_spatial,
+                    k_all,
+                    v_all,
+                    q_tile=(time, height, width),
+                    kv_frames=total_frames,
+                    suffix_count=suffix_count,
+                    shift=shift,
+                )
+            else:
+                spatial_out = self._spatial_attention(
+                    q_spatial.view(batch, time, height, width, self.heads, self.head_dim),
+                    k_all[:, :total_spatial].view(batch, total_frames, height, width, self.heads, self.head_dim),
+                    v_all[:, :total_spatial].view(batch, total_frames, height, width, self.heads, self.head_dim),
+                    k_all[:, total_spatial:],
+                    v_all[:, total_spatial:],
+                    shift,
+                ).flatten(1, 3)
+            suffix_out = (
+                F.scaled_dot_product_attention(
+                    qs.transpose(1, 2),
+                    k_all.transpose(1, 2),
+                    v_all.transpose(1, 2),
+                )
+                .transpose(1, 2)
+                .flatten(-2)
+            )
+            attn_out = block.attn.to_out(torch.cat((spatial_out, suffix_out), dim=1))
+            if use_fused:
+                with torch.autocast(device_type="cuda", enabled=False):
+                    tokens, norm2_out = res_scale_norm_fn(
+                        tokens, attn_out, block.scale1, block.norm2.weight, block.norm2.eps, dtype
+                    )
+            else:
+                tokens = tokens + attn_out * block.scale1
+                norm2_out = block.norm2(tokens.float()).to(dtype)
+            ff_out = self._run_ff(block.ff, norm2_out)
+            if use_fused and i + 1 < len(self.blocks):
+                next_norm = self.blocks[i + 1].norm1
+                with torch.autocast(device_type="cuda", enabled=False):
+                    tokens, norm1_out = res_scale_norm_fn(
+                        tokens, ff_out, block.scale2, next_norm.weight, next_norm.eps, dtype
+                    )
+            else:
+                tokens = tokens + ff_out * block.scale2
+                if i + 1 < len(self.blocks):
+                    norm1_out = self.blocks[i + 1].norm1(tokens.float()).to(dtype)
+            keep = min(total_frames, 4) * hw
+            # Clone only the 4-frame tail window so concatenated KV buffers are released between chunks.
+            state.keys[i] = k_all[:, total_spatial - keep : total_spatial].clone()
+            state.values[i] = v_all[:, total_spatial - keep : total_spatial].clone()
+        state.position += time
+        if not self._pixel_output:
+            frame_count = time * 4
+            if 4 * (-current % 5) < frame_count:
+                frame_count -= 3
+            return torch.empty((frame_count,), dtype=torch.uint8)
+        hidden = self.norm_out(tokens[:, :spatial_tokens].view(batch, time, height, width, -1))
         with torch.autocast(device_type=device.type, enabled=False):
             output = self.proj_out(hidden.float())
         output = output.view(batch, time, height, width, 3, 4, 16, 16).permute(0, 4, 1, 5, 2, 6, 3, 7)
         output = output.reshape(batch, 3, time * 4, height * 16, width * 16)
-        state.position += time
         return self._trim_pair(output, current)
