@@ -296,10 +296,14 @@ and `vidu_s3.refiner` roles. The default on supported CUDA devices is
 `TORCH_SDPA`. Set `model_config.fused_refiner_ops: true` to enable the optional
 fused refiner normalization and INT8 SwiGLU path.
 
-Single-GPU resident realtime Editing Mini can set `diffusion_use_graph: true` to capture
-steady-state full-window denoising. Using `enforce_eager: false` requests
-regional compilation for the same deployment. Set
-`model_config.ar_diffusion_kv_config.warmup_cudagraph: true` to exercise a
+Single-GPU realtime Editing Mini supports two compilation modes with
+`model_config.stage_residency: resident`. Choose one per deployment.
+
+- Set `enforce_eager: true` and `diffusion_use_graph: true` to capture
+  steady-state full-window denoising.
+- Set `enforce_eager: false` and `diffusion_use_graph: false` for regional compilation.
+
+Set `model_config.ar_diffusion_kv_config.warmup_cudagraph: true` to exercise a
 resident rollout at startup, including eager kernel initialization.
 
 ## Request fields

@@ -48,8 +48,9 @@ import subprocess
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar
 
 import pybase64
 import torch
@@ -85,6 +86,7 @@ from vllm_omni.experimental.ar_diffusion.capability import (
     ARDiffusionKVCacheSpec,
     ARDiffusionSegmentedKVSpec,
 )
+from vllm_omni.experimental.ar_diffusion.kv_cache.config import ARDiffusionKVConfig
 from vllm_omni.experimental.ar_diffusion.kv_cache.segmented import ARDiffusionSegmentedKVState
 from vllm_omni.experimental.ar_diffusion.kv_cache.state import ARDiffusionKVState
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
@@ -106,6 +108,7 @@ from .conditioning import (
 )
 from .kv_history import BODY_AUDIO, BODY_FRAMES, CACHE_FRAME_LIMITS, HEAD_AUDIO
 from .utils import (
+    EDITING_GRAPH_MAX_ENTRIES,
     ViduS3AvatarBackboneRequest,
     ViduS3AvatarRefinerRequest,
     ViduS3EditingBackboneRequest,
@@ -115,6 +118,11 @@ from .utils import (
 )
 from .vae import ViduS3VideoCodec
 from .weights import ViduS3Checkpoint, resolve_checkpoint
+
+if TYPE_CHECKING:
+    from vllm.distributed.parallel_state import GroupCoordinator
+
+    from vllm_omni.diffusion.distributed.group_coordinator import SequenceParallelGroupCoordinator
 
 logger = init_logger(__name__)
 
@@ -243,8 +251,13 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         validate_configuration(od_config)
 
         cfg = getattr(od_config, "model_config", None) or {}
-        kv_warmup = cfg.get("ar_diffusion_kv_config")
-        self.ar_diffusion_warmup_eager = isinstance(kv_warmup, dict) and kv_warmup.get("warmup_cudagraph") is True
+        kv_warmup = getattr(od_config, "ar_diffusion_kv_config", None)
+        if kv_warmup is None:
+            kv_warmup = cfg.get("ar_diffusion_kv_config")
+        if isinstance(kv_warmup, ARDiffusionKVConfig):
+            self.ar_diffusion_warmup_eager = kv_warmup.warmup_cudagraph
+        else:
+            self.ar_diffusion_warmup_eager = isinstance(kv_warmup, dict) and kv_warmup.get("warmup_cudagraph") is True
         variant_str = str(cfg.get("model_variant", "avatar-pro"))
         if variant_str not in MODEL_VARIANTS:
             raise ValueError(f"model_variant must be one of {', '.join(MODEL_VARIANTS)}")
@@ -274,14 +287,11 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         self.ar_grid_tokens = cfg.get("ar_diffusion_max_grid_tokens", 1152)
         if od_config.step_execution and (type(self.ar_grid_tokens) is not int or self.ar_grid_tokens <= 0):
             raise ValueError("ar_diffusion_max_grid_tokens must be a positive integer")
-        self.stage_residency = cfg.get("stage_residency", "auto")
+        self._stage_residency_policy = cfg.get("stage_residency", "auto")
+        self.stage_residency = self._stage_residency_policy
         self.fused_refiner_ops = cfg.get("fused_refiner_ops", False)
         if type(self.fused_refiner_ops) is not bool:
             raise ValueError("Vidu S3 fused_refiner_ops must be a boolean")
-        if self.stage_residency not in ("auto", "resident", "cpu_offload"):
-            raise ValueError("Vidu S3 stage_residency must be auto, resident or cpu_offload")
-        if self.stage_residency == "cpu_offload" and not od_config.step_execution:
-            raise ValueError("Vidu S3 cpu_offload stage residency requires realtime step execution")
         self._offloaded_stage_bytes = 0
         self._backbone_stager: PinnedModuleStager | None = None
         self._refiner_stager: PinnedModuleStager | None = None
@@ -373,7 +383,8 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
 
         self.loaded = True
 
-    def _compute_group(self):
+    def _compute_group(self) -> GroupCoordinator | SequenceParallelGroupCoordinator:
+        """Return the process group used by the variant's model stages."""
         return get_tp_group() if self.variant == "pro" else get_sp_group()
 
     def load_vae(self) -> ViduS3VideoCodec:
@@ -435,13 +446,18 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Trigger lazy loading and drain the (empty) weight iterator."""
+        if self.od_config.step_execution:
+            residency = self._stage_residency_policy
+            if residency == "auto":
+                _, total_bytes = current_omni_platform.get_device_memory(self.device)
+                residency = "resident" if total_bytes >= 64 * 1024**3 else "cpu_offload"
+            if residency != "resident" and (self.od_config.diffusion_use_graph or not self.od_config.enforce_eager):
+                raise ValueError("Vidu S3 CUDA Graph and regional compilation require resident stages")
+            self.stage_residency = residency
         self.ensure_loaded()
         for weight in weights:
             del weight
         if self.od_config.step_execution:
-            if self.stage_residency == "auto":
-                _, total_bytes = current_omni_platform.get_device_memory(self.device)
-                self.stage_residency = "resident" if total_bytes >= 64 * 1024**3 else "cpu_offload"
             self.vae = self.load_vae()
             offload = self.stage_residency == "cpu_offload"
             copy_stream = current_omni_platform.Stream() if offload else None
@@ -493,7 +509,8 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         condition_bytes = 4 * layers * heads * head_size * static_tokens
         history_bytes = 4 * layers * heads * head_size * retained if self._reuse_history() else 0
         if self.od_config.diffusion_use_graph:
-            history_bytes += 2 * (history_bytes + condition_bytes + 8 * self.ar_grid_tokens * heads * head_size)
+            graph_input_output_bytes = 2 * torch.float32.itemsize * self.ar_grid_tokens * heads * head_size
+            history_bytes += EDITING_GRAPH_MAX_ENTRIES * (history_bytes + condition_bytes + graph_input_output_bytes)
         # The causal decoder feature maps scale with the canvas area. Reserve
         # space for its BF16 history and the longest admitted source latents.
         media_bytes = self.ar_grid_tokens * (2 * 1024**2 + 4 * 48 * ((MAX_REALTIME_FRAMES + 3) // 4))
@@ -767,6 +784,11 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         """Refine and decode each window while the output rank muxes earlier windows."""
         encoder = None
         status = torch.zeros((), dtype=torch.int32, device="cpu")
+        sync_errors = (
+            partial(sync_stage_errors, "Vidu S3 offline encoding", group.cpu_group, status)
+            if group.world_size > 1
+            else nullcontext
+        )
         resident = self.stage_residency == "resident"
         try:
             if self.refiner is None:
@@ -775,13 +797,9 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 self.vae = self.load_vae()
             for index, lr in enumerate(windows):
                 frames = self._refine_window(rollout, lr, index, last=index + 1 == len(windows))
-                sync_errors = (
-                    sync_stage_errors("Vidu S3 offline encoding", group.cpu_group, status)
-                    if group.world_size > 1
-                    else nullcontext()
-                )
-                with sync_errors:
+                with sync_errors():
                     if rollout.output_rank and frames.size(2):
+                        # Preserve the offline encoder's historical truncation to uint8.
                         rgb = frames[0].permute(1, 2, 3, 0).clamp(-1, 1).mul_(127.5).add_(127.5).byte()
                         if encoder is None:
                             audio = rollout.soundtrack
@@ -793,9 +811,11 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                                 audio_sample_rate=AUDIO_SAMPLE_RATE,
                             )
                         encoder.push(rgb.cpu().numpy())
-            if rollout.output_rank and encoder is None:
-                raise RuntimeError("Vidu S3 produced no frames to encode")
-            return encoder.finish() if encoder is not None else None
+            with sync_errors():
+                if rollout.output_rank and encoder is None:
+                    raise RuntimeError("Vidu S3 produced no frames to encode")
+                payload = encoder.finish() if encoder is not None else None
+            return payload
         finally:
             if encoder is not None:
                 encoder.abort()
@@ -1011,6 +1031,12 @@ def validate_configuration(od_config: OmniDiffusionConfig) -> None:
         raise ValueError("Vidu S3 requires BF16")
     if od_config.task_type not in (None, "avatar", "editing"):
         raise ValueError("Vidu S3 task_type must be 'avatar' or 'editing'")
+    model_config = od_config.model_config or {}
+    residency = model_config.get("stage_residency", "auto")
+    if residency not in ("auto", "resident", "cpu_offload"):
+        raise ValueError("Vidu S3 stage_residency must be auto, resident or cpu_offload")
+    if residency == "cpu_offload" and not od_config.step_execution:
+        raise ValueError("Vidu S3 cpu_offload stage residency requires realtime step execution")
     if od_config.step_execution or od_config.streaming_output:
         engine = od_config.engine_backend
         if isinstance(engine, type):
@@ -1022,10 +1048,17 @@ def validate_configuration(od_config: OmniDiffusionConfig) -> None:
         "LoRA": od_config.lora_path is not None,
         "CFG batching": od_config.enable_cfg_batching,
         "graph compilation": (not od_config.enforce_eager or od_config.diffusion_use_graph)
-        and (not od_config.step_execution or (od_config.model_config or {}).get("model_variant") != "editing-mini"),
+        and (not od_config.step_execution or model_config.get("model_variant") != "editing-mini"),
     }
     if bad := [k for k, v in unsupported.items() if v]:
         raise ValueError(f"Vidu S3 does not support: {', '.join(bad)}")
+    if od_config.diffusion_use_graph or not od_config.enforce_eager:
+        if od_config.diffusion_use_graph and not od_config.enforce_eager:
+            raise ValueError("Vidu S3 CUDA Graph and regional compilation cannot be enabled together")
+        if od_config.parallel_config.world_size != 1:
+            raise ValueError("Vidu S3 graph or regional compilation requires one Ulysses rank")
+        if residency == "cpu_offload":
+            raise ValueError("Vidu S3 CUDA Graph and regional compilation require resident stages")
 
 
 def resolve_model_root(model: str, revision: str | None, model_variant: str) -> Path:
@@ -1063,8 +1096,6 @@ def validate_parallelism(od_config: OmniDiffusionConfig, variant: str) -> None:
     not use and the backbone would reject the size mid-request.
     """
     parallel = od_config.parallel_config
-    if od_config.diffusion_use_graph and parallel.world_size != 1:
-        raise ValueError("Vidu S3 Editing CUDA Graph currently requires one Ulysses rank")
     if parallel.vae_patch_parallel_size not in (1, parallel.world_size):
         raise ValueError("Vidu S3 VAE patch parallelism requires 1 or all ranks processing the clip")
     if variant == "pro":

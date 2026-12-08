@@ -3,6 +3,7 @@
 
 import json
 from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -14,8 +15,9 @@ from PIL import Image
 from tests.diffusion.ar_diffusion.test_capability_runner import make_runner, scheduler_output
 from tests.diffusion.models.vidu_s3.test_pipeline import _batch, _config_for
 from vllm_omni.diffusion.cuda_graph import clone_static, copy_into
+from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.models.vidu_s3 import pipeline_vidu_s3 as vidu
-from vllm_omni.diffusion.models.vidu_s3.dense_backbone import KV, EditingConditions
+from vllm_omni.diffusion.models.vidu_s3.dense_backbone import KV, EditingConditions, PreparedEditingHistory
 from vllm_omni.diffusion.models.vidu_s3.interaction import ViduS3PromptInteractionHandler
 from vllm_omni.diffusion.models.vidu_s3.kv_history import BODY_AUDIO, BODY_FRAMES, HEAD_AUDIO, ViduS3PagedHistory
 from vllm_omni.diffusion.models.vidu_s3.utils import heads_to_sequence, sequence_counts, sequence_to_heads
@@ -29,7 +31,7 @@ from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
 
-def _vidu_parallel_worker(rank, rendezvous):
+def _vidu_parallel_worker(rank, rendezvous, model_root):
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=30))
     group = dist.group.WORLD
     try:
@@ -40,11 +42,13 @@ def _vidu_parallel_worker(rank, rendezvous):
         torch.testing.assert_close(exchanged, values[:, 2 * rank : 2 * rank + 2])
         torch.testing.assert_close(heads_to_sequence(exchanged, counts, group), local)
 
-        codec = ViduS3VideoCodec.__new__(ViduS3VideoCodec)
-        torch.nn.Module.__init__(codec)
-        codec.group = group
-        codec.error_group = group
-        codec._error_status = torch.zeros((), dtype=torch.int32)
+        teacher = Path(model_root) / "teacher.pth"
+        student = Path(model_root) / "student.safetensors"
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(ViduS3VideoCodec, "load_vae", lambda *_args: torch.nn.Identity())
+            with pytest.raises(ValueError, match="requires a CPU error group"):
+                ViduS3VideoCodec(teacher, student, group=group, device="cpu")
+            codec = ViduS3VideoCodec(teacher, student, group=group, device="cpu", error_group=group).float()
         codec.from_latent = lambda value: value
         codec.decode_local = lambda value: value.repeat_interleave(16, dim=-2).repeat_interleave(16, dim=-1)
         z = torch.arange(3 * 3 * 5 * 9, dtype=torch.float32).reshape(1, 3, 3, 5, 9)
@@ -70,7 +74,6 @@ def _vidu_parallel_worker(rank, rendezvous):
             with pytest.raises(torch.OutOfMemoryError, match="Vidu S3 VAE frame assembly"):
                 codec.decode_chunk(z, needs_reference=True)
 
-        codec.mean = torch.zeros((), dtype=torch.float32)
         codec.encode_tile = lambda pixels: pixels[..., ::16, ::16]
         for target, method, stage in (
             (codec, "encode_tile", "Vidu S3 VAE encode allocation"),
@@ -82,26 +85,74 @@ def _vidu_parallel_worker(rank, rendezvous):
                 with pytest.raises(torch.OutOfMemoryError, match=stage):
                     codec.encode(expected, image=True)
             torch.testing.assert_close(codec.encode(expected, image=True), z)
+
+        def fail_finish():
+            raise RuntimeError("injected MP4 finalization failure")
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(vidu, "get_local_device", lambda: torch.device("cpu"))
+            pipe = vidu.ViduS3Pipeline(
+                od_config=OmniDiffusionConfig(
+                    model=model_root,
+                    model_config={"model_variant": "avatar-mini", "stage_residency": "resident"},
+                    dtype=torch.bfloat16,
+                    enforce_eager=True,
+                ),
+            )
+            calls = []
+
+            def load_refiner():
+                calls.append("load refiner")
+                return SimpleNamespace(reset=lambda: calls.append("reset refiner"))
+
+            def load_vae():
+                calls.append("load vae")
+                return SimpleNamespace(reset_causal_state=lambda: calls.append("reset vae"))
+
+            patch.setattr(pipe, "load_refiner", load_refiner)
+            patch.setattr(pipe, "load_vae", load_vae)
+            patch.setattr(pipe, "release", lambda: None)
+            patch.setattr(pipe, "_refine_window", lambda *_args, **_kwargs: torch.zeros(1, 3, 1, 16, 16))
+            encoder = SimpleNamespace(push=lambda _: None, finish=fail_finish, abort=lambda: None)
+            patch.setattr(vidu, "ChunkedMP4Encoder", lambda **_kwargs: encoder)
+            rollout = SimpleNamespace(output_rank=rank == 0, soundtrack=None)
+            mux_group = SimpleNamespace(world_size=2, cpu_group=group)
+            windows = [torch.empty(0)]
+            message = "produced no frames" if rank == 0 else "another rank failed"
+            with pytest.raises(RuntimeError, match=message):
+                pipe.refine_and_decode(windows=[], rollout=rollout, group=mux_group)
+            with pytest.raises(RuntimeError, match="Vidu S3 offline encoding"):
+                pipe.refine_and_decode(windows=windows, rollout=rollout, group=mux_group)
+            encoder.finish = lambda: b"video"
+            video = pipe.refine_and_decode(windows=windows, rollout=rollout, group=mux_group)
+            assert video == (b"video" if rank == 0 else None)
+            assert calls == ["load refiner", "load vae"] + ["reset refiner", "reset vae"] * 3
     finally:
         dist.destroy_process_group()
 
 
-def test_vidu_uneven_exchange_and_vae_output_ownership(tmp_path):
-    mp.spawn(_vidu_parallel_worker, args=((tmp_path / "parallel-init").as_uri(),), nprocs=2)
+def test_vidu_parallel_exchange_vae_and_mux_failures(tmp_path):
+    config = _config_for(tmp_path, "avatar-mini")
+    mp.spawn(_vidu_parallel_worker, args=((tmp_path / "parallel-init").as_uri(), config.model), nprocs=2)
 
 
-def test_vidu_cuda_graph_static_conditions_preserve_fields_and_refresh():
-    def get_conditions(value):
+def test_vidu_cuda_graph_static_inputs_preserve_fields_and_refresh():
+    def get_inputs(value):
         tensor = torch.full((2, 1, 4), value)
         kv = KV(tensor, -tensor)
-        return EditingConditions(kv, kv)
+        return EditingConditions(kv, kv), PreparedEditingHistory([kv.key], [kv.value])
 
-    static = clone_static(get_conditions(1))
-    assert static.reference.key.eq(1).all()
-    updated = get_conditions(2)
+    static = clone_static(get_inputs(1))
+    conditions, history = static
+    assert conditions.reference.key.eq(1).all()
+    assert history.keys[0].eq(1).all()
+    updated = get_inputs(2)
     copy_into(static, updated)
-    torch.testing.assert_close(static.reference.key, updated.reference.key)
-    torch.testing.assert_close(static.caption.value, updated.caption.value)
+    updated_conditions, updated_history = updated
+    torch.testing.assert_close(conditions.reference.key, updated_conditions.reference.key)
+    torch.testing.assert_close(conditions.caption.value, updated_conditions.caption.value)
+    torch.testing.assert_close(history.keys[0], updated_history.keys[0])
+    torch.testing.assert_close(history.values[0], updated_history.values[0])
 
 
 def test_vidu_resident_history_is_included_in_ar_admission(tmp_path, monkeypatch):

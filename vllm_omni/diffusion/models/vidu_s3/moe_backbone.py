@@ -806,15 +806,13 @@ class MoE(nn.Module):
         # Preserve the router layout: each rank's target rows precede its zero-filled source slots.
         ranks, local, hidden = len(counts), len(x), x.shape[1]
         x = gather_sequence(x, counts, self.tp_group)
-        paired_counts = tuple(2 * count for count in counts)
         equal_counts = min(counts) == max(counts)
         if equal_counts:
             paired = x.new_zeros((ranks, 2 * local, hidden))
-            targets = paired[:, :local]
-            targets.copy_(x.view(ranks, local, hidden))
+            paired[:, :local].copy_(x.view(ranks, local, hidden))
             paired = paired.flatten(0, 1)
         else:
-            paired = x.new_zeros((sum(paired_counts), hidden))
+            paired = x.new_zeros((2 * x.size(0), hidden))
             target_slices = []
             start = 0
             for count in counts:

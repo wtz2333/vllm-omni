@@ -35,6 +35,7 @@ from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.diffusion.worker.utils import StepRequestState
 from vllm_omni.errors import OmniClientError
+from vllm_omni.experimental.ar_diffusion.kv_cache.config import ARDiffusionKVConfig
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
@@ -315,6 +316,56 @@ def test_pipeline_rejects_unsupported_options(od_config, attribute, value, messa
         ViduS3Pipeline(od_config=od_config)
 
 
+@pytest.mark.parametrize(
+    ("degree", "enforce_eager", "use_graph", "residency", "message"),
+    [
+        (2, False, False, "resident", "requires one Ulysses rank"),
+        (1, False, False, "cpu_offload", "require resident stages"),
+        (1, True, True, "cpu_offload", "require resident stages"),
+        (1, False, True, "resident", "cannot be enabled together"),
+    ],
+)
+def test_editing_rejects_unsupported_compilation_options(
+    tmp_path, degree, enforce_eager, use_graph, residency, message
+):
+    config = _config_for(tmp_path, "editing-mini", DiffusionParallelConfig(ulysses_degree=degree))
+    config.step_execution = config.streaming_output = True
+    config.engine_backend = pipeline_vidu_s3.AR_ENGINE
+    config.enforce_eager = enforce_eager
+    config.diffusion_use_graph = use_graph
+    config.model_config["stage_residency"] = residency
+    with pytest.raises(ValueError, match=message):
+        ViduS3Pipeline(od_config=config)
+
+
+@pytest.mark.parametrize("use_graph", [False, True])
+def test_editing_rejects_auto_offload_before_loading_weights(tmp_path, monkeypatch, use_graph):
+    config = _config_for(tmp_path, "editing-mini")
+    config.step_execution = config.streaming_output = True
+    config.engine_backend = pipeline_vidu_s3.AR_ENGINE
+    config.enforce_eager = use_graph
+    config.diffusion_use_graph = use_graph
+    pipeline = ViduS3Pipeline(od_config=config)
+    monkeypatch.setattr(pipeline_vidu_s3.current_omni_platform, "get_device_memory", lambda _: (0, 32 * 1024**3))
+
+    def unexpected_load():
+        pytest.fail("weights were loaded before rejecting the requested compilation mode")
+
+    monkeypatch.setattr(pipeline, "ensure_loaded", unexpected_load)
+    with pytest.raises(ValueError, match="require resident stages"):
+        pipeline.load_weights(())
+
+
+@pytest.mark.parametrize(
+    ("top_level", "nested", "expected"),
+    [({"warmup_cudagraph": True}, False, True), (ARDiffusionKVConfig(warmup_cudagraph=False), True, False)],
+)
+def test_vidu_eager_warmup_uses_top_level_override(od_config, monkeypatch, top_level, nested, expected):
+    monkeypatch.setattr(od_config, "ar_diffusion_kv_config", top_level, raising=False)
+    od_config.model_config["ar_diffusion_kv_config"] = {"warmup_cudagraph": nested}
+    assert ViduS3Pipeline(od_config=od_config).ar_diffusion_warmup_eager is expected
+
+
 def test_pipeline_rejects_text_encoder_device_with_tensor_parallelism(tmp_path):
     # Every TP rank keeps its T5Gemma shard on its own device.
     config = _config_for(tmp_path, "avatar-pro", DiffusionParallelConfig(tensor_parallel_size=4))
@@ -591,7 +642,9 @@ def test_offline_mux_consumes_all_refiner_windows_in_order(tmp_path, monkeypatch
 
 
 def test_lazy_attention_construction_selects_vidu_backend(tmp_path, monkeypatch):
-    from vllm_omni.diffusion.attention import selector
+    from vllm_omni.diffusion.attention.backends.registry import DiffusionAttentionBackendEnum
+    from vllm_omni.diffusion.attention.backends.sdpa import SDPABackend
+    from vllm_omni.diffusion.attention.layer import Attention
     from vllm_omni.diffusion.config import get_current_diffusion_config_or_none
     from vllm_omni.diffusion.models.vidu_s3 import dense_backbone, dense_refiner
 
@@ -603,17 +656,24 @@ def test_lazy_attention_construction_selects_vidu_backend(tmp_path, monkeypatch)
     monkeypatch.setattr(
         pipeline_vidu_s3.current_omni_platform, "get_device_capability", lambda *_args: SimpleNamespace(major=9)
     )
+
+    def resolve_backend(*, selected_backend, **_kwargs):
+        assert selected_backend == "TORCH_SDPA"
+        return DiffusionAttentionBackendEnum[selected_backend].get_path()
+
+    monkeypatch.setattr(pipeline_vidu_s3.current_omni_platform, "resolve_diffusion_attn_backend", resolve_backend)
     observed = []
 
     def construct(**_kwargs):
         assert get_current_diffusion_config_or_none() is config
-        observed.append(selector._model_default_backend())
-        return torch.nn.Identity()
+        attention = Attention(num_heads=1, head_size=128, causal=False, softmax_scale=128**-0.5)
+        observed.append(attention.attn_backend)
+        return attention
 
     monkeypatch.setattr(dense_backbone, "ViduS3DenseBackbone", construct)
     monkeypatch.setattr(dense_refiner, "ViduS3DenseRefiner", construct)
     previous = get_current_diffusion_config_or_none()
     pipeline.load_backbone()
     pipeline.load_refiner()
-    assert observed == ["TORCH_SDPA", "TORCH_SDPA"]
+    assert observed == [SDPABackend, SDPABackend]
     assert get_current_diffusion_config_or_none() is previous

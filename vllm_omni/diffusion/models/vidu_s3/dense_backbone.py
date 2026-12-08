@@ -28,6 +28,7 @@ from .layers import (
     ViduS3BackboneBlock,
 )
 from .utils import (
+    EDITING_GRAPH_MAX_ENTRIES,
     ViduS3AvatarBackboneRequest,
     ViduS3EditingBackboneRequest,
     gather_heads,
@@ -52,7 +53,7 @@ class ViduS3DenseBackbone(nn.Module):
         if self.cp_group is not None:
             raise ValueError("Vidu S3 Editing CUDA Graph requires a single rank")
         self.editing_graph = GraphedForward(
-            self.editing_step, device=self.device, max_entries=2, name="vidu-s3-editing"
+            self.editing_step, device=self.device, max_entries=EDITING_GRAPH_MAX_ENTRIES, name="vidu-s3-editing"
         )
 
     def __init__(
@@ -491,7 +492,19 @@ class ViduS3DenseBackbone(nn.Module):
                 saved.append(kv)
         return self.final_layer(video, step), saved
 
-    def editing_step(self, video, source, step, pos, histories, conditions, *, cache_sink, write):
+    def editing_step(
+        self,
+        video: Tensor,
+        source: Tensor,
+        step: int,
+        pos: EditingPositions,
+        histories: Sequence[Sequence[KV] | PreparedEditingHistory],
+        conditions: Sequence[EditingConditions],
+        *,
+        cache_sink: bool,
+        write: bool,
+    ) -> tuple[Tensor, list[KV]]:
+        """Evaluate one Editing step and return its optional new KV rows."""
         video = self.patch_embed(split_sequence(video, self.cp_group))
         saved = []
         for block, condition, history in zip(self.vidu_blocks, conditions, histories, strict=True):
@@ -614,14 +627,21 @@ class EditingPositions(NamedTuple):
     sink_chunks: int
 
 
-def history_parts(history: list[KV], pos: EditingPositions) -> tuple[list[Tensor], list[Tensor]]:
+class PreparedEditingHistory(NamedTuple):
+    """Historical video rows with the window positions already applied."""
+
+    keys: list[Tensor]
+    values: list[Tensor]
+
+
+def history_parts(history: Sequence[KV], pos: EditingPositions) -> PreparedEditingHistory:
     keys = [kv.key for kv in history[: pos.sink_chunks]]
     values = [kv.value for kv in history[: pos.sink_chunks]]
     window = history[pos.sink_chunks :]
     if window:
         keys.append(apply_rotary(torch.cat([kv.key for kv in window]), pos.window_video))
         values.append(torch.cat([kv.value for kv in window]))
-    return keys, values
+    return PreparedEditingHistory(keys, values)
 
 
 class DenseAttention(nn.Module):
@@ -732,14 +752,14 @@ class DenseAttention(nn.Module):
             raw_audio,
         )
 
-    def rotate_video_history(self, history: list[KV], history_rope: RotaryPhases) -> KV:
+    def rotate_video_history(self, history: Sequence[KV], history_rope: RotaryPhases) -> KV:
         key, value = (torch.cat(parts) for parts in zip(*history, strict=True))
         key = apply_rotary(key, history_rope)
         if self.r_embed is not None:
             key = key + self.r_embed.weight[0]
         return KV(key, value)
 
-    def forward(self, video, conditions: Conditions, history: KV | list[KV] | None, video_rope, history_rope):
+    def forward(self, video, conditions: Conditions, history: KV | Sequence[KV] | None, video_rope, history_rope):
         counts = sequence_counts(video_rope.cos.shape[0], self.cp_group)
         qkv = self.x_qkv(video).unflatten(-1, (self.heads, 3, self.head_dim))
         q, k, v = sequence_to_heads(qkv, counts, self.cp_group).unbind(-2)
@@ -753,7 +773,7 @@ class DenseAttention(nn.Module):
         if conditions.reference is not None:
             keys.append(conditions.reference.key)
             values.append(conditions.reference.value)
-        if isinstance(history, list):
+        if history is not None and not isinstance(history, KV):
             history = self.rotate_video_history(history, history_rope) if history else None
         if history is not None:
             keys.append(history.key)
@@ -794,7 +814,7 @@ class DenseAttention(nn.Module):
         target,
         source,
         conditions: EditingConditions | None,
-        history: list[KV] | tuple[list[Tensor], list[Tensor]],
+        history: Sequence[KV] | PreparedEditingHistory,
         pos: EditingPositions,
         *,
         cache_sink: bool,
@@ -816,7 +836,9 @@ class DenseAttention(nn.Module):
         nk = apply_rotary(nk, pos.source_segment, low_precision=True)
         nv = nv.contiguous()
 
-        history_keys, history_values = history_parts(history, pos) if isinstance(history, list) else history
+        history_keys, history_values = (
+            history if isinstance(history, PreparedEditingHistory) else history_parts(history, pos)
+        )
         keys = (*history_keys, conditions.reference.key, conditions.caption.key, xk, nk)
         values = (*history_values, conditions.reference.value, conditions.caption.value, xv, nv)
         out = self.attend(xq[None], torch.cat(keys)[None], torch.cat(values)[None])[0]

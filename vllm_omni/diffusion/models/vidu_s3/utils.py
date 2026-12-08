@@ -32,6 +32,8 @@ from torch import Tensor
 
 from vllm_omni.diffusion.attention.parallel.ulysses import reshard_heads_to_tokens, reshard_tokens_to_heads
 
+EDITING_GRAPH_MAX_ENTRIES = 2
+
 # ===========================================================================
 # Collectives
 # ===========================================================================
