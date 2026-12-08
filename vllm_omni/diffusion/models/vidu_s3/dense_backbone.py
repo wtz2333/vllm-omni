@@ -11,8 +11,9 @@ from typing import NamedTuple
 import torch
 import torch.distributed as dist
 from torch import Tensor, nn
-from torch.nn import functional as F
 
+from vllm_omni.diffusion.attention.layer import Attention
+from vllm_omni.diffusion.cuda_graph import GraphedForward
 from vllm_omni.experimental.ar_diffusion.kv_cache.segmented import ARDiffusionSegmentedKVState
 
 from .kernels.rope import RotaryPhases, apply_rotary, temporal_rotary, video_rotary
@@ -29,6 +30,7 @@ from .layers import (
 from .utils import (
     ViduS3AvatarBackboneRequest,
     ViduS3EditingBackboneRequest,
+    gather_heads,
     gather_sequence,
     heads_to_sequence,
     sequence_counts,
@@ -43,6 +45,15 @@ class ViduS3DenseBackbone(nn.Module):
 
     ALLOWED_GEMM_BACKENDS = frozenset({"int8", "bf16"})
     DEFAULT_GEMM_BACKEND = "int8"
+    _repeated_blocks = ["DenseBlock"]
+    editing_graph: GraphedForward | None = None
+
+    def enable_editing_graph(self) -> None:
+        if self.cp_group is not None:
+            raise ValueError("Vidu S3 Editing CUDA Graph requires a single rank")
+        self.editing_graph = GraphedForward(
+            self.editing_step, device=self.device, max_entries=2, name="vidu-s3-editing"
+        )
 
     def __init__(
         self,
@@ -58,8 +69,10 @@ class ViduS3DenseBackbone(nn.Module):
         kv_cache_max_frames: int | None = None,
         cp_group: dist.ProcessGroup | None = None,
         tp_group=None,
+        reuse_history: bool = False,
     ) -> None:
         super().__init__()
+        self.reuse_history = reuse_history
         if task not in ("avatar", "editing"):
             raise ValueError(f"Unknown task: {task!r}")
         avatar = task == "avatar"
@@ -288,11 +301,17 @@ class ViduS3DenseBackbone(nn.Module):
             conditions.append(condition)
             new_audio.append(raw_audio)
 
+        video_history = tuple([part.video[i] for part in cache] for i in range(len(self.vidu_blocks)))
+        if self.reuse_history:
+            video_history = tuple(
+                block.self_attention.rotate_video_history(history, history_rope) if history else None
+                for block, history in zip(self.vidu_blocks, video_history, strict=True)
+            )
         # Sink KV is clean (t=0). Rolling KV comes from the last noisy evaluation.
         if prefill:
             video = head[0, :, 0].flatten(1).T.to(self.device, self.dtype)
             video = split_sequence(video, self.cp_group)
-            _, new_video = self(video, 0, conditions, cache, video_rope, history_rope, write=True)
+            _, new_video = self(video, 0, conditions, video_history, video_rope, history_rope, write=True)
         else:
             video = torch.randn(
                 (frames * height * width, channels),
@@ -309,7 +328,7 @@ class ViduS3DenseBackbone(nn.Module):
                     video.to(self.dtype),
                     step,
                     conditions,
-                    cache,
+                    video_history,
                     video_rope,
                     history_rope,
                     write=not in_sink and step == 1,
@@ -317,7 +336,7 @@ class ViduS3DenseBackbone(nn.Module):
                 video = video + velocity * (s - t)
             video = video.to(self.dtype)
             if in_sink:
-                _, new_video = self(video, 0, conditions, cache, video_rope, history_rope, write=True)
+                _, new_video = self(video, 0, conditions, video_history, video_rope, history_rope, write=True)
 
         if paged is None:
             cache = (*cache, ChunkKV(new_video, new_audio))
@@ -450,7 +469,7 @@ class ViduS3DenseBackbone(nn.Module):
         video,
         step: int,
         conditions,
-        cache,
+        video_history,
         video_rope,
         history_rope,
         *,
@@ -458,13 +477,13 @@ class ViduS3DenseBackbone(nn.Module):
     ):
         video = self.patch_embed(video)
         saved = []
-        for i, (block, condition) in enumerate(zip(self.vidu_blocks, conditions)):
+        for block, condition, history in zip(self.vidu_blocks, conditions, video_history, strict=True):
             video, kv = block(
                 block.forward_avatar,
                 video,
                 step,
                 condition,
-                [part.video[i] for part in cache],
+                history,
                 video_rope,
                 history_rope,
             )
@@ -472,21 +491,16 @@ class ViduS3DenseBackbone(nn.Module):
                 saved.append(kv)
         return self.final_layer(video, step), saved
 
-    def editing_step(self, video, source, step, pos, cache, *, cache_sink, write):
+    def editing_step(self, video, source, step, pos, histories, conditions, *, cache_sink, write):
         video = self.patch_embed(split_sequence(video, self.cp_group))
-        source = self.patch_embed(split_sequence(source, self.cp_group))
         saved = []
-        for i, block in enumerate(self.vidu_blocks):
-            conditions, history = (
-                self.static_conditions[i],
-                [part[i] for part in cache],
-            )
+        for block, condition, history in zip(self.vidu_blocks, conditions, histories, strict=True):
             video, source, video_kv = block(
                 block.forward_editing,
                 video,
                 source,
                 step,
-                conditions,
+                condition,
                 history,
                 pos,
                 cache_sink=cache_sink,
@@ -497,14 +511,23 @@ class ViduS3DenseBackbone(nn.Module):
         return self.final_layer(video, step).float(), saved
 
     def editing_denoise(self, video, source, pos, cache, *, cache_sink):
+        source = self.patch_embed(split_sequence(source, self.cp_group))
+        raw_histories = tuple([part[i] for part in cache] for i in range(len(self.vidu_blocks)))
+        histories = (
+            tuple(history_parts(history, pos) for history in raw_histories) if self.reuse_history else raw_histories
+        )
+        forward = self.editing_step
+        if self.editing_graph is not None and len(cache) == self.sink_chunks + self.window_chunks:
+            forward = self.editing_graph
         for step in range(len(self.timesteps) - 1, 0, -1):
             s, t = self.timesteps[step - 1], self.timesteps[step]
-            velocity, current = self.editing_step(
-                video.to(self.dtype),
-                source,
-                step,
-                pos,
-                cache,
+            velocity, current = forward(
+                video=video.to(self.dtype),
+                source=source,
+                step=step,
+                pos=pos,
+                histories=histories,
+                conditions=self.static_conditions,
                 cache_sink=cache_sink,
                 write=step == 1,
             )
@@ -619,6 +642,15 @@ class DenseAttention(nn.Module):
         self.cp_group = cp_group
         self.local_heads = heads // (dist.get_world_size(cp_group) if cp_group is not None else 1)
         self.head_start = self.local_heads * (dist.get_rank(cp_group) if cp_group is not None else 0)
+        self.attend = Attention(
+            self.local_heads,
+            self.head_dim,
+            causal=False,
+            softmax_scale=self.head_dim**-0.5,
+            role="vidu_s3.backbone",
+            role_category="self",
+            skip_sequence_parallel=True,
+        )
         linear = Int8Linear if quantized else nn.Linear
         self.x_qkv = linear(hidden, 3 * hidden, bias=False, dtype=dtype)
         if avatar:
@@ -642,18 +674,6 @@ class DenseAttention(nn.Module):
             self.a_proj = linear(hidden, hidden, bias=False, dtype=dtype)
         self.c_proj = None if last else nn.Linear(hidden, hidden, bias=False, dtype=dtype)
         self.r_embed = nn.Embedding(reference_embeddings, self.head_dim, dtype=dtype) if reference_embeddings else None
-
-    @staticmethod
-    def attend(q: Tensor, k: Tensor, v: Tensor) -> Tensor:
-        """SDPA over ``[batch, tokens, heads, head_dim]``.
-
-        The call sites pass the checkpoint layout ``[tokens, heads, head_dim]``
-        with an added batch axis.  ``F.scaled_dot_product_attention`` expects
-        ``[batch, heads, tokens, head_dim]``, so the two middle axes are
-        swapped here and swapped back on the result.
-        """
-        out = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2))
-        return out.transpose(1, 2)
 
     def prepare_conditions(
         self,
@@ -712,7 +732,14 @@ class DenseAttention(nn.Module):
             raw_audio,
         )
 
-    def forward(self, video, conditions: Conditions, history: list[KV], video_rope, history_rope):
+    def rotate_video_history(self, history: list[KV], history_rope: RotaryPhases) -> KV:
+        key, value = (torch.cat(parts) for parts in zip(*history, strict=True))
+        key = apply_rotary(key, history_rope)
+        if self.r_embed is not None:
+            key = key + self.r_embed.weight[0]
+        return KV(key, value)
+
+    def forward(self, video, conditions: Conditions, history: KV | list[KV] | None, video_rope, history_rope):
         counts = sequence_counts(video_rope.cos.shape[0], self.cp_group)
         qkv = self.x_qkv(video).unflatten(-1, (self.heads, 3, self.head_dim))
         q, k, v = sequence_to_heads(qkv, counts, self.cp_group).unbind(-2)
@@ -726,13 +753,11 @@ class DenseAttention(nn.Module):
         if conditions.reference is not None:
             keys.append(conditions.reference.key)
             values.append(conditions.reference.value)
-        if history:
-            hk, hv = (torch.cat(parts) for parts in zip(*history))
-            hk = apply_rotary(hk, history_rope)
-            if identity is not None:
-                hk = hk + identity
-            keys.append(hk)
-            values.append(hv)
+        if isinstance(history, list):
+            history = self.rotate_video_history(history, history_rope) if history else None
+        if history is not None:
+            keys.append(history.key)
+            values.append(history.value)
         keys.extend((k, conditions.audio.key, conditions.caption.key))
         values.extend((v, conditions.audio.value, conditions.caption.value))
         out = self.attend(q[None], torch.cat(keys)[None], torch.cat(values)[None])[0]
@@ -740,28 +765,27 @@ class DenseAttention(nn.Module):
 
     def prefill_editing(self, reference, caption, reference_rope, reference_segment):
         shape = (self.heads, 3, self.head_dim)
-        rq, rk, rv = self.x_qkv(reference).unflatten(-1, shape).unbind(-2)
+        band = slice(self.head_start, self.head_start + self.local_heads)
+        rq, rk, rv = self.x_qkv(reference).unflatten(-1, shape)[:, band].unbind(-2)
         rq = apply_rotary(self.q_layernorm(rq), reference_rope)
         rk = apply_rotary(self.k_layernorm(rk), reference_rope)
         rq = apply_rotary(rq, reference_segment, low_precision=True)
         rk = apply_rotary(rk, reference_segment, low_precision=True)
         rv = rv.contiguous()
-        cq, ck, cv = self.c_qkv(caption).unflatten(-1, shape).unbind(-2)
+        cq, ck, cv = self.c_qkv(caption).unflatten(-1, shape)[:, band].unbind(-2)
         cq, ck, cv = self.c_q_layernorm(cq), self.c_k_layernorm(ck), cv.contiguous()
-        out = self.attend(rq[None], torch.cat((rk, ck))[None], torch.cat((rv, cv))[None])[0].flatten(1)
-        reference_out = self.x_proj(out)
+        out = self.attend(rq[None], torch.cat((rk, ck))[None], torch.cat((rv, cv))[None])[0]
+        reference_out = self.x_proj(gather_heads(out, self.cp_group).flatten(1))
         caption_out = None
         if self.c_proj is not None:
-            out = self.attend(cq[None], ck[None], cv[None])[0].flatten(1)
-            caption_out = self.c_proj(out)
-        # Static prefill runs replicated full-head attention; only the cache is sharded.
-        band = slice(self.head_start, self.head_start + self.local_heads)
+            out = self.attend(cq[None], ck[None], cv[None])[0]
+            caption_out = self.c_proj(gather_heads(out, self.cp_group).flatten(1))
         return (
             reference_out,
             caption_out,
             EditingConditions(
-                KV(rk[:, band].contiguous(), rv[:, band].contiguous()),
-                KV(ck[:, band].contiguous(), cv[:, band].contiguous()),
+                KV(rk, rv),
+                KV(ck, cv),
             ),
         )
 
@@ -770,7 +794,7 @@ class DenseAttention(nn.Module):
         target,
         source,
         conditions: EditingConditions | None,
-        history: list[KV],
+        history: list[KV] | tuple[list[Tensor], list[Tensor]],
         pos: EditingPositions,
         *,
         cache_sink: bool,
@@ -792,9 +816,9 @@ class DenseAttention(nn.Module):
         nk = apply_rotary(nk, pos.source_segment, low_precision=True)
         nv = nv.contiguous()
 
-        keys, values = history_parts(history, pos)
-        keys.extend((conditions.reference.key, conditions.caption.key, xk, nk))
-        values.extend((conditions.reference.value, conditions.caption.value, xv, nv))
+        history_keys, history_values = history_parts(history, pos) if isinstance(history, list) else history
+        keys = (*history_keys, conditions.reference.key, conditions.caption.key, xk, nk)
+        values = (*history_values, conditions.reference.value, conditions.caption.value, xv, nv)
         out = self.attend(xq[None], torch.cat(keys)[None], torch.cat(values)[None])[0]
         target_out = self.x_proj(heads_to_sequence(out, counts, self.cp_group).flatten(1))
         out = self.attend(nq[None], nk[None], nv[None])[0]

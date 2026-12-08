@@ -26,14 +26,7 @@ from vllm.triton_utils import tldevice as libdevice
 
 from vllm_omni.platforms import current_omni_platform
 
-
-def _safe_block_k(device: torch.device) -> int:
-    """Return 64 on Blackwell (sm_120+) to work around a Triton 3.x compiler bug."""
-    if device.type == "cuda":
-        major, _ = torch.cuda.get_device_capability(device)
-        if major >= 12:
-            return 64
-    return 128
+from .gemm import w4a8_block_k
 
 
 class ExpertRouting(NamedTuple):
@@ -232,7 +225,7 @@ def _grouped_matmul(
                 other=0,
             ).to(tl.int32)
             magnitude = (nibble & 7) * scale
-            b = tl.where((nibble & 8) != 0, -magnitude, magnitude).to(tl.int8)
+            b = (magnitude * (1 - 2 * (nibble >> 3))).to(tl.int8)
             accumulator = tl.dot(a, b, accumulator, out_dtype=tl.int32)
         row_scale = tl.load(ROW_SCALE + rows, rows < last_row, other=0)
         channel_scale = tl.load(CHANNEL_SCALE + expert * N + columns, columns < N, other=0)
@@ -317,7 +310,7 @@ def grouped_w4a8_linear(
         grid = (col_tiles, row_tiles) if block_m == 64 else (row_tiles, col_tiles)
         with current_omni_platform.device(x.device):
             quantized, row_scale = _quantize_grouped_rows(x, inv_smooth, routing, padded_k, gather)
-            block_k = _safe_block_k(x.device)
+            block_k = w4a8_block_k(x.device)
             _grouped_matmul[grid](
                 quantized,
                 row_scale,

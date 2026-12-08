@@ -12,6 +12,10 @@ import torch.distributed as dist
 from torch import Tensor, nn
 from torch.nn import functional as F
 
+from vllm_omni.diffusion.attention.layer import Attention
+from vllm_omni.diffusion.attention.parallel.ulysses import reshard_heads_to_tokens, reshard_tokens_to_heads
+
+from .kernels.refiner import refiner_affine as fused_refiner_affine
 from .kernels.rope import (
     RotaryPhases,
     apply_rotary,
@@ -23,9 +27,7 @@ from .utils import (
     ViduS3AvatarRefinerRequest,
     ViduS3EditingRefinerRequest,
     gather_sequence,
-    heads_to_sequence,
     sequence_counts,
-    sequence_to_heads,
     split_sequence,
 )
 from .weights import load_weights, resolve_checkpoint
@@ -38,6 +40,7 @@ class ViduS3DenseRefiner(nn.Module):
 
     ALLOWED_GEMM_BACKENDS = frozenset({"int8", "bf16"})
     DEFAULT_GEMM_BACKEND = "int8"
+    _repeated_blocks = ["RefinerBlock"]
 
     def __init__(
         self,
@@ -50,6 +53,7 @@ class ViduS3DenseRefiner(nn.Module):
         task: str = "avatar",
         cp_group: dist.ProcessGroup | None = None,
         tp_group=None,
+        fused_ops: bool = False,
     ) -> None:
         super().__init__()
         if task not in ("avatar", "editing"):
@@ -110,6 +114,7 @@ class ViduS3DenseRefiner(nn.Module):
                     quantized=gemm_backend == "int8",
                     cp_group=cp_group,
                     tp_group=tp_group,
+                    fused_ops=fused_ops,
                 )
                 for _ in range(depth)
             )
@@ -266,6 +271,16 @@ class RefinerAttention(nn.Module):
         super().__init__()
         self.cp_group = cp_group
         self.heads, self.head_dim = heads, hidden // heads
+        cp_size = dist.get_world_size(cp_group) if cp_group is not None else 1
+        self.attend = Attention(
+            heads // cp_size,
+            self.head_dim,
+            causal=False,
+            softmax_scale=self.head_dim**-0.5,
+            role="vidu_s3.refiner",
+            role_category="self",
+            skip_sequence_parallel=True,
+        )
         linear = Int8Linear if quantized else nn.Linear
         self.x_qkv = linear(hidden, 3 * hidden, bias=False, dtype=torch.bfloat16)
         self.x_proj = linear(hidden, hidden, bias=False, dtype=torch.bfloat16)
@@ -282,24 +297,27 @@ class RefinerAttention(nn.Module):
             )
 
     def project_qkv(self, value: Tensor, projection: Int8Linear | nn.Linear, counts: tuple[int, ...]) -> Tensor:
-        qkv = projection(value).unflatten(-1, (self.heads, 3, self.head_dim)).permute(1, 2, 0, 3, 4)
-        return sequence_to_heads(qkv, counts, self.cp_group)
+        qkv = projection(value).unflatten(-1, (self.heads, 3 * self.head_dim))
+        if self.cp_group is not None:
+            qkv = reshard_tokens_to_heads(qkv, counts, self.cp_group)
+        return qkv.unflatten(-1, (3, self.head_dim)).transpose(1, 2)
 
     def project_output(self, value: Tensor, projection: Int8Linear | nn.Linear, counts: tuple[int, ...]) -> Tensor:
-        local = heads_to_sequence(value, counts, self.cp_group)
-        return projection(local.permute(2, 0, 1, 3).flatten(2))
+        if self.cp_group is not None:
+            value = reshard_heads_to_tokens(value, counts, self.cp_group)
+        return projection(value.flatten(2))
 
     def forward(self, video: Tensor, audio: Tensor | None, video_rope, audio_rope):
         video_counts = sequence_counts(video_rope.cos.shape[0], self.cp_group)
         qkv = self.project_qkv(video, self.x_qkv, video_counts)
-        q, k, v = qkv.permute(2, 1, 0, 3, 4).unbind(-2)
+        q, k, v = qkv.unbind(-2)
         # Refiner keeps Q/K normalization and rotation in FP32 until this cast.
         q = apply_rotary(self.q_layernorm(q.float()), video_rope, output_dtype=q.dtype)
         k = apply_rotary(self.k_layernorm(k.float()), video_rope, output_dtype=k.dtype)
         if audio is not None:
             audio_counts = sequence_counts(audio_rope.cos.shape[0], self.cp_group)
             aqkv = self.project_qkv(audio, self.a_qkv, audio_counts)
-            aq, ak, av = aqkv.permute(2, 1, 0, 3, 4).unbind(-2)
+            aq, ak, av = aqkv.unbind(-2)
             aq = apply_rotary(self.a_q_layernorm(aq.float()), audio_rope, output_dtype=aq.dtype)
             ak = apply_rotary(self.a_k_layernorm(ak.float()), audio_rope, output_dtype=ak.dtype)
             q, k, v = (
@@ -307,13 +325,10 @@ class RefinerAttention(nn.Module):
                 torch.cat((k, ak), dim=2),
                 torch.cat((v, av), dim=2),
             )
-        # q, k and v are [batch, heads, tokens, head_dim], the layout SDPA
-        # attends over; the backbones transpose because they hold [batch,
-        # tokens, heads, head_dim]. The result returns as [tokens, heads, batch, head_dim].
-        out = F.scaled_dot_product_attention(q, k, v).permute(2, 1, 0, 3)
+        out = self.attend(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2))
         if audio is None:
             return self.project_output(out, self.x_proj, video_counts), None
-        x_out, a_out = out.split((sum(video_counts), sum(audio_counts)))
+        x_out, a_out = out.split((sum(video_counts), sum(audio_counts)), dim=1)
         return self.project_output(x_out, self.x_proj, video_counts), self.project_output(
             a_out, self.a_proj, audio_counts
         )
@@ -342,6 +357,7 @@ class RefinerBlock(nn.Module):
         quantized: bool,
         cp_group=None,
         tp_group=None,
+        fused_ops: bool = False,
     ):
         super().__init__()
         self.self_attention = RefinerAttention(
@@ -351,7 +367,15 @@ class RefinerBlock(nn.Module):
             quantized=quantized,
             cp_group=cp_group,
         )
-        self.x_mlp = GatedMLP(hidden, ffn, quantized=quantized, dtype=torch.bfloat16, tp_group=tp_group)
+        self.affine = fused_refiner_affine if fused_ops else refiner_affine
+        self.x_mlp = GatedMLP(
+            hidden,
+            ffn,
+            quantized=quantized,
+            dtype=torch.bfloat16,
+            tp_group=tp_group,
+            fused_swiglu=fused_ops and quantized and tp_group is None,
+        )
         self.x_adamod = RefinerAdaLN(hidden)
         self.a_adamod = RefinerAdaLN(hidden) if avatar else None
         if avatar:
@@ -361,6 +385,7 @@ class RefinerBlock(nn.Module):
                 quantized=quantized,
                 dtype=torch.bfloat16,
                 tp_group=tp_group,
+                fused_swiglu=fused_ops and quantized and tp_group is None,
             )
 
     def precompute_adaln(self, embeddings: tuple[Tensor, ...]) -> None:
@@ -382,21 +407,21 @@ class RefinerBlock(nn.Module):
         if isinstance(selector, int):
             xs, xg, xms, xmg = xs[selector], xg[selector], xms[selector], xmg[selector]
             selector = None
-        video_input = refiner_affine(video, xs, selector=selector)
+        video_input = self.affine(video, xs, selector=selector)
         audio_input = None
         if audio is not None:
             audio_attn_scale, ag, ams, amg = self.a_modulation.unbind(0)
-            audio_input = refiner_affine(audio, audio_attn_scale)
+            audio_input = self.affine(audio, audio_attn_scale)
         vx, ax = self.self_attention(video_input, audio_input, video_rope, audio_rope)
-        video = refiner_affine(vx, xg, video, selector=selector)
-        video_input = refiner_affine(video, xms, selector=selector)
+        video = self.affine(vx, xg, video, selector=selector)
+        video_input = self.affine(video, xms, selector=selector)
         video_update = self.x_mlp(video_input)
-        video = refiner_affine(video_update, xmg, video, selector=selector)
+        video = self.affine(video_update, xmg, video, selector=selector)
         if audio is not None:
-            audio = refiner_affine(ax, ag, audio)
-            audio_input = refiner_affine(audio, ams)
+            audio = self.affine(ax, ag, audio)
+            audio_input = self.affine(audio, ams)
             audio_update = self.a_mlp(audio_input)
-            audio = refiner_affine(audio_update, amg, audio)
+            audio = self.affine(audio_update, amg, audio)
         return video, audio
 
 

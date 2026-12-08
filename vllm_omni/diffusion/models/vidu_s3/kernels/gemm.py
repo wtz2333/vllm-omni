@@ -4,12 +4,22 @@
 # ruff: noqa: N803  # Triton kernel arguments keep the math names X, M, K, BLOCK_*
 """Groupwise INT8 and W4A8 linear projections (Triton kernels)."""
 
+from collections.abc import Callable
+from functools import cache
+
 import torch
 from torch import Tensor
 from vllm.triton_utils import tl, triton
 from vllm.triton_utils import tldevice as libdevice
 
 from vllm_omni.platforms import current_omni_platform
+
+
+@cache
+def w4a8_block_k(device: torch.device) -> int:
+    """Use the smaller integer dot tile on SM120 to avoid a Triton lowering bug."""
+    capability = current_omni_platform.get_device_capability(device.index or 0)
+    return 64 if capability is not None and capability.major >= 12 else 128
 
 
 @triton.jit
@@ -28,6 +38,7 @@ def _quantize_groups(
     GROUP_SIZE: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    SWIGLU: tl.constexpr,
 ):
     rows = tl.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
     group = tl.program_id(1).to(tl.int64)
@@ -35,7 +46,14 @@ def _quantize_groups(
     columns = group * GROUP_SIZE + lanes
     valid = (rows[:, None] < M) & (lanes[None, :] < GROUP_SIZE)
     offsets = rows[:, None] * K + columns[None, :]
-    values = tl.load(X + offsets, valid, other=0).to(tl.float32)
+    if SWIGLU:
+        packed_offsets = rows[:, None] * (2 * K) + columns[None, :]
+        gate = tl.load(X + packed_offsets, valid, other=0).to(tl.float32)
+        up = tl.load(X + packed_offsets + K, valid, other=0).to(tl.float32)
+        gate = tl.div_rn(gate, 1.0 + libdevice.exp(-gate))
+        values = (gate * up).to(X.dtype.element_ty).to(tl.float32)
+    else:
+        values = tl.load(X + offsets, valid, other=0).to(tl.float32)
     amax = tl.reduce(tl.abs(values), axis=1, combine_fn=_maximum_with_nan)
     scale = tl.maximum(amax, 1.0e-6, propagate_nan=tl.PropagateNan.ALL) * (1.0 / 127.0)
     quantized = libdevice.nearbyint(tl.div_rn(values, scale[:, None]))
@@ -88,8 +106,10 @@ def _grouped_matmul(
     )
 
 
-def _quantize_rows(flat: Tensor, group_size: int) -> tuple[Tensor, Tensor]:
+def _quantize_rows(flat: Tensor, group_size: int, *, swiglu: bool = False) -> tuple[Tensor, Tensor]:
     m, k = flat.shape
+    if swiglu:
+        k //= 2
     groups = k // group_size
     quantized = torch.empty((m, k), device=flat.device, dtype=torch.int8)
     scales = torch.empty((m, groups), device=flat.device, dtype=torch.float32)
@@ -105,6 +125,7 @@ def _quantize_rows(flat: Tensor, group_size: int) -> tuple[Tensor, Tensor]:
             group_size,
             16,
             block_k,
+            swiglu,
             num_warps=4,
             enable_fp_fusion=False,
         )
@@ -139,17 +160,18 @@ def _int8_matmul(quantized, scales, weight, weight_scale, output):
     )
 
 
-def int8_linear(x: Tensor, weight: Tensor, weight_scale: Tensor) -> Tensor:
+def int8_linear(x: Tensor, weight: Tensor, weight_scale: Tensor, *, swiglu: bool = False) -> Tensor:
     """Apply [N,K] INT8 weights with FP32 [N,K/G] scales; keep x's dtype and leading shape."""
     if not x.is_cuda or x.dtype not in (torch.float16, torch.bfloat16, torch.float32):
         raise ValueError("INT8 linear requires CUDA FP16, BF16 or FP32 activations")
-    k = x.shape[-1]
     if weight.ndim != 2 or weight_scale.ndim != 2:
         raise ValueError("INT8 weights and scales must be two-dimensional")
+    k = weight.shape[-1]
     n, groups = weight_scale.shape
     if (
         weight.shape[0] != n
-        or weight.shape[1] != k
+        or x.shape[-1] != (2 * k if swiglu else k)
+        or not groups
         or k % groups
         or weight.device != x.device
         or weight.dtype != torch.int8
@@ -159,12 +181,12 @@ def int8_linear(x: Tensor, weight: Tensor, weight_scale: Tensor) -> Tensor:
         or not weight_scale.is_contiguous()
     ):
         raise ValueError("INT8 weight/scale shapes, dtypes and contiguity must match the input")
-    flat = x.reshape(-1, k).contiguous()
+    flat = x.reshape(-1, x.size(-1)).contiguous()
     m = flat.shape[0]
     output = torch.empty((m, n), device=x.device, dtype=x.dtype)
     if m:
         with current_omni_platform.device(x.device):
-            quantized, scales = _quantize_rows(flat, k // groups)
+            quantized, scales = _quantize_rows(flat, k // groups, swiglu=swiglu)
             _int8_matmul(quantized, scales, weight, weight_scale, output)
     return output.reshape(*x.shape[:-1], n)
 
@@ -231,7 +253,7 @@ def _packed_matmul(
             other=0,
         ).to(tl.int32)
         magnitude = (nibble & 7) * scale
-        b = tl.where((nibble & 8) != 0, -magnitude, magnitude).to(tl.int8)
+        b = (magnitude * (1 - 2 * (nibble >> 3))).to(tl.int8)
         accumulator = tl.dot(a, b, accumulator, out_dtype=tl.int32)
 
     row_scale = tl.load(ROW_SCALE + rows, rows < M, other=0)
@@ -274,7 +296,8 @@ def _packed_matmul_into(
     output: Tensor,
 ) -> None:
     m, n = output.shape
-    _packed_matmul[(triton.cdiv(m, 16), triton.cdiv(n, 64))](
+    block_m = 32 if m >= 64 else 16
+    _packed_matmul[(triton.cdiv(m, block_m), triton.cdiv(n, 64))](
         quantized,
         row_scale,
         weight,
@@ -284,9 +307,9 @@ def _packed_matmul_into(
         m,
         n,
         quantized.shape[1],
-        16,
+        block_m,
         64,
-        128,
+        w4a8_block_k(quantized.device),
         num_warps=4,
         num_stages=3,
         enable_fp_fusion=False,
@@ -299,6 +322,8 @@ def w4a8_linear(
     group_scale: Tensor,
     channel_scale: Tensor,
     inv_smooth: Tensor,
+    *,
+    gather_rows: Callable[[Tensor], Tensor] | None = None,
 ) -> Tensor:
     """Apply the inverse-smoothed W4A8 projection with rowwise A8 quantization."""
     if not x.is_cuda or x.dtype not in (torch.float16, torch.bfloat16, torch.float32):
@@ -325,10 +350,16 @@ def w4a8_linear(
                 "W4A8 weights and scales must have their declared dtype, be contiguous and share x's device"
             )
     flat = x.reshape(-1, k).contiguous()
-    m = flat.shape[0]
-    output = torch.empty((m, n), device=x.device, dtype=x.dtype)
-    if m:
-        with current_omni_platform.device(x.device):
-            quantized, row_scale = _w4a8_quantize_rows(flat, inv_smooth)
+    if gather_rows is not None and x.ndim != 2:
+        raise ValueError("Gathered W4A8 projections require a token matrix")
+    with current_omni_platform.device(x.device):
+        quantized, row_scale = _w4a8_quantize_rows(flat, inv_smooth)
+        if gather_rows is not None:
+            packed = torch.cat((quantized, row_scale.view(torch.int8).view(-1, 4)), dim=1)
+            packed = gather_rows(packed)
+            quantized = packed[:, :padded_k].contiguous()
+            row_scale = packed[:, padded_k:].contiguous().view(torch.float32).flatten()
+        output = torch.empty((quantized.size(0), n), device=x.device, dtype=x.dtype)
+        if output.size(0):
             _packed_matmul_into(quantized, row_scale, weight, group_scale, channel_scale, output)
-    return output.reshape(*x.shape[:-1], n)
+    return output if gather_rows is not None else output.reshape(*x.shape[:-1], n)

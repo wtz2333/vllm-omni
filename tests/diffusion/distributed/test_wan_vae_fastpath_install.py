@@ -23,6 +23,7 @@ from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import (
     DistributedAutoencoderKLWan,
     OmniAutoencoderKLWan,
+    WanDecodeState,
 )
 from vllm_omni.diffusion.distributed.autoencoders.wan_vae_fastpath import (
     REPORT_ATTR,
@@ -152,6 +153,56 @@ def test_omni_wan_vae_decode_override_is_bitwise_exact(dtype: torch.dtype) -> No
     if dtype is torch.float32:
         assert torch.equal(actual_tiled, expected_tiled)
     assert actual_tiled.shape == expected_tiled.shape
+
+
+@torch.no_grad()
+def test_wan_decode_windows_are_independent_of_encoding_and_other_videos() -> None:
+    torch.manual_seed(0)
+    vae = OmniAutoencoderKLWan(**TINY_RESIDUAL_PATCH2).eval()
+    latents = torch.randn(1, 4, 3, 6, 8)
+    other_latents = torch.randn_like(latents)
+    expected = vae.decode(latents).sample
+    other_expected = vae.decode(other_latents).sample
+    install_wan_vae_fastpath(vae)
+    state, other_state = WanDecodeState(), WanDecodeState()
+
+    opening = vae.decode_window(latents[:, :, :1], state)
+    other_opening = vae.decode_window(other_latents[:, :, :1], other_state)
+    vae.encode(opening[:, :, -1:])
+    tail = vae.decode_window(latents[:, :, 1:], state)
+    other_tail = vae.decode_window(other_latents[:, :, 1:], other_state)
+
+    torch.testing.assert_close(torch.cat((opening, tail), dim=2), expected, rtol=0, atol=0)
+    torch.testing.assert_close(torch.cat((other_opening, other_tail), dim=2), other_expected, rtol=0, atol=0)
+    torch.testing.assert_close(vae.decode(latents).sample, expected, rtol=0, atol=0)
+
+
+@torch.no_grad()
+def test_failed_wan_decode_window_does_not_commit_partial_state() -> None:
+    torch.manual_seed(0)
+    vae = OmniAutoencoderKLWan(**TINY_RESIDUAL).eval()
+    latents = torch.randn(1, 4, 3, 6, 8)
+    state = WanDecodeState()
+    opening = vae.decode_window(latents[:, :, :1], state)
+
+    calls = 0
+
+    def fail_second_frame(_module, _args):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("interrupted decode")
+
+    hook = vae.decoder.register_forward_pre_hook(fail_second_frame)
+    try:
+        with pytest.raises(RuntimeError, match="interrupted decode"):
+            vae.decode_window(latents[:, :, 1:], state)
+    finally:
+        hook.remove()
+
+    tail = vae.decode_window(latents[:, :, 1:], state)
+    expected = vae.decode(latents).sample
+    torch.testing.assert_close(torch.cat((opening, tail), dim=2), expected, rtol=0, atol=0)
 
 
 def test_omni_wan_vae_decode_preserves_autograd() -> None:

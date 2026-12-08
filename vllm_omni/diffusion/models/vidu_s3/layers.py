@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 
 import torch
 from torch import Tensor, nn
@@ -69,8 +70,12 @@ class GatedMLP(nn.Module):
         quantized: bool = False,
         tp_group=None,
         dtype: torch.dtype | None = None,
+        fused_swiglu: bool = False,
     ):
         super().__init__()
+        if fused_swiglu and (not quantized or tp_group is not None):
+            raise ValueError("Fused Vidu S3 SwiGLU requires a non-TP INT8 FFN")
+        self.fused_swiglu = fused_swiglu
         self.tp_group = tp_group
         if tp_group is not None:
             import torch.distributed as dist
@@ -109,7 +114,10 @@ class GatedMLP(nn.Module):
                 )
 
     def forward(self, x: Tensor) -> Tensor:
-        gate, up = self.linear_fc1(x).chunk(2, dim=-1)
+        packed = self.linear_fc1(x)
+        if self.fused_swiglu:
+            return self.linear_fc2(packed, swiglu=True)
+        gate, up = packed.chunk(2, dim=-1)
         hidden = (F.silu(gate.float()) * up.float()).to(x.dtype)
         if self.tp_group is None:
             return self.linear_fc2(hidden)
@@ -172,10 +180,10 @@ class Int8Linear(nn.Module):
         )
         self.bias = nn.Parameter(torch.empty(out_features, dtype=dtype)) if bias else None
 
-    def forward(self, x: Tensor) -> Tensor:
+    def forward(self, x: Tensor, *, swiglu: bool = False) -> Tensor:
         from .kernels.gemm import int8_linear
 
-        out = int8_linear(x, self.weight, self.weight_scale)
+        out = int8_linear(x, self.weight, self.weight_scale, swiglu=swiglu)
         return out if self.bias is None else out + self.bias
 
 
@@ -205,12 +213,14 @@ class W4A8Linear(nn.Module):
         self.register_buffer("inv_smooth", torch.empty(padded, dtype=torch.float32))
         self.bias = nn.Parameter(torch.empty(out_features, dtype=dtype)) if bias else None
 
-    def forward(self, x: Tensor) -> Tensor:
+    def forward(self, x: Tensor, *, gather_rows: Callable[[Tensor], Tensor] | None = None) -> Tensor:
         from .kernels.gemm import w4a8_linear
 
         if x.shape[-1] != self.in_features:
             raise ValueError(f"Expected {self.in_features} input channels, got {x.shape[-1]}")
-        out = w4a8_linear(x, self.weight, self.group_scale, self.channel_scale, self.inv_smooth)
+        out = w4a8_linear(
+            x, self.weight, self.group_scale, self.channel_scale, self.inv_smooth, gather_rows=gather_rows
+        )
         return out if self.bias is None else out + self.bias
 
 

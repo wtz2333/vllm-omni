@@ -76,7 +76,10 @@ FLUX3_MAX_INPUT_IMAGES = 10
 
 
 _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
-    "ViduS3Pipeline": DiffusionModelMetadata(final_output_type="video"),
+    "ViduS3Pipeline": DiffusionModelMetadata(
+        final_output_type="video",
+        default_attention_backends=tuple((major, "TORCH_SDPA") for major in (8, 9, 10, 11, 12)),
+    ),
     "StableAudioPipeline": DiffusionModelMetadata(final_output_type="audio", supports_audio_generation=True),
     "StableAudio3Pipeline": DiffusionModelMetadata(final_output_type="audio", supports_audio_generation=True),
     "LTX2TextToAudioPipeline": DiffusionModelMetadata(final_output_type="audio", supports_audio_generation=True),

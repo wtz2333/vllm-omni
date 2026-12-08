@@ -287,8 +287,20 @@ The default of 1152 tokens covers the 512 preset at common aspect ratios.
 Increasing the limit increases the GPU reservation before serving.
 `model_config.stage_residency` selects `resident` or `cpu_offload` for the
 backbone and refiner. `auto` keeps both resident on GPUs with at least 64 GiB
-and otherwise alternates them between CPU and GPU. The AR KV and active stage
-must fit together.
+and otherwise alternates them between CPU and GPU using shared host staging.
+The AR KV and active stage must fit together. Offline requests may set
+`stage_residency: resident` to retain the three video stages across requests.
+
+The shared attention backend configuration accepts the `vidu_s3.backbone`
+and `vidu_s3.refiner` roles. The default on supported CUDA devices is
+`TORCH_SDPA`. Set `model_config.fused_refiner_ops: true` to enable the optional
+fused refiner normalization and INT8 SwiGLU path.
+
+Single-GPU resident realtime Editing Mini can set `diffusion_use_graph: true` to capture
+steady-state full-window denoising. Using `enforce_eager: false` requests
+regional compilation for the same deployment. Set
+`model_config.ar_diffusion_kv_config.warmup_cudagraph: true` to exercise a
+resident rollout at startup, including eager kernel initialization.
 
 ## Request fields
 
@@ -338,9 +350,9 @@ the Vidu S3-specific status and topology.
 | Sequence parallel | Mini only; Ulysses across the whole run (`ulysses_degree` 1, 2 or 4), no ring or allgather | [Sequence parallel](../../docs/user_guide/diffusion/parallelism/sequence_parallel.md) |
 | Tensor parallel | Pro only; exactly TP4 over four GPUs, sharding attention heads, MoE experts, VAE and text encoder | [Tensor parallel](../../docs/user_guide/diffusion/parallelism/tensor_parallel.md) |
 | Text-encoder placement | One copy on rank 0 without TP (CUDA or host); sharded over the TP ranks with TP | — |
-| VAE parallelism | Not wired to `vae_patch_parallel_size`; Pro's codec shards encode and decode spatially over the TP ranks | [VAE parallelism](../../docs/user_guide/diffusion/parallelism/vae_parallelism.md) |
+| VAE parallelism | Mini can set `vae_patch_parallel_size` to its full Ulysses degree. Pro uses its full TP group. | [VAE parallelism](../../docs/user_guide/diffusion/parallelism/vae_parallelism.md) |
 | CFG parallel, pipeline parallel, HSDP | Not supported; rejected at construction | [Feature matrix](../../docs/user_guide/diffusion_features.md) |
-| Batching and CUDA graphs | One request at a time, eager execution only | [Feature matrix](../../docs/user_guide/diffusion_features.md) |
+| Batching and CUDA graphs | One request at a time. Single-GPU resident realtime Editing Mini supports opt-in steady-state graphs. | [Feature matrix](../../docs/user_guide/diffusion_features.md) |
 | Online serving | AR-Diffusion streaming with the realtime deploy configs | [Realtime WebSocket](#realtime-websocket) |
 | Stage residency | Optional whole-stage CPU offload of the backbone and refiner for realtime profiles | [Realtime WebSocket](#realtime-websocket) |
 | Cache acceleration and LoRA | Not supported | [Feature matrix](../../docs/user_guide/diffusion_features.md) |

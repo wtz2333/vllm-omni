@@ -21,6 +21,7 @@ import json
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Literal
 
 import numpy as np
@@ -28,6 +29,8 @@ import torch
 import torch.distributed as dist
 from PIL import Image, ImageDraw, ImageFont
 from torch import Tensor
+
+from vllm_omni.diffusion.attention.parallel.ulysses import reshard_heads_to_tokens, reshard_tokens_to_heads
 
 # ===========================================================================
 # Collectives
@@ -85,43 +88,21 @@ def sequence_to_heads(value: Tensor, counts: Sequence[int], group: dist.ProcessG
     """[local tokens, all heads, ...] -> [all tokens, local heads, ...]."""
     if group is None:
         return value
-    size = len(counts)
-    local = counts[dist.get_rank(group)]
-    heads = value.shape[1] // size
     tail = value.shape[2:]
     if sum(counts) == 0:
-        return value.new_empty((0, heads, *tail))
-    send = value.reshape(local, size, heads, *tail).movedim(1, 0).contiguous()
-    send = send.reshape(size * local, heads, *tail)
-    output = value.new_empty((sum(counts), heads, *tail))
-    dist.all_to_all_single(
-        output,
-        send,
-        output_split_sizes=list(counts),
-        input_split_sizes=[local] * size,
-        group=group,
-    )
-    return output
+        return value.new_empty((0, value.size(1) // len(counts), *tail))
+    output = reshard_tokens_to_heads(value.flatten(2)[None], counts, group)[0]
+    return output.unflatten(-1, tail)
 
 
 def heads_to_sequence(value: Tensor, counts: Sequence[int], group: dist.ProcessGroup | None) -> Tensor:
     """[all tokens, local heads, ...] -> [local tokens, all heads, ...]."""
     if group is None:
         return value
-    size = len(counts)
     if sum(counts) == 0:
-        return value.new_empty((0, size * value.shape[1], *value.shape[2:]))
-    local = counts[dist.get_rank(group)]
-    output = value.new_empty((size * local, *value.shape[1:]))
-    dist.all_to_all_single(
-        output,
-        value.contiguous(),
-        output_split_sizes=[local] * size,
-        input_split_sizes=list(counts),
-        group=group,
-    )
-    output = output.reshape(size, local, *value.shape[1:]).movedim(0, 1)
-    return output.flatten(1, 2).contiguous()
+        return value.new_empty((0, len(counts) * value.size(1), *value.shape[2:]))
+    output = reshard_heads_to_tokens(value.flatten(2)[None], counts, group)[0]
+    return output.unflatten(-1, value.shape[2:])
 
 
 def gather_heads(value: Tensor, group: dist.ProcessGroup | None) -> Tensor:
@@ -295,6 +276,18 @@ def validate_prompt_segments(segments: list[PromptSegment], duration: float | No
 _WATERMARK_TEXT = "AI-generated"
 
 
+@lru_cache(maxsize=16)
+def _watermark_alpha(size: int, device: torch.device) -> torch.Tensor:
+    try:
+        font = ImageFont.truetype("DejaVuSans.ttf", size=size)
+    except OSError:
+        font = ImageFont.load_default(size=size)
+    left, top, right, bottom = font.getbbox(_WATERMARK_TEXT)
+    mask = Image.new("L", (right - left + 1, bottom - top + 1))
+    ImageDraw.Draw(mask).text((-left, -top), _WATERMARK_TEXT, font=font, fill=255)
+    return torch.from_numpy(np.array(mask)).to(device=device, dtype=torch.float32).div_(255)
+
+
 def watermark_frames(frames: torch.Tensor) -> torch.Tensor:
     """Stamp the mandatory "AI-generated" watermark on every frame.
 
@@ -311,20 +304,11 @@ def watermark_frames(frames: torch.Tensor) -> torch.Tensor:
     if frames.ndim == 4:
         frames = frames.unsqueeze(0)
     width, height = frames.size(-1), frames.size(-2)
-    size = max(18, width // 32)
-    try:
-        font = ImageFont.truetype("DejaVuSans.ttf", size=size)
-    except OSError:
-        font = ImageFont.load_default(size=size)
-    left, top, right, bottom = font.getbbox(_WATERMARK_TEXT)
-    mask = Image.new("L", (right - left + 1, bottom - top + 1))
-    draw = ImageDraw.Draw(mask)
-    draw.text((-left, -top), _WATERMARK_TEXT, font=font, fill=255)
-    alpha = torch.from_numpy(np.array(mask)).to(device=frames.device, dtype=torch.float32).div_(255)
+    alpha = _watermark_alpha(max(18, width // 32), frames.device)
     # Blend in [0, 1] space, then return to [-1, 1].  The first step is
     # out-of-place: ``frames`` is an inference tensor from the decoder, and
     # in-place updates on those are forbidden outside inference mode.
-    pixels = frames.mul(0.5).add(0.5).clamp(0, 1)
+    pixels = frames.mul(0.5).add_(0.5).clamp_(0, 1)
     h, w = min(alpha.shape[0], height - 1), min(alpha.shape[1], width - 1)
     alpha = alpha[:h, :w]
     y, x = max(0, height - h - 10), max(0, width - w - 10)

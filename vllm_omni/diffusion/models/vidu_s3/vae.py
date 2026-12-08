@@ -10,15 +10,8 @@ LightVAE checkpoint (``decoder_base_dim=64``).  Both are loaded into a single
 
 Chunked causal decode
 ---------------------
-A video is decoded one refiner window at a time, and each window continues the
-causal decoder state (``vae._feat_map``) left by the previous one.  Two paths
-would break that chain without the ``OmniAutoencoderKLWan`` support hooks:
-
-* ``decode`` clears the cache on every call, so ``decode_chunk`` passes
-  ``keep_cache=True`` with an explicit ``first_chunk``.
-* Editing re-encodes the last decoded frame between windows, and every Wan
-  encode path calls ``clear_cache()``, which also drops the decoder state.
-  ``encode`` therefore restores the decoder's ``_feat_map`` afterwards.
+One Wan decode state carries causal features between refiner windows.
+Re-encoding the last frame between windows uses a separate encoder cache.
 
 Weight layout on disk::
 
@@ -29,6 +22,7 @@ Weight layout on disk::
 from __future__ import annotations
 
 from pathlib import Path
+from typing import NamedTuple
 
 import torch
 import torch.distributed as dist
@@ -37,7 +31,9 @@ from torch import nn
 
 from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import (
     OmniAutoencoderKLWan,
+    WanDecodeState,
 )
+from vllm_omni.diffusion.distributed.utils import sync_stage_errors
 
 # ---------------------------------------------------------------------------
 # Architecture constants
@@ -174,6 +170,12 @@ UNIFIED_CONFIG = {**VAE_BASE_CONFIG, "decoder_base_dim": 64}
 # ---------------------------------------------------------------------------
 
 
+class DecodedWindow(NamedTuple):
+    frames: torch.Tensor
+    last_frame: torch.Tensor | None
+    num_frames: int
+
+
 class ViduS3VideoCodec(nn.Module):
     """Vidu S3 video codec backed by one ``OmniAutoencoderKLWan``.
 
@@ -193,19 +195,23 @@ class ViduS3VideoCodec(nn.Module):
         student: Path,
         group: dist.ProcessGroup | None = None,
         device: torch.device | str | int | None = None,
+        *,
+        error_group: dist.ProcessGroup | None = None,
     ) -> None:
         super().__init__()
+        if group is not None and dist.get_world_size(group) > 1 and error_group is None:
+            raise ValueError("Vidu S3 parallel VAE requires a CPU error group")
         self.group = group
+        self.error_group = error_group
+        self._error_status = torch.zeros((), dtype=torch.int32, device="cpu")
         self.vae: OmniAutoencoderKLWan = self.load_vae(teacher, student)
-        # create _feat_map now so encode() always has decoder state to restore
-        self.vae.clear_cache()
+        self.decode_state = WanDecodeState()
 
         mean = torch.tensor(LATENTS_MEAN, dtype=torch.bfloat16).view(1, 48, 1, 1, 1)
         std = torch.tensor(LATENTS_STD, dtype=torch.bfloat16).view_as(mean)
         self.register_buffer("mean", mean, persistent=False)
         self.register_buffer("inv_std", 1 / std, persistent=False)
         device = torch.device("cuda", device) if isinstance(device, int) else torch.device(device or "cpu")
-        self.causal_decode_started = False
         self.to(device).eval().requires_grad_(False)
 
     @property
@@ -283,68 +289,56 @@ class ViduS3VideoCodec(nn.Module):
         When ``world_size == 1`` the encode runs locally without any
         collective. Otherwise each rank encodes a horizontal/vertical shard
         and the results are all-gathered.
-
-        diffusers' ``AutoencoderKLWan._encode`` calls ``clear_cache()`` on its
-        first line (and again when it returns), which would wipe the decoder's
-        causal ``_feat_map`` accumulated by ``decode_chunk``.  Save and restore
-        the decoder state around the encode so the causal decode chain
-        survives.  Only ``_feat_map`` needs restoring: every decoder call
-        resets ``_conv_idx`` itself and ``_conv_num`` never changes.
         """
-        saved_feat_map = self.vae._feat_map
-        try:
+        size = 1 if self.group is None else dist.get_world_size(self.group)
+        if size == 1:
             pixels = pixels.to(self.mean)
-            size = 1 if self.group is None else dist.get_world_size(self.group)
-            if size == 1:
-                use_tiling = not image and pixels.size(-2) * pixels.size(-1) > 1376 * 224
-                result = (self.encode_tiles(pixels) if use_tiling else self.encode_tile(pixels)).float()
-            else:
-                rank = dist.get_rank(self.group)
-                h, w = pixels.shape[-2:]
-                pad_h, pad_w = (-h // 16) % size, (-w // 16) % size
-                axis = -1 if pad_w <= pad_h else -2
-                pad = min(pad_h, pad_w)
-                original = pixels.size(axis) // 16
-                pixels = F.pad(pixels, (0, 16 * pad, 0, 0) if axis == -1 else (0, 0, 0, 16 * pad))
-                width = pixels.size(axis) // (16 * size)
-                start = rank * width
-                left = min(max(start - 1, 0), max(0, width * size - width - 2))
-                end = min(left + width + 2, width * size)
-                local = pixels.narrow(axis, left * 16, (end - left) * 16)
-                use_tiling = not image and local.size(-2) * local.size(-1) > 1376 * 224
-                z = self.encode_tiles(local) if use_tiling else self.encode_tile(local)
-                z = z.narrow(axis, start - left, width).contiguous()
-                parts = [torch.empty_like(z) for rank_index in range(size)]
-                dist.all_gather(parts, z, group=self.group)
-                result = torch.cat(parts, dim=axis).narrow(axis, 0, original).float()
-            return result
-        finally:
-            # Restore the decoder state wiped by the encoder's clear_cache().
-            self.vae._feat_map = saved_feat_map
+            use_tiling = not image and pixels.size(-2) * pixels.size(-1) > 1376 * 224
+            return (self.encode_tiles(pixels) if use_tiling else self.encode_tile(pixels)).float()
+
+        assert self.error_group is not None
+        rank = dist.get_rank(self.group)
+        with sync_stage_errors("Vidu S3 VAE encode allocation", self.error_group, self._error_status):
+            pixels = pixels.to(self.mean)
+            h, w = pixels.shape[-2:]
+            pad_h, pad_w = (-h // 16) % size, (-w // 16) % size
+            axis = -1 if pad_w <= pad_h else -2
+            pad = min(pad_h, pad_w)
+            original = pixels.size(axis) // 16
+            pixels = F.pad(pixels, (0, 16 * pad, 0, 0) if axis == -1 else (0, 0, 0, 16 * pad))
+            width = pixels.size(axis) // (16 * size)
+            start = rank * width
+            left = min(max(start - 1, 0), max(0, width * size - width - 2))
+            end = min(left + width + 2, width * size)
+            local = pixels.narrow(axis, left * 16, (end - left) * 16)
+            use_tiling = not image and local.size(-2) * local.size(-1) > 1376 * 224
+            z = self.encode_tiles(local) if use_tiling else self.encode_tile(local)
+            z = z.narrow(axis, start - left, width).contiguous()
+            parts = [torch.empty_like(z) for _ in range(size)]
+        dist.all_gather(parts, z, group=self.group)
+        with sync_stage_errors("Vidu S3 VAE latent assembly", self.error_group, self._error_status):
+            latents = torch.cat(parts, dim=axis).narrow(axis, 0, original).float()
+        return latents
 
     # ── decode ───────────────────────────────────────────────────────────────
 
     @torch.inference_mode()
     def reset_causal_state(self) -> None:
-        self.vae.clear_cache()
-        self.causal_decode_started = False
+        self.decode_state = WanDecodeState()
 
     @torch.inference_mode()
-    def decode_chunk(self, z: torch.Tensor) -> torch.Tensor:
-        """Causally decode one latent window; preserves decoder ``_feat_map``.
+    def decode_chunk(self, z: torch.Tensor, *, needs_reference: bool) -> DecodedWindow:
+        """Causally decode one latent window.
 
-        Returns ``[1, 3, F, H, W]`` float32 in ``[-1, 1]``.
-
-        ``_decode_temporal(keep_cache=True)`` skips the ``clear_cache()`` at
-        the end of each chunk; the decoder's ``_feat_map`` therefore survives
-        the interleaved ``encode()`` calls that build the next chunk's editing
-        reference.
+        The output rank owns the full clip. Other ranks only receive the
+        last frame when it will be encoded as the next window's reference.
         """
         size = 1 if self.group is None else dist.get_world_size(self.group)
         z_scaled = self.from_latent(z)
 
         if size == 1:
-            return self.decode_local(z_scaled)
+            frames = self.decode_local(z_scaled)
+            return DecodedWindow(frames, frames[:, :, -1:] if needs_reference else None, frames.size(2))
 
         rank = dist.get_rank(self.group)
         axis = -2 if z_scaled.size(-2) >= z_scaled.size(-1) else -1
@@ -363,23 +357,30 @@ class ViduS3VideoCodec(nn.Module):
         start = sum(widths[:rank])
         left = max(0, start - halo)
         end = min(total, start + widths[rank] + halo)
-        local = z_scaled.narrow(axis, left, end - left)
-        pixels = self.decode_local(local)
-        pixels = pixels.narrow(axis, (start - left) * 16, widths[rank] * 16).contiguous()
-        pad = (max(widths) - widths[rank]) * 16
-        padded = F.pad(pixels, (0, pad) if axis == -1 else (0, 0, 0, pad))
-        parts = [torch.empty_like(padded) for rank_width in widths]
-        dist.all_gather(parts, padded, group=self.group)
-        return torch.cat([p.narrow(axis, 0, w * 16) for p, w in zip(parts, widths)], dim=axis)
+        assert self.error_group is not None
+        dst = dist.get_global_rank(self.group, 0)
+        with sync_stage_errors("Vidu S3 VAE gather allocation", self.error_group, self._error_status):
+            local = z_scaled.narrow(axis, left, end - left)
+            pixels = self.decode_local(local)
+            pixels = pixels.narrow(axis, (start - left) * 16, widths[rank] * 16).contiguous()
+            pad = (max(widths) - widths[rank]) * 16
+            padded = F.pad(pixels, (0, pad) if axis == -1 else (0, 0, 0, pad))
+            parts = [torch.empty_like(padded) for _ in widths] if rank == 0 else None
+        dist.gather(padded, parts, dst=dst, group=self.group)
+        frame_shape = (pixels.size(0), pixels.size(1), 1, z_scaled.size(-2) * 16, z_scaled.size(-1) * 16)
+        last_frame = None
+        with sync_stage_errors("Vidu S3 VAE frame assembly", self.error_group, self._error_status):
+            if parts is not None:
+                frames = torch.cat(
+                    [part.narrow(axis, 0, width * 16) for part, width in zip(parts, widths, strict=True)], dim=axis
+                )
+            else:
+                frames = pixels.new_empty((frame_shape[0], frame_shape[1], 0, *frame_shape[-2:]))
+            if needs_reference:
+                last_frame = frames[:, :, -1:].contiguous() if rank == 0 else pixels.new_empty(frame_shape)
+        if last_frame is not None:
+            dist.broadcast(last_frame, src=dst, group=self.group)
+        return DecodedWindow(frames, last_frame, pixels.size(2))
 
     def decode_local(self, z_scaled: torch.Tensor) -> torch.Tensor:
-        """Single-rank frame-by-frame causal decode via ``_decode_temporal``."""
-        result = self.vae._decode_temporal(
-            z_scaled,
-            keep_cache=True,
-            first_chunk=not self.causal_decode_started,
-            return_dict=False,
-        )
-        self.causal_decode_started = True
-        # _decode_temporal(keep_cache=True) returns a tuple (tensor,)
-        return result[0].float()
+        return self.vae.decode_window(z_scaled, self.decode_state).float()

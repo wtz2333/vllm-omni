@@ -93,7 +93,8 @@ def clone_static(value: Any) -> Any:
     if isinstance(value, dict):
         return {key: clone_static(item) for key, item in value.items()}
     if isinstance(value, tuple):
-        return tuple(clone_static(item) for item in value)
+        items = tuple(clone_static(item) for item in value)
+        return type(value)(*items) if hasattr(type(value), "_fields") else items
     if isinstance(value, list):
         return [clone_static(item) for item in value]
     if isinstance(value, (*_PRIMITIVES, torch.device, torch.dtype, torch.Size)):
@@ -169,7 +170,7 @@ class GraphedForward:
 
     def __init__(
         self,
-        module: nn.Module,
+        module: nn.Module | Callable[..., Any],
         *,
         device: torch.device,
         max_entries: int = 16,
@@ -358,7 +359,8 @@ def _clone_outputs(outputs: Any) -> Any:
     if isinstance(outputs, torch.Tensor):
         return outputs.clone()
     if isinstance(outputs, tuple):
-        return tuple(_clone_outputs(item) for item in outputs)
+        items = tuple(_clone_outputs(item) for item in outputs)
+        return type(outputs)(*items) if hasattr(type(outputs), "_fields") else items
     if isinstance(outputs, list):
         return [_clone_outputs(item) for item in outputs]
     if isinstance(outputs, dict):
