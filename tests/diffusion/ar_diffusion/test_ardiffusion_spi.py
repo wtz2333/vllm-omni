@@ -79,6 +79,94 @@ def test_lse_merge_matches_concatenated_attention(batched):
     assert all(left > right for left, right in zip(distances, distances[1:]))
 
 
+def test_three_way_lse_merge_matches_weighted_attention_and_converges_to_native():
+    rng = torch.Generator().manual_seed(73)
+    query = torch.randn(2, 4, 3, 8, generator=rng)
+    sizes = (5, 3, 2)
+    keys = [torch.randn(2, size, 3, 8, generator=rng) for size in sizes]
+    values = [torch.randn(2, size, 3, 8, generator=rng) for size in sizes]
+    partials = [spi.sdpa_with_lse(query, key, value) for key, value in zip(keys, values, strict=True)]
+    native = _sdpa(query, torch.cat(keys[:2], dim=1), torch.cat(values[:2], dim=1))
+    key, value = torch.cat(keys, dim=1), torch.cat(values, dim=1)
+
+    distances = []
+    for beta in (1.0, 0.5, 0.1, 0.01, 1e-6, 0.0):
+        weights = (1.0, 1.0 - beta, beta)
+        actual = spi.merge_lse_components(
+            [(*partial, weight) for partial, weight in zip(partials, weights, strict=True)]
+        )
+        bias = torch.tensor(weights).log().repeat_interleave(torch.tensor(sizes))[None, :]
+        expected = F.scaled_dot_product_attention(
+            query.transpose(1, 2), key.transpose(1, 2), value.transpose(1, 2), attn_mask=bias
+        ).transpose(1, 2)
+        torch.testing.assert_close(actual, expected, atol=1e-5, rtol=0)
+        distances.append((actual - native).abs().max().item())
+
+    assert all(left > right for left, right in zip(distances, distances[1:]))
+    assert distances[-2] < 1e-5
+
+
+@pytest.mark.parametrize(
+    ("dtype", "head_size", "batched", "flash_error"),
+    [
+        (torch.bfloat16, 64, True, None),
+        (torch.float16, 64, False, None),
+        (torch.bfloat16, 264, True, None),
+        (torch.float16, 64, True, RuntimeError("unsupported Flash head alignment")),
+        (torch.bfloat16, 64, False, NotImplementedError("Flash kernel unavailable")),
+    ],
+)
+def test_sdpa_with_lse_routes_cuda_low_precision_to_fused_aten(monkeypatch, dtype, head_size, batched, flash_error):
+    batch = 2 if batched else 1
+    query = torch.zeros(batch, 5, 3, head_size, dtype=dtype)
+    key = torch.ones(batch, 7, 3, head_size, dtype=dtype)
+    value = torch.full_like(key, 2.0)
+    expected = torch.full_like(query, 0.5)
+    lse = torch.arange(batch * 3 * 5, dtype=torch.float64).reshape(batch, 3, 5)
+    flash = Mock(return_value=(expected.transpose(1, 2), lse, *[None] * 7), side_effect=flash_error)
+    efficient = Mock(return_value=(expected.transpose(1, 2), F.pad(lse, (0, 27)), None, None))
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _: True))
+    monkeypatch.setattr(torch.ops.aten, "_scaled_dot_product_flash_attention", flash)
+    monkeypatch.setattr(torch.ops.aten, "_scaled_dot_product_efficient_attention", efficient)
+
+    inputs = (query, key, value) if batched else (query[0], key[0], value[0])
+    output, actual_lse = spi.sdpa_with_lse(*inputs, softmax_scale=0.125)
+    torch.testing.assert_close(output, expected if batched else expected[0], atol=0, rtol=0)
+    torch.testing.assert_close(actual_lse, (lse if batched else lse[0].transpose(0, 1)).float(), atol=0, rtol=0)
+    assert flash.call_count == (1 if head_size <= 256 else 0)
+    assert efficient.call_count == (1 if head_size > 256 or flash_error is not None else 0)
+    for kernel, options in (
+        (flash, {"return_debug_mask": False}),
+        (efficient, {"attn_bias": None, "compute_log_sumexp": True}),
+    ):
+        if kernel.called:
+            assert kernel.call_args.kwargs == dict(dropout_p=0.0, is_causal=False, scale=0.125, **options)
+            for actual, original in zip(kernel.call_args.args, (query, key, value), strict=True):
+                assert actual.is_contiguous()
+                torch.testing.assert_close(actual, original.transpose(1, 2), atol=0, rtol=0)
+
+
+def test_attention_with_donor_passes_query_dtype_to_sdpa(monkeypatch):
+    query = torch.zeros(3, 2, 8, dtype=torch.bfloat16)
+    key = torch.zeros(4, 2, 8)
+    value = torch.zeros_like(key, dtype=query.dtype)
+    donor_key = key[:2].to(query.dtype)
+    donor_value = torch.full_like(donor_key, 5.0, dtype=torch.float32)
+    sdpa = Mock(wraps=spi.sdpa_with_lse)
+    monkeypatch.setattr(spi, "sdpa_with_lse", sdpa)
+
+    output = spi.attention_with_donor(query, key, value, (donor_key, donor_value), 0.5)
+    assert sdpa.call_count == 2
+    for call, (expected_key, expected_value) in zip(
+        sdpa.call_args_list, ((key, value), (donor_key, donor_value)), strict=True
+    ):
+        actual_query, actual_key, actual_value, _ = call.args
+        assert actual_query is query
+        torch.testing.assert_close(actual_key, expected_key.to(query.dtype), atol=0, rtol=0)
+        torch.testing.assert_close(actual_value, expected_value.to(query.dtype), atol=0, rtol=0)
+    torch.testing.assert_close(output, torch.ones_like(query), atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("beta", [-1.0, float("nan"), float("inf")])
 def test_invalid_attention_weight_is_rejected(beta):
     value = torch.ones(1, 1, 1)

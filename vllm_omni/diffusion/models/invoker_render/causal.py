@@ -31,7 +31,7 @@ from vllm_omni.experimental.ar_diffusion.kv_cache.segmented import (
     SegmentHandle,
     SegmentSnapshot,
 )
-from vllm_omni.experimental.ar_diffusion.spi import attention_with_donor, validate_attention_weight
+from vllm_omni.experimental.ar_diffusion.spi import merge_lse_components, sdpa_with_lse, validate_attention_weight
 
 from .schedule import DEFAULT_RECENT_LATENTS, Window, WindowPlanner
 from .spi import (
@@ -106,24 +106,29 @@ class InvokerRenderAttention(TaoMateH3StreamingAttention):
         if not context.read_history:
             keys, values = keys[-used:], values[-used:]
         elif context.overlay_weight is not None and context.overlay_weight > 0.0:
-            spans = context.cache.overlay_donor_spans()
-            if spans:
+            beta = context.overlay_weight
+            overlay = context.cache.active_read_overlay
+            spans = () if overlay is None else overlay.replaced_row_spans + overlay.appended_row_spans
+            # Unit weights use the unweighted overlay attention call.
+            if spans and beta != 1.0:
                 if proxy_tokens or context.mode is StreamMode.CLEAN_COMMIT:
                     raise RuntimeError("Weighted overlays require a denoise probe without a fused proxy commit")
+                assert overlay is not None
                 donor_rows = [slice(start, stop) for start, stop in spans]
                 native_rows = [slice(0, spans[0][0])]
                 native_rows.extend(slice(left[1], right[0]) for left, right in zip(spans, spans[1:]))
                 native_rows.append(slice(spans[-1][1], None))
-                merged = attention_with_donor(
-                    q[:used],
-                    torch.cat([keys[rows] for rows in native_rows]),
-                    torch.cat([values[rows] for rows in native_rows]),
-                    (
-                        torch.cat([keys[rows] for rows in donor_rows]),
-                        torch.cat([values[rows] for rows in donor_rows]),
-                    ),
-                    context.overlay_weight,
-                    self.attention.softmax_scale,
+                components = [
+                    (torch.cat([keys[span] for span in rows]), torch.cat([values[span] for span in rows]), weight)
+                    for rows, weight in ((native_rows, 1.0), (donor_rows, beta))
+                ]
+                if beta < 1.0:
+                    original = overlay.replaced_native_kv(self.layer_index)
+                    if original is not None:
+                        components.append((*original, 1.0 - beta))
+                scale = self.attention.softmax_scale
+                merged = merge_lse_components(
+                    [(*sdpa_with_lse(q[:used], key, value, scale), weight) for key, value, weight in components]
                 )
                 return merged if used == q.shape[0] else torch.cat((merged, torch.zeros_like(q[used:])))
         metadata = self.attention._with_kv_cache_dtype(None)

@@ -224,8 +224,10 @@ class TestSegmentedKVSPI(unittest.TestCase):
 
         with state.read_overlay(ReadOverlaySpec(drop=(h1,), replace={h2: donor})) as overlay:
             self.assertEqual(overlay.skip_tokens, 4)
+            self.assertEqual(overlay.replaced_row_spans, ((3, 7),))
             for layer in range(cache.num_layers):
                 k, v = state.assemble(layer, empty, empty, media, -media)
+                torch.testing.assert_close(overlay.replaced_native_kv(layer), native_snaps[2].layers[layer])
                 expected_k = torch.cat(
                     (native_snaps[0].layers[layer][0], donor.layers[layer][0], native_snaps[3].layers[layer][0], media)
                 )
@@ -240,6 +242,46 @@ class TestSegmentedKVSPI(unittest.TestCase):
             torch.testing.assert_close(k_buf[: state.history_tokens], staging_before[layer][0], rtol=0, atol=0)
             torch.testing.assert_close(v_buf[: state.history_tokens], staging_before[layer][1], rtol=0, atol=0)
 
+        owner.close()
+
+    def test_read_overlay_appends_donors_after_history_and_restores_native_rows(self):
+        cache = make_cache()
+        owner = make_state(cache)
+        state = owner.segmented("main")
+        handles = append(state, (3, 5), offset=11)
+        native = state.snapshot_segments(handles)
+        donors = native[::-1]
+        pool = cache.manager.block_pool
+        free_blocks = pool.get_num_free_blocks()
+        media, condition = rows(2, 90), rows(1, -9)
+
+        state.prepare_layer_views(2, 1)
+        with state.read_overlay(ReadOverlaySpec(append=donors)) as overlay:
+            self.assertTrue(overlay.applied)
+            self.assertEqual(overlay.appended_row_spans, ((8, 13), (13, 16)))
+            self.assertEqual(overlay.replaced_row_spans, ())
+            self.assertEqual(state.handles, handles)
+            self.assertEqual(pool.get_num_free_blocks(), free_blocks)
+            for layer in range(cache.num_layers):
+                keys, values = state.assemble(layer, condition, -condition, media, -media)
+                expected_keys, expected_values = zip(*(snap.layers[layer] for snap in (*native, *donors)))
+                torch.testing.assert_close(keys, torch.cat((*expected_keys, media, condition)), rtol=0, atol=0)
+                torch.testing.assert_close(values, torch.cat((*expected_values, -media, -condition)), rtol=0, atol=0)
+            self.assertEqual(overlay.effective_rows, 19)
+
+        self.assertTrue(overlay.restored)
+        self.assertFalse(state.overlay_active)
+        self.assertEqual(state.handles, handles)
+        self.assertEqual(pool.get_num_free_blocks(), free_blocks)
+        for expected, actual in zip(native, state.snapshot_segments(handles), strict=True):
+            torch.testing.assert_close(actual.layers, expected.layers, rtol=0, atol=0)
+        media_snapshot = state.snapshot_assembled_media()
+        for layer in range(cache.num_layers):
+            torch.testing.assert_close(media_snapshot.layers[layer], (media, -media), rtol=0, atol=0)
+            keys, values = state.assemble(layer, condition, -condition, media, -media)
+            expected_keys, expected_values = zip(*(snap.layers[layer] for snap in native))
+            torch.testing.assert_close(keys, torch.cat((*expected_keys, media, condition)), rtol=0, atol=0)
+            torch.testing.assert_close(values, torch.cat((*expected_values, -media, -condition)), rtol=0, atol=0)
         owner.close()
 
     def test_read_overlay_restores_native_staging_on_exception(self):
@@ -257,13 +299,16 @@ class TestSegmentedKVSPI(unittest.TestCase):
             (k[: state.history_tokens].clone(), v[: state.history_tokens].clone()) for k, v in state._staging().layers
         ]
 
+        free_blocks = cache.manager.block_pool.get_num_free_blocks()
         with self.assertRaisesRegex(RuntimeError, "simulated denoise failure"):
-            with state.read_overlay(ReadOverlaySpec(drop=(h0,), replace={h1: donor})) as overlay:
+            with state.read_overlay(ReadOverlaySpec(drop=(h0,), replace={h1: donor}, append=(donor,))) as overlay:
+                self.assertEqual(overlay.appended_row_spans, ((9, 14),))
                 state.assemble(0, rows(0), rows(0), rows(2, 1), -rows(2, 1))
                 raise RuntimeError("simulated denoise failure")
 
         self.assertFalse(state.overlay_active)
         self.assertTrue(overlay.restored)
+        self.assertEqual(cache.manager.block_pool.get_num_free_blocks(), free_blocks)
         for layer, (k_buf, v_buf) in enumerate(state._staging().layers):
             torch.testing.assert_close(k_buf[: state.history_tokens], staging_before[layer][0], rtol=0, atol=0)
             torch.testing.assert_close(v_buf[: state.history_tokens], staging_before[layer][1], rtol=0, atol=0)
@@ -383,6 +428,10 @@ class TestSegmentedKVSPI(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "dtype"):
             with state.read_overlay(ReadOverlaySpec(replace={h0: wrong_dtype})):
                 pass
+        with self.assertRaisesRegex(ValueError, "dtype"):
+            with state.read_overlay(ReadOverlaySpec(append=(wrong_dtype,))):
+                pass
+        self.assertFalse(state.overlay_active)
         owner.close()
 
 

@@ -15,7 +15,12 @@ import torch
 import torch.nn.functional as F
 
 import vllm_omni.diffusion.models.invoker_render.pipeline as invoker_pipeline
-from vllm_omni.diffusion.models.invoker_render.causal import CausalSession, InvokerRenderAttention, euler_step
+from vllm_omni.diffusion.models.invoker_render.causal import (
+    CausalSession,
+    InvokerRenderAttention,
+    _CausalContext,
+    euler_step,
+)
 from vllm_omni.diffusion.models.invoker_render.codec import DecodeState
 from vllm_omni.diffusion.models.invoker_render.proxy import ProxyPacket
 from vllm_omni.diffusion.models.invoker_render.schedule import Window
@@ -36,7 +41,7 @@ from vllm_omni.diffusion.worker.utils import StepRequestState
 from vllm_omni.experimental.ar_diffusion.capability import ARDiffusionKVBranchSpec, ARDiffusionSegmentedKVSpec
 from vllm_omni.experimental.ar_diffusion.kv_cache.config import ARDiffusionKVConfig
 from vllm_omni.experimental.ar_diffusion.kv_cache.manager import ARDiffusionKVCache
-from vllm_omni.experimental.ar_diffusion.kv_cache.segmented import ReadOverlaySpec, SegmentHandle
+from vllm_omni.experimental.ar_diffusion.kv_cache.segmented import ReadOverlaySpec, SegmentHandle, SegmentSnapshot
 from vllm_omni.experimental.ar_diffusion.kv_cache.state import ARDiffusionKVState
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
@@ -258,53 +263,107 @@ class TestInvokerRenderSPI(unittest.TestCase):
         self.assertFalse(event.pixel_output)
         self.assertEqual((event.chunk_frames, event.delivered_frames), (9, 9))
 
-    def test_overlay_step_weights_gate_exact_lse_merge(self):
-        def probe(weights, *, drop=False, attach=True):
-            owner = make_kv_state(make_segmented_cache())
-            kv = owner.segmented("video")
-            session = make_session(_DeterministicStreamingDiT(real_attention=True))
-            packets = make_proxy_packets(3)
-            assert session.append(packets[0], eos=False) == ()
-            (opening,) = session.append(packets[1], eos=False)
-            run_window(session, kv, opening)
+    def _probe_weighted_overlay(self, make_overlay=None, weights=None):
+        owner = make_kv_state(make_segmented_cache())
+        kv = owner.segmented("video")
+        session = make_session(_DeterministicStreamingDiT(real_attention=True))
+        packets = make_proxy_packets(3)
+        assert session.append(packets[0], eos=False) == ()
+        (opening,) = session.append(packets[1], eos=False)
+        run_window(session, kv, opening)
 
-            def directive(event):
-                handle = event.handles[-1][1]
-                (original,) = event.cache.snapshot_segments((handle,))
-                donor = replace(original, layers=tuple((key, value + 1) for key, value in original.layers))
-                overlay = ReadOverlaySpec(drop=(handle,)) if drop else ReadOverlaySpec(replace={handle: donor})
-                return WindowExecutionDirective(read_overlay=overlay, overlay_step_weights=weights)
+        def directive(event):
+            handle = event.handles[-1][1]
+            (original,) = event.cache.snapshot_segments((handle,))
+            donor = replace(original, layers=tuple((key, value + 1) for key, value in original.layers))
+            return WindowExecutionDirective(read_overlay=make_overlay(handle, donor), overlay_step_weights=weights)
 
-            hook = _RecordingHook(directive_fn=directive)
-            if attach:
-                session.set_lifecycle_hook(hook)
+        hook = _RecordingHook(directive_fn=directive)
+        if make_overlay is not None:
+            session.set_lifecycle_hook(hook)
+        try:
             (window,) = session.append(packets[2], eos=False)
             latents = session.prepare(kv, window)
-            try:
-                output = session.predict(kv, window, latents, 0)
-                overlays = [cast(DenoiseStepEvent, ev).overlay for name, ev in hook.events if name == "step_begin"]
-                return output, bool(overlays and overlays[0] is not None)
-            finally:
-                session.set_lifecycle_hook(None)
-                owner.close()
+            output = session.predict(kv, window, latents, 0)
+            overlays = [cast(DenoiseStepEvent, ev).overlay for name, ev in hook.events if name == "step_begin"]
+            return output, bool(overlays and overlays[0] is not None)
+        finally:
+            session.set_lifecycle_hook(None)
+            owner.close()
 
-        native, _ = probe(None, attach=False)
-        for weights in ({0: 0.0}, {1: 1.0}):
-            bypass, read_overlay = probe(weights)
-            self.assertFalse(read_overlay)
-            self.assertTrue(torch.equal(bypass, native))
-        full, read_overlay = probe({0: 1.0})
-        self.assertTrue(read_overlay)
-        concatenated, _ = probe(None)
-        torch.testing.assert_close(full, concatenated, atol=1e-5, rtol=0)
-        partial, _ = probe({0: 0.1})
-        without_donor, _ = probe({0: 1.0}, drop=True)
-        self.assertLess((partial - without_donor).norm().item(), (full - without_donor).norm().item())
-        self.assertGreater((partial - without_donor).norm().item(), 0)
+    def _assert_overlay_weight_converges(self, make_overlay):
+        native, _ = self._probe_weighted_overlay()
+        unweighted, active = self._probe_weighted_overlay(make_overlay)
+        self.assertTrue(active)
+        distances = []
+        for beta in (1.0, 0.5, 0.1, 0.01, 0.0):
+            output, active = self._probe_weighted_overlay(make_overlay, {0: beta})
+            self.assertEqual(active, beta > 0.0)
+            if beta == 1.0:
+                torch.testing.assert_close(output, unweighted, atol=1e-5, rtol=0)
+            elif beta == 0.0:
+                self.assertTrue(torch.equal(output, native))
+            distances.append((output - native).abs().max().item())
+        self.assertTrue(all(left > right for left, right in zip(distances, distances[1:])), distances)
+        near_native, active = self._probe_weighted_overlay(make_overlay, {0: 1e-6})
+        self.assertTrue(active)
+        torch.testing.assert_close(near_native, native, atol=1e-5, rtol=0)
+        return native
+
+    def test_overlay_step_weights_gate_exact_lse_merge(self):
+        def make_overlay(handle, donor):
+            return ReadOverlaySpec(replace={handle: donor})
+
+        native = self._assert_overlay_weight_converges(make_overlay)
+        bypass, active = self._probe_weighted_overlay(make_overlay, {1: 1.0})
+        self.assertFalse(active)
+        self.assertTrue(torch.equal(bypass, native))
         for beta in (-1.0, float("nan"), float("inf")):
             directive = WindowExecutionDirective(read_overlay=ReadOverlaySpec(), overlay_step_weights={0: beta})
             with self.assertRaisesRegex(ValueError, "finite and non-negative"):
                 directive.weight_for_step(0)
+
+    def test_append_overlay_step_weights_converge_to_native(self):
+        self._assert_overlay_weight_converges(lambda _, donor: ReadOverlaySpec(append=(donor,)))
+
+    def test_overlay_weights_combine_append_replace_and_drop(self):
+        owner = make_kv_state(make_segmented_cache())
+        kv = owner.segmented("video")
+        attention = _DeterministicStreamingDiT(real_attention=True).attention
+        assert attention is not None
+        attention.layer_index = 0
+        rng = torch.Generator().manual_seed(139)
+
+        def rows(count):
+            return torch.randn(count, NUM_KV_HEADS, HEAD_SIZE, generator=rng)
+
+        def snapshot(count):
+            return SegmentSnapshot(count, tuple((rows(count), rows(count)) for _ in range(NUM_LAYERS)))
+
+        dropped, original, retained, replacement, appended = (snapshot(count) for count in (2, 3, 4, 3, 5))
+        drop_handle, replace_handle, _ = kv.import_segments((dropped, original, retained))
+        query, key, value = (rows(2) for _ in range(3))
+        empty = torch.empty(0, dtype=torch.long)
+        beta = 0.25
+        context = _CausalContext(kv, StreamMode.NOISY, empty, empty, 2, media_span=(0, 2), overlay_weight=beta)
+        spec = ReadOverlaySpec(drop=(drop_handle,), replace={replace_handle: replacement}, append=(appended,))
+        try:
+            with kv.read_overlay(spec):
+                kv.prepare_layer_views(2, 0)
+                actual = attention._streaming_attention(query, key, value, context)
+        finally:
+            owner.close()
+
+        parts = (original.layers[0], retained.layers[0], replacement.layers[0], appended.layers[0], (key, value))
+        weights = torch.tensor((1.0 - beta, 1.0, beta, beta, 1.0))
+        bias = weights.log().repeat_interleave(torch.tensor([k.shape[0] for k, _ in parts]))[None, :]
+        expected = F.scaled_dot_product_attention(
+            query.transpose(0, 1),
+            torch.cat([k for k, _ in parts]).transpose(0, 1),
+            torch.cat([v for _, v in parts]).transpose(0, 1),
+            attn_mask=bias,
+        ).transpose(0, 1)
+        torch.testing.assert_close(actual, expected, atol=1e-5, rtol=0)
 
     def test_no_hook_and_noop_hook_match_elementwise(self):
         kv_cache = make_segmented_cache()

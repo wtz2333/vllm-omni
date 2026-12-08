@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal, Protocol, runtime_checkable
 
@@ -30,6 +30,25 @@ class ShardingMetadata:
             raise ValueError(f"AR-Diffusion sharding mismatch: expected {self}, got {other}")
 
 
+def _fused_sdpa_with_lse(
+    query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, scale: float
+) -> tuple[torch.Tensor, torch.Tensor]:
+    q, k, v = (tensor.transpose(1, 2).contiguous() for tensor in (query, key, value))
+    if q.shape[-1] <= 256 and q.shape[-1] == v.shape[-1]:
+        try:
+            return torch.ops.aten._scaled_dot_product_flash_attention(
+                q, k, v, dropout_p=0.0, is_causal=False, return_debug_mask=False, scale=scale
+            )[:2]
+        except torch.OutOfMemoryError:
+            raise
+        except (NotImplementedError, RuntimeError):
+            # Flash can reject the device or head alignment.
+            pass
+    return torch.ops.aten._scaled_dot_product_efficient_attention(
+        q, k, v, attn_bias=None, compute_log_sumexp=True, dropout_p=0.0, is_causal=False, scale=scale
+    )[:2]
+
+
 def sdpa_with_lse(
     query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, softmax_scale: float | None = None
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -51,21 +70,31 @@ def sdpa_with_lse(
     if unbatched:
         query, key, value = query.unsqueeze(0), key.unsqueeze(0), value.unsqueeze(0)
     batch, query_len, heads, head_size = query.shape
-    output = query.new_empty((batch, query_len, heads, value.shape[-1]))
-    lse = query.new_empty((batch, heads, query_len), dtype=torch.float32)
-    dtype = torch.float64 if query.dtype == torch.float64 else torch.float32
     scale = head_size**-0.5 if softmax_scale is None else softmax_scale
-    q = query.transpose(1, 2).to(dtype)
-    k = key.permute(0, 2, 3, 1).to(dtype)
-    v = value.transpose(1, 2).to(dtype)
-    key_len = key.shape[1]
-    # Bound the eager score workspace even for long video windows.
-    query_block = max(1, (1 << 23) // max(1, batch * heads * key_len))
-    for start in range(0, query_len, query_block):
-        stop = start + query_block
-        scores = (q[:, :, start:stop] @ k) * scale
-        lse[:, :, start:stop] = scores.logsumexp(dim=-1)
-        output[:, start:stop] = (scores.softmax(dim=-1) @ v).transpose(1, 2)
+    if (
+        query.is_cuda
+        and query.dtype in (torch.float16, torch.bfloat16)
+        and query.numel()
+        and key.numel()
+        and value.numel()
+    ):
+        output, lse = _fused_sdpa_with_lse(query, key.to(query.dtype), value.to(query.dtype), scale)
+        output, lse = output.transpose(1, 2), lse[:, :, :query_len].float()
+    else:
+        output = query.new_empty((batch, query_len, heads, value.shape[-1]))
+        lse = query.new_empty((batch, heads, query_len), dtype=torch.float32)
+        dtype = torch.float64 if query.dtype == torch.float64 else torch.float32
+        q = query.transpose(1, 2).to(dtype)
+        k = key.permute(0, 2, 3, 1).to(dtype)
+        v = value.transpose(1, 2).to(dtype)
+        key_len = key.shape[1]
+        # Bound the eager score workspace even for long video windows.
+        query_block = max(1, (1 << 23) // max(1, batch * heads * key_len))
+        for start in range(0, query_len, query_block):
+            stop = start + query_block
+            scores = (q[:, :, start:stop] @ k) * scale
+            lse[:, :, start:stop] = scores.logsumexp(dim=-1)
+            output[:, start:stop] = (scores.softmax(dim=-1) @ v).transpose(1, 2)
     if unbatched:
         return output[0], lse[0].transpose(0, 1)
     return output, lse
@@ -77,6 +106,36 @@ def validate_attention_weight(beta: float) -> float:
     return float(beta)
 
 
+def merge_lse_components(components: Sequence[tuple[torch.Tensor, torch.Tensor, float]]) -> torch.Tensor:
+    """Merge partial SDPA outputs using their logsumexp and softmax mass multipliers."""
+    if not components:
+        raise ValueError("At least one attention component is required")
+    reference = components[0][0]
+    outputs: list[torch.Tensor] = []
+    log_masses: list[torch.Tensor] = []
+    for output, lse, weight in components:
+        weight = validate_attention_weight(weight)
+        if weight > 0.0:
+            outputs.append(output)
+            log_masses.append(lse.float() + math.log(weight))
+    if not log_masses:
+        return torch.zeros_like(reference)
+
+    log_mass = torch.stack(log_masses)
+    # Empty K/V contributes no mass, including when every context is empty.
+    maximum = log_mass.amax(dim=0)
+    maximum = maximum.masked_fill(maximum == -torch.inf, 0.0)
+    weights = (log_mass - maximum).exp()
+    total = weights.sum(dim=0)
+    weights = weights / total.masked_fill(total == 0, 1)
+    if reference.ndim == 4:
+        weights = weights.transpose(-1, -2)
+    merged = torch.zeros_like(reference, dtype=torch.float32)
+    for weight_rows, output in zip(weights.unbind(), outputs, strict=True):
+        merged.addcmul_(weight_rows.unsqueeze(-1), output.float())
+    return merged.to(reference.dtype)
+
+
 def merge_lse_attention(
     o_native: torch.Tensor,
     lse_native: torch.Tensor,
@@ -85,20 +144,9 @@ def merge_lse_attention(
     beta: float,
 ) -> torch.Tensor:
     """Merge disjoint attention contexts with a positive multiplier on donor softmax mass."""
-    beta = validate_attention_weight(beta)
     if beta == 0.0:
         return o_native
-    native = lse_native.float()
-    donor = lse_donor.float() + math.log(beta)
-    m = torch.maximum(native, donor)
-    # Empty K/V has zero attention mass, including when both contexts are empty.
-    m = m.masked_fill(m == -torch.inf, 0.0)
-    w_native, w_donor = (native - m).exp(), (donor - m).exp()
-    if o_native.ndim == 4:
-        w_native, w_donor = w_native.transpose(1, 2), w_donor.transpose(1, 2)
-    w_native, w_donor = w_native.unsqueeze(-1), w_donor.unsqueeze(-1)
-    total = w_native + w_donor
-    return ((w_native * o_native + w_donor * o_donor) / total.masked_fill(total == 0, 1)).to(o_native.dtype)
+    return merge_lse_components(((o_native, lse_native, 1.0), (o_donor, lse_donor, beta)))
 
 
 def attention_with_donor(
@@ -109,12 +157,10 @@ def attention_with_donor(
     beta: float,
     softmax_scale: float | None = None,
 ) -> torch.Tensor:
-    # Keep both partial outputs in float32 until the weighted sum is complete.
-    q = query.float()
-    donor_key, donor_value = (tensor.to(device=q.device) for tensor in donor)
-    native_output, native_lse = sdpa_with_lse(q, key, value, softmax_scale)
-    donor_output, donor_lse = sdpa_with_lse(q, donor_key, donor_value, softmax_scale)
-    return merge_lse_attention(native_output, native_lse, donor_output, donor_lse, beta).to(query.dtype)
+    donor_key, donor_value = (tensor.to(query) for tensor in donor)
+    native_output, native_lse = sdpa_with_lse(query, key.to(query.dtype), value.to(query.dtype), softmax_scale)
+    donor_output, donor_lse = sdpa_with_lse(query, donor_key, donor_value, softmax_scale)
+    return merge_lse_attention(native_output, native_lse, donor_output, donor_lse, beta)
 
 
 @dataclass(frozen=True)

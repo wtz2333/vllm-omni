@@ -43,13 +43,14 @@ class ReadOverlaySpec:
     replace: Mapping[SegmentHandle, SegmentSnapshot] = field(default_factory=dict)
     drop: tuple[SegmentHandle, ...] = ()
     refresh: tuple[SegmentHandle, ...] = ()
+    append: tuple[SegmentSnapshot, ...] = ()
 
 
 @dataclass(frozen=True)
 class _OverlayWrite:
     start: int
     stop: int
-    slots: torch.Tensor | None = None
+    slots: torch.Tensor
     snapshot: SegmentSnapshot | None = None
 
 
@@ -73,6 +74,11 @@ class ScopedReadOverlay:
         self.skip_tokens = 0
         self._writes: tuple[_OverlayWrite, ...] = ()
         self._restore_spans: tuple[_RestoreSpan, ...] = ()
+        self._replaced_row_spans: tuple[tuple[int, int], ...] = ()
+        self._replaced_slots: torch.Tensor | None = None
+        self._append_snapshots: tuple[SegmentSnapshot, ...] = ()
+        self._appended_row_spans: tuple[tuple[int, int], ...] = ()
+        self._appended_layers: tuple[tuple[torch.Tensor, torch.Tensor], ...] = ()
         self._revision = -1
         self._staging_ref: SegmentedStaging | None = None
         self._active = False
@@ -107,18 +113,71 @@ class ScopedReadOverlay:
             return None
         return next(iter(self._layer_reads.values()))
 
+    @property
+    def replaced_row_spans(self) -> tuple[tuple[int, int], ...]:
+        """Replacement donor spans indexed relative to the overlaid attention view."""
+        return self._replaced_row_spans
+
+    @property
+    def appended_row_spans(self) -> tuple[tuple[int, int], ...]:
+        """Appended donor spans indexed relative to the overlaid attention view."""
+        return self._appended_row_spans
+
+    def replaced_native_kv(self, layer_idx: int) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Gather the original rows for replaced spans from the committed KV pages."""
+        if not self._active:
+            raise RuntimeError("ScopedReadOverlay is not active")
+        if self._replaced_slots is None:
+            return None
+        self._state._validate_layer(layer_idx)
+        cache = self._state.cache
+        return (
+            cache._k_pools[layer_idx].index_select(0, self._replaced_slots),
+            cache._v_pools[layer_idx].index_select(0, self._replaced_slots),
+        )
+
     def _configure(
         self,
         *,
         skip_tokens: int,
         writes: tuple[_OverlayWrite, ...],
         restore_spans: tuple[_RestoreSpan, ...],
+        append_snapshots: tuple[SegmentSnapshot, ...],
         revision: int,
     ) -> None:
         self.skip_tokens = skip_tokens
         self._writes = writes
         self._restore_spans = restore_spans
         self._revision = revision
+        replaced = [write for write in writes if write.snapshot is not None]
+        self._replaced_row_spans = tuple((write.start - skip_tokens, write.stop - skip_tokens) for write in replaced)
+        if len(replaced) == 1:
+            self._replaced_slots = replaced[0].slots
+        elif replaced:
+            self._replaced_slots = torch.cat([write.slots for write in replaced])
+        self._append_snapshots = append_snapshots
+        cursor = self._state.history_tokens - skip_tokens
+        appended_spans = []
+        for snapshot in append_snapshots:
+            stop = cursor + snapshot.num_tokens
+            appended_spans.append((cursor, stop))
+            cursor = stop
+        self._appended_row_spans = tuple(appended_spans)
+
+    def _stage_appended_layers(self, staging: SegmentedStaging) -> tuple[tuple[torch.Tensor, torch.Tensor], ...]:
+        # Keep donor buffers scoped so the native media offsets and staging capacity stay valid.
+        offset = self._appended_row_spans[0][0]
+        num_tokens = self._appended_row_spans[-1][1] - offset
+        layers = []
+        for layer_idx, (key, value) in enumerate(staging.layers):
+            key_append = key.new_empty((num_tokens, *key.shape[1:]))
+            value_append = value.new_empty((num_tokens, *value.shape[1:]))
+            for (start, stop), snapshot in zip(self._appended_row_spans, self._append_snapshots, strict=True):
+                key_donor, value_donor = snapshot.layers[layer_idx]
+                key_append[start - offset : stop - offset].copy_(key_donor)
+                value_append[start - offset : stop - offset].copy_(value_donor)
+            layers.append((key_append, value_append))
+        return tuple(layers)
 
     def _apply(self, staging: SegmentedStaging) -> None:
         if not self._active:
@@ -127,23 +186,35 @@ class ScopedReadOverlay:
             raise RuntimeError("Cannot apply a read overlay while a segmented KV commit is active")
         if staging.owner is not self._state or staging.revision != self._revision:
             raise RuntimeError("Segmented staging identity or revision changed before applying read overlay")
-        if self._writes:
-            k_pools = self._state.cache._k_pools
-            v_pools = self._state.cache._v_pools
-            for layer_idx, (key, value) in enumerate(staging.layers):
-                for write in self._writes:
-                    k_rows = key[write.start : write.stop]
-                    v_rows = value[write.start : write.stop]
-                    if write.snapshot is not None:
-                        k_donor, v_donor = write.snapshot.layers[layer_idx]
-                        k_rows.copy_(k_donor)
-                        v_rows.copy_(v_donor)
-                    else:
-                        assert write.slots is not None
-                        torch.index_select(k_pools[layer_idx], 0, write.slots, out=k_rows)
-                        torch.index_select(v_pools[layer_idx], 0, write.slots, out=v_rows)
+        try:
+            if self._append_snapshots and not self._appended_layers:
+                self._appended_layers = self._stage_appended_layers(staging)
+            if self._writes:
+                k_pools = self._state.cache._k_pools
+                v_pools = self._state.cache._v_pools
+                for layer_idx, (key, value) in enumerate(staging.layers):
+                    for write in self._writes:
+                        k_rows = key[write.start : write.stop]
+                        v_rows = value[write.start : write.stop]
+                        if write.snapshot is not None:
+                            k_donor, v_donor = write.snapshot.layers[layer_idx]
+                            k_rows.copy_(k_donor)
+                            v_rows.copy_(v_donor)
+                        else:
+                            torch.index_select(k_pools[layer_idx], 0, write.slots, out=k_rows)
+                            torch.index_select(v_pools[layer_idx], 0, write.slots, out=v_rows)
+        except BaseException:
+            staging.revision = -1
+            self._applied = False
+            raise
         self._staging_ref = staging
         self._applied = True
+
+    def _deactivate(self) -> None:
+        self._appended_layers = ()
+        self._replaced_slots = None
+        self._staging_ref = None
+        self._active = False
 
     def _record_layer_read(self, layer_idx: int, row_count: int) -> None:
         previous = self.effective_rows
@@ -232,16 +303,16 @@ class ARDiffusionSegmentedKVState:
     def overlay_active(self) -> bool:
         return self._active_overlay is not None
 
+    @property
+    def active_read_overlay(self) -> ScopedReadOverlay | None:
+        return self._active_overlay
+
     def overlay_donor_spans(self) -> tuple[tuple[int, int], ...]:
-        """Rows replaced by donors, indexed relative to the overlaid attention view."""
+        """All donor spans indexed relative to the overlaid attention view."""
         overlay = self._active_overlay
         if overlay is None:
             return ()
-        return tuple(
-            (write.start - overlay.skip_tokens, write.stop - overlay.skip_tokens)
-            for write in overlay._writes
-            if write.snapshot is not None
-        )
+        return overlay.replaced_row_spans + overlay.appended_row_spans
 
     def _check_open(self) -> None:
         if self._closed:
@@ -418,6 +489,7 @@ class ARDiffusionSegmentedKVState:
         drop_handles = tuple(spec.drop)
         refresh_handles = tuple(spec.refresh)
         replace_map = dict(spec.replace)
+        append_snapshots = tuple(spec.append)
         if len(drop_handles) != len(set(drop_handles)):
             raise ValueError("ReadOverlaySpec.drop must not contain duplicate handles")
         if len(refresh_handles) != len(set(refresh_handles)):
@@ -432,6 +504,8 @@ class ARDiffusionSegmentedKVState:
                 raise ValueError("ReadOverlaySpec references a handle that is not currently retained")
         for handle, snapshot in replace_map.items():
             self._validate_snapshot(snapshot, expected_tokens=handle.num_tokens)
+        for snapshot in append_snapshots:
+            self._validate_snapshot(snapshot)
 
         native_spans: list[tuple[int, int, SegmentHandle]] = []
         offset = 0
@@ -447,10 +521,8 @@ class ARDiffusionSegmentedKVState:
             if handle in drop_set:
                 continue
             stop = cursor + handle.num_tokens
-            if handle in replace_map:
-                writes.append(_OverlayWrite(cursor, stop, snapshot=replace_map[handle]))
-            elif handle in refresh_set or cursor != orig_start:
-                writes.append(_OverlayWrite(cursor, stop, slots=self._allocations[handle].slots))
+            if handle in replace_map or handle in refresh_set or cursor != orig_start:
+                writes.append(_OverlayWrite(cursor, stop, self._allocations[handle].slots, replace_map.get(handle)))
             cursor = stop
 
         restore_spans: list[_RestoreSpan] = []
@@ -463,6 +535,7 @@ class ARDiffusionSegmentedKVState:
             skip_tokens=skip_tokens,
             writes=tuple(writes),
             restore_spans=tuple(restore_spans),
+            append_snapshots=append_snapshots,
             revision=self._revision,
         )
         overlay._active = True
@@ -473,14 +546,12 @@ class ARDiffusionSegmentedKVState:
                 overlay._apply(staging)
             except BaseException:
                 self._active_overlay = None
-                overlay._active = False
-                if staging.owner is self:
-                    staging.revision = -1
+                overlay._deactivate()
                 raise
 
     def _exit_overlay(self, overlay: ScopedReadOverlay) -> None:
         if self._active_overlay is not overlay:
-            overlay._active = False
+            overlay._deactivate()
             return
         try:
             if overlay._applied and not self._closed:
@@ -509,7 +580,7 @@ class ARDiffusionSegmentedKVState:
             overlay._restored = True
         finally:
             self._active_overlay = None
-            overlay._active = False
+            overlay._deactivate()
 
     def prepare_layer_views(self, media_tokens: int, condition_tokens: int) -> None:
         """Admit the shape and stage history once, outside a captured forward.
@@ -555,7 +626,7 @@ class ARDiffusionSegmentedKVState:
         k_media: torch.Tensor,
         v_media: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Borrow the exact initialized ``[history | media | condition]`` rows for attention."""
+        """Return ``[history | appended donors | media | condition]`` rows for attention."""
         self._check_open()
         self._validate_layer(layer_idx)
         staging = self._staging()
@@ -594,8 +665,14 @@ class ARDiffusionSegmentedKVState:
         if not overlay._applied or overlay._staging_ref is not staging:
             raise RuntimeError("Segmented KV read overlay is not applied to current staging")
         start_row = overlay.skip_tokens
-        overlay._record_layer_read(layer_idx, end - start_row)
-        return key[start_row:end], value[start_row:end]
+        if overlay._appended_layers:
+            key_append, value_append = overlay._appended_layers[layer_idx]
+            key = torch.cat((key[start_row:start], key_append, key[start:end]))
+            value = torch.cat((value[start_row:start], value_append, value[start:end]))
+        else:
+            key, value = key[start_row:end], value[start_row:end]
+        overlay._record_layer_read(layer_idx, key.shape[0])
+        return key, value
 
     def begin_commit(self, segment_lengths: Sequence[int]) -> tuple[SegmentHandle, ...]:
         """Reserve one unpublished segment per contiguous current-media span."""
@@ -797,7 +874,7 @@ class ARDiffusionSegmentedKVState:
         if self._closed:
             return
         if self._active_overlay is not None:
-            self._active_overlay._active = False
+            self._active_overlay._deactivate()
             self._active_overlay = None
         self.rollback()
         for handle in tuple(self._allocations):
