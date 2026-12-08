@@ -12,8 +12,11 @@ from __future__ import annotations
 
 import json
 import subprocess
+from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 
+import av
 import pytest
 import torch
 from PIL import Image
@@ -201,12 +204,18 @@ def test_editing_default_frames_cover_the_whole_source(tmp_path):
     batch.sampling_params.num_frames = OmniDiffusionSamplingParams().num_frames
     assert batch.sampling_params.num_frames == 1  # the framework default, not a pinned value
     payload = build_payload(batch, "editing")
-    assert payload["num_frames"] == 10
+    source = pipeline_vidu_s3.load_video(
+        payload["video_path"], size=(32, 16), limit=payload["num_frames"], source_size=payload["source_size"]
+    )
+    assert source.size(2) == 10
 
 
 def test_editing_rejects_a_source_shorter_than_num_frames(tmp_path):
+    payload = build_payload(_batch(tmp_path, task="editing", num_frames=12), "editing")
     with pytest.raises(ValueError, match="at least 12"):
-        build_payload(_batch(tmp_path, task="editing", num_frames=12), "editing")
+        pipeline_vidu_s3.load_video(
+            payload["video_path"], size=(32, 16), limit=payload["num_frames"], source_size=payload["source_size"]
+        )
 
 
 @pytest.mark.parametrize(
@@ -524,8 +533,7 @@ def test_editing_encodes_media_at_backbone_area(tmp_path, monkeypatch):
     monkeypatch.setattr(pipeline, "load_vae", _VAE)
     monkeypatch.setattr(pipeline, "load_backbone", lambda: None)
     monkeypatch.setattr(pipeline, "run_backbone", lambda **kwargs: [])
-    monkeypatch.setattr(pipeline, "refine_and_decode", lambda **kwargs: [torch.zeros(1, 3, 1, 16, 16)])
-    monkeypatch.setattr(pipeline_vidu_s3, "encode_mp4", lambda *args, **kwargs: b"")
+    monkeypatch.setattr(pipeline, "refine_and_decode", lambda **kwargs: b"")
 
     portrait = tmp_path / "portrait.png"
     Image.new("RGBA", (480, 640), (0, 0, 0, 0)).save(portrait)
@@ -540,3 +548,22 @@ def test_editing_encodes_media_at_backbone_area(tmp_path, monkeypatch):
     # VAE grid padding frame; the 3:4 reference rounds down to 320x432.
     assert encoded["source"] == [(1, 3, 9, 288, 512)]
     assert encoded["reference"] == [(1, 3, 1, 432, 320)]
+
+
+def test_offline_mux_consumes_all_refiner_windows_in_order(tmp_path, monkeypatch):
+    pipeline = ViduS3Pipeline(od_config=_config_for(tmp_path, "avatar-mini"))
+    monkeypatch.setattr(pipeline, "load_refiner", lambda: None)
+    monkeypatch.setattr(pipeline, "load_vae", lambda: None)
+    monkeypatch.setattr(pipeline, "release", lambda: None)
+    monkeypatch.setattr(
+        pipeline, "_refine_window", lambda rollout, lr, index, *, last: torch.full((1, 3, 2, 16, 16), 2.0 * index - 1)
+    )
+    rollout = SimpleNamespace(output_rank=True, soundtrack=torch.zeros(2, 8000))
+    mp4 = pipeline.refine_and_decode(
+        windows=[torch.empty(0), torch.empty(0)], rollout=rollout, group=SimpleNamespace(world_size=1)
+    )
+    with av.open(BytesIO(mp4)) as container:
+        assert container.streams.audio[0].sample_rate == 48000
+        pixels = [frame.to_ndarray(format="rgb24").mean() for frame in container.decode(video=0)]
+    assert len(pixels) == 4
+    assert max(pixels[:2]) < min(pixels[2:])

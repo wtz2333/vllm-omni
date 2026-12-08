@@ -6,13 +6,19 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 from PIL import Image
 
 from tests.diffusion.ar_diffusion.test_capability_runner import make_runner, scheduler_output
 from tests.diffusion.models.vidu_s3.test_pipeline import _batch, _config_for
+from vllm_omni.diffusion.cuda_graph import clone_static, copy_into
 from vllm_omni.diffusion.models.vidu_s3 import pipeline_vidu_s3 as vidu
+from vllm_omni.diffusion.models.vidu_s3.dense_backbone import KV, EditingConditions
 from vllm_omni.diffusion.models.vidu_s3.interaction import ViduS3PromptInteractionHandler
 from vllm_omni.diffusion.models.vidu_s3.kv_history import BODY_AUDIO, BODY_FRAMES, HEAD_AUDIO, ViduS3PagedHistory
+from vllm_omni.diffusion.models.vidu_s3.utils import heads_to_sequence, sequence_counts, sequence_to_heads
+from vllm_omni.diffusion.models.vidu_s3.vae import DecodedWindow, ViduS3VideoCodec
 from vllm_omni.diffusion.models.vidu_s3.weights import validate_export
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
 from vllm_omni.diffusion.worker.input_batch import InputBatch
@@ -20,6 +26,59 @@ from vllm_omni.diffusion.worker.utils import BatchRunnerOutput, RunnerOutput, St
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
+
+
+def _vidu_parallel_worker(rank, rendezvous):
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2)
+    group = dist.group.WORLD
+    try:
+        # An Avatar window has 25 audio tokens, so ranks receive unequal input lengths.
+        values = torch.arange(25 * 4 * 3 * 2).reshape(25, 4, 3, 2)
+        counts = sequence_counts(len(values), group)
+        local = values.split(counts)[rank]
+        exchanged = sequence_to_heads(local, counts, group)
+        torch.testing.assert_close(exchanged, values[:, 2 * rank : 2 * rank + 2])
+        torch.testing.assert_close(heads_to_sequence(exchanged, counts, group), local)
+
+        # Use deterministic tile pixels to exercise the real gather/broadcast and halo crop.
+        codec = ViduS3VideoCodec.__new__(ViduS3VideoCodec)
+        torch.nn.Module.__init__(codec)
+        codec.group = group
+        codec.from_latent = lambda value: value
+        codec.decode_local = lambda value: value.repeat_interleave(16, dim=-2).repeat_interleave(16, dim=-1)
+        z = torch.arange(3 * 3 * 5 * 9, dtype=torch.float32).reshape(1, 3, 3, 5, 9)
+        expected = codec.decode_local(z)
+        for needs_reference in (True, False):
+            decoded = codec.decode_chunk(z, needs_reference=needs_reference)
+            assert decoded.num_frames == 3
+            if rank == 0:
+                torch.testing.assert_close(decoded.frames, expected)
+            else:
+                assert decoded.frames.shape == (1, 3, 0, 80, 144)
+            if needs_reference:
+                torch.testing.assert_close(decoded.last_frame, expected[:, :, -1:])
+            else:
+                assert decoded.last_frame is None
+    finally:
+        dist.destroy_process_group()
+
+
+def test_vidu_uneven_exchange_and_vae_output_ownership(tmp_path):
+    mp.spawn(_vidu_parallel_worker, args=((tmp_path / "parallel-init").as_uri(),), nprocs=2)
+
+
+def test_vidu_cuda_graph_static_conditions_preserve_fields_and_refresh():
+    def get_conditions(value):
+        tensor = torch.full((2, 1, 4), value)
+        kv = KV(tensor, -tensor)
+        return EditingConditions(kv, kv)
+
+    static = clone_static(get_conditions(1))
+    assert static.reference.key.eq(1).all()
+    updated = get_conditions(2)
+    copy_into(static, updated)
+    torch.testing.assert_close(static.reference.key, updated.reference.key)
+    torch.testing.assert_close(static.caption.value, updated.caption.value)
 
 
 @pytest.mark.parametrize(("kind", "field"), [("mini", "gemm_backend"), ("refiner", "precision"), ("pro", "precision")])
@@ -44,10 +103,11 @@ class _Codec:
         frames = 1 if image else (pixels.size(2) - 1) // 4 + 1
         return torch.zeros(1, 48, frames, pixels.size(-2) // 16, pixels.size(-1) // 16)
 
-    def decode_chunk(self, latents):
+    def decode_chunk(self, latents, *, needs_reference):
         count = 4 * latents.size(2) - (0 if self.started else 3)
         self.started = True
-        return torch.zeros(1, 3, count, latents.size(-2) * 16, latents.size(-1) * 16)
+        frames = torch.zeros(1, 3, count, latents.size(-2) * 16, latents.size(-1) * 16)
+        return DecodedWindow(frames, frames[:, :, -1:] if needs_reference else None, count)
 
     def reset_causal_state(self):
         self.started = False
@@ -68,6 +128,7 @@ def test_vidu_realtime_runner_owns_pages_and_causal_state(tmp_path, monkeypatch,
     pipe = vidu.ViduS3Pipeline(od_config=config)
     group = SimpleNamespace(world_size=1, rank_in_group=0)
     monkeypatch.setattr(vidu, "get_world_group", lambda: group)
+    monkeypatch.setattr(vidu, "get_sp_group", lambda: group)
     monkeypatch.setattr(
         vidu, "resolve_checkpoint", lambda *_: ({"num_attention_heads": 32, "hidden_size": 128, "num_layers": 2}, None)
     )

@@ -281,6 +281,42 @@ class ARDiffusionSegmentedKVState:
         self.cache._v_pools[layer_idx].index_copy_(0, pending.slots, value[start:end])
         pending.written_layers.add(layer_idx)
 
+    def stage_media_parts(self, layer_idx: int, parts: Sequence[tuple[torch.Tensor, torch.Tensor]]) -> None:
+        """Write contiguous logical ranges into pending pages without attention staging."""
+        self._check_open()
+        self._validate_layer(layer_idx)
+        pending = self._pending
+        if pending is None:
+            raise RuntimeError("begin_commit() must precede stage_media_parts()")
+        if layer_idx in pending.written_layers:
+            raise RuntimeError("Segmented KV layer staged more than once")
+
+        key_pool = self.cache._k_pools[layer_idx]
+        value_pool = self.cache._v_pools[layer_idx]
+        rows = 0
+        for key, value in parts:
+            if (
+                key.shape[1:] != key_pool.shape[1:]
+                or value.shape != key.shape
+                or key.dtype != key_pool.dtype
+                or value.dtype != value_pool.dtype
+                or key.device != key_pool.device
+                or value.device != value_pool.device
+            ):
+                raise ValueError("Segmented media parts must match cache head shape, dtype, and device")
+            rows += key.size(0)
+        if rows != pending.slots.numel():
+            raise ValueError(f"Pending segmented commit requires {pending.slots.numel()} media rows, got {rows}")
+
+        offset = 0
+        for key, value in parts:
+            end = offset + key.size(0)
+            slots = pending.slots[offset:end]
+            key_pool.index_copy_(0, slots, key)
+            value_pool.index_copy_(0, slots, value)
+            offset = end
+        pending.written_layers.add(layer_idx)
+
     def _validate_retention(self, handles: Sequence[SegmentHandle]) -> tuple[SegmentHandle, ...]:
         retained = tuple(handles)
         if len(retained) != len(set(retained)) or any(handle not in self._allocations for handle in retained):

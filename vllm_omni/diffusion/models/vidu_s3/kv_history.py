@@ -35,11 +35,8 @@ class ViduS3PagedHistory:
         (chunk,) = self.cache.begin_commit((self.num_tokens,))
         try:
             for i, (key, value, *audio) in enumerate(layers):
-                if audio:
-                    key = torch.cat((key, audio[0]))
-                    value = torch.cat((value, audio[1]))
-                self.cache.assemble(i, key[:0], value[:0], key, value)
-                self.cache.stage(i)
+                parts = ((key, value), (audio[0], audio[1])) if audio else ((key, value),)
+                self.cache.stage_media_parts(i, parts)
             keep = (*self.cache.handles, chunk)
             if len(keep) > sink_chunks + window_chunks:
                 keep = keep[:sink_chunks] + keep[-window_chunks:]

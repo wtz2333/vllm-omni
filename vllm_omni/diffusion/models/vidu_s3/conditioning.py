@@ -79,22 +79,17 @@ def check_frames(count: int, limit: int | None) -> None:
         raise ValueError(f"Editing source has {count} frames at 24 fps, expected at least {limit}")
 
 
-def probe_editing_source(path: Path, frame_limit: int | None) -> tuple[int, int, int]:
-    """Probe an Editing source at 24 fps: ``(width, height, frames)``.
-
-    Counts at most ``frame_limit`` frames, or the whole source when it is ``None``.
-    """
+def probe_editing_size(path: Path) -> tuple[int, int]:
+    """Read the display dimensions of the first frame after FFmpeg applies rotation."""
     records = (
-        read_video(path, EDITING_FPS, frame_limit, ["-c:v", "wrapped_avframe", "-f", "framecrc"])
-        .decode("ascii")
-        .splitlines()
+        read_video(path, EDITING_FPS, 1, ["-c:v", "wrapped_avframe", "-f", "framecrc"]).decode("ascii").splitlines()
     )
     frames = sum(line.startswith("0,") for line in records)
-    check_frames(frames, frame_limit)
+    check_frames(frames, None)
     for line in records:
         if line.startswith("#dimensions "):
             w, h = line.partition(":")[2].strip().split("x")
-            return int(w), int(h), frames
+            return int(w), int(h)
     raise ValueError("Could not determine Editing source dimensions")
 
 
@@ -163,8 +158,10 @@ def load_editing_reference(image: str | Image.Image, size: tuple[int, int]) -> t
 def load_video(
     path: str | Path,
     size: tuple[int, int],
-    limit: int,
+    limit: int | None,
     source_size: tuple[int, int],
+    *,
+    frame_budget: int | None = None,
 ) -> torch.Tensor:
     """Load an Editing source as ``[1, 3, T, H, W]`` in ``[-1, 1]`` at 24 fps.
 
@@ -192,15 +189,21 @@ def load_video(
         "-dn",
         "-vf",
         EDITING_FPS,
-        "-frames:v",
-        str(limit),
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        "rgb24",
-        "pipe:1",
     ]
-    frames = torch.empty((limit, 3, height, width), dtype=torch.float32)
+    decode_limit = limit if limit is not None else (frame_budget + 1 if frame_budget is not None else None)
+    if decode_limit is not None:
+        command.extend(("-frames:v", str(decode_limit)))
+    command.extend(
+        [
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "pipe:1",
+        ]
+    )
+    frames = torch.empty((limit, 3, height, width), dtype=torch.float32) if limit is not None else None
+    chunks = []
     count = 0
     with subprocess.Popen(command, stdout=subprocess.PIPE) as decoder:
         while data := decoder.stdout.read(VIDEO_BATCH * frame_bytes):
@@ -215,13 +218,19 @@ def load_video(
                 align_corners=False,
                 antialias=True,
             )
-            take = min(batch.shape[0], limit - count)
-            frames[count : count + take] = batch[:take].div_(127.5).sub_(1)
-            count += take
+            batch.div_(127.5).sub_(1)
+            if frames is None:
+                chunks.append(batch)
+            else:
+                frames[count : count + len(batch)] = batch
+            count += len(batch)
         if returncode := decoder.wait():
             raise subprocess.CalledProcessError(returncode, command)
     check_frames(count, limit)
-    return frames[:count].permute(1, 0, 2, 3).unsqueeze(0)
+    if frame_budget is not None and count > frame_budget:
+        raise ValueError(f"Vidu S3 realtime supports at most {frame_budget} frames")
+    frames = torch.cat(chunks) if frames is None else frames
+    return frames.permute(1, 0, 2, 3).unsqueeze(0)
 
 
 # ===========================================================================

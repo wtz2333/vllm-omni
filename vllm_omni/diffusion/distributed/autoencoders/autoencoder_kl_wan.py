@@ -3,6 +3,7 @@
 
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from typing import Any, ClassVar, cast
 
 import torch
@@ -39,6 +40,13 @@ from vllm_omni.platforms import current_omni_platform
 logger = init_logger(__name__)
 
 _GFX11_AOTRITON_MAX_HEAD_DIM = 256
+
+
+@dataclass
+class WanDecodeState:
+    """Causal decoder features for one video with a fixed spatial layout."""
+
+    _features: list[torch.Tensor | str | None] | None = field(default=None, init=False, repr=False)
 
 
 def _wan_attention_head_dims(model: torch.nn.Module) -> Iterator[int]:
@@ -351,34 +359,28 @@ class OmniAutoencoderKLWan(AutoencoderKLWan):
         with self._execution_context():
             self._decode_with_chunks(z, on_chunk=on_chunk)
 
+    def decode_window(self, z: torch.Tensor, state: WanDecodeState) -> torch.Tensor:
+        """Decode the next non-tiled latent window, independently of encoder state."""
+        return self._decode_temporal(z, return_dict=False, decode_state=state)[0]
+
     def _decode_temporal(
         self,
         z: torch.Tensor,
         *,
         on_chunk: DecodedChunkConsumer | None = None,
         return_dict: bool = True,
-        keep_cache: bool = False,
-        first_chunk: bool = True,
+        decode_state: WanDecodeState | None = None,
     ):
-        """Decode the non-tiled temporal path, optionally streaming chunks.
-
-        ``keep_cache=True`` lets one video be decoded across several calls:
-        the decoder's causal ``_feat_map`` is neither cleared before nor after
-        the call, so each call continues from the previous one. The caller
-        owns the cache: call ``clear_cache()`` before the first call and after
-        the last, and pass ``first_chunk=False`` on every call but the first so
-        the temporal upsampler trims the leading frame only once.
-        """
+        """Decode the non-tiled temporal path, optionally streaming chunks."""
         spatial = getattr(self, "_vllm_omni_wan_spatial_shard_installed", False)
         produce_output = True
         if spatial:
             dst = self._vllm_omni_wan_spatial_shard_dst
             group = self._vllm_omni_wan_spatial_shard_group
             produce_output = dst is None or dist.get_rank(group=group) == dst
-        # Fast path is incompatible with keep_cache: decode_frames always calls
-        # clear_cache() internally and uses first_chunk=index==0 unconditionally.
+        # decode_frames owns its cache and always starts a fresh video.
         if (
-            not keep_cache
+            decode_state is None
             and on_chunk is None
             and produce_output
             and is_installed(self)
@@ -392,18 +394,24 @@ class OmniAutoencoderKLWan(AutoencoderKLWan):
                 return (out,)
             return DecoderOutput(sample=out)
 
-        if not keep_cache:
+        if decode_state is None:
             self.clear_cache()
+            features = self._feat_map
+            first_chunk = True
+        else:
+            previous = decode_state._features
+            first_chunk = previous is None
+            # Publish the updated list only after the entire window succeeds.
+            features = [None] * self._cached_conv_counts["decoder"] if previous is None else previous.copy()
         callback_error: BaseException | None = None
         try:
             x = self.post_quant_conv(z)
             decoded_chunks: list[torch.Tensor] = []
             for i in range(z.shape[2]):
-                self._conv_idx = [0]
                 chunk = self.decoder(
                     x[:, :, i : i + 1, :, :],
-                    feat_cache=self._feat_map,
-                    feat_idx=self._conv_idx,
+                    feat_cache=features,
+                    feat_idx=[0],
                     first_chunk=(first_chunk and i == 0),
                 )
 
@@ -432,19 +440,20 @@ class OmniAutoencoderKLWan(AutoencoderKLWan):
                 raise callback_error
             if on_chunk is not None:
                 return None
-            if not produce_output:
+            if produce_output:
+                out = torch.cat(decoded_chunks, dim=2)
+                if self.config.patch_size is not None:
+                    out = unpatchify(out, patch_size=self.config.patch_size)
+                out = torch.clamp(out, min=-1.0, max=1.0)
+            else:
                 out = z.new_zeros(0)
-                return DecoderOutput(sample=out) if return_dict else (out,)
-
-            out = torch.cat(decoded_chunks, dim=2)
-            if self.config.patch_size is not None:
-                out = unpatchify(out, patch_size=self.config.patch_size)
-            out = torch.clamp(out, min=-1.0, max=1.0)
+            if decode_state is not None:
+                decode_state._features = features
             if not return_dict:
                 return (out,)
             return DecoderOutput(sample=out)
         finally:
-            if not keep_cache:
+            if decode_state is None:
                 self.clear_cache()
 
     @staticmethod

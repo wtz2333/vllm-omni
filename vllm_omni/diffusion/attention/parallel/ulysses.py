@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import torch
@@ -212,6 +213,26 @@ def _ulysses_all_to_all_any_o(
     if out.shape[2] != orig_head_cnt:
         out = out[:, :, :orig_head_cnt, :].contiguous()
     return out
+
+
+def reshard_tokens_to_heads(value: torch.Tensor, seq_lens: Sequence[int], group: dist.ProcessGroup) -> torch.Tensor:
+    """Exchange packed BSHD input with known token counts and evenly divisible heads."""
+    output, _ = _ulysses_all_to_all_any_qkv(
+        group, value, seq_lens=list(seq_lens), use_sync=False, padded_head_cnt=value.size(2)
+    )
+    return output
+
+
+def reshard_heads_to_tokens(value: torch.Tensor, seq_lens: Sequence[int], group: dist.ProcessGroup) -> torch.Tensor:
+    """Restore the local token band after an exchange with evenly divisible heads."""
+    return _ulysses_all_to_all_any_o(
+        group,
+        value,
+        seq_lens=list(seq_lens),
+        local_seq_len=seq_lens[dist.get_rank(group)],
+        orig_head_cnt=value.size(2) * len(seq_lens),
+        use_sync=False,
+    )
 
 
 @dataclass(frozen=True, slots=True)
