@@ -61,6 +61,7 @@ from vllm.distributed.parallel_state import get_tp_group
 from vllm.logger import init_logger
 
 from vllm_omni.diffusion.compile import regionally_compile
+from vllm_omni.diffusion.config import set_current_diffusion_config
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.parallel_state import get_sp_group, get_world_group
 from vllm_omni.diffusion.distributed.utils import get_local_device, sync_stage_errors
@@ -394,24 +395,26 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         if self.variant == "pro":
             from .moe_backbone import ViduS3MoEBackbone
 
-            return ViduS3MoEBackbone(
-                path=self.checkpoint.backbone,
-                device=device,
-                task=self.task,
-                tp_group=get_tp_group().device_group,
-                reuse_history=self._reuse_history(),
-            )
+            with set_current_diffusion_config(self.od_config):
+                return ViduS3MoEBackbone(
+                    path=self.checkpoint.backbone,
+                    device=device,
+                    task=self.task,
+                    tp_group=get_tp_group().device_group,
+                    reuse_history=self._reuse_history(),
+                )
         from .dense_backbone import ViduS3DenseBackbone
 
         sp_group = get_sp_group()
         cp_group = sp_group.device_group if sp_group.world_size > 1 else None
-        backbone = ViduS3DenseBackbone(
-            path=self.checkpoint.backbone,
-            device=device,
-            task=self.task,
-            cp_group=cp_group,
-            reuse_history=self._reuse_history(),
-        )
+        with set_current_diffusion_config(self.od_config):
+            backbone = ViduS3DenseBackbone(
+                path=self.checkpoint.backbone,
+                device=device,
+                task=self.task,
+                cp_group=cp_group,
+                reuse_history=self._reuse_history(),
+            )
         if self.od_config.diffusion_use_graph:
             if self.stage_residency != "resident":
                 raise ValueError("Vidu S3 Editing CUDA Graph requires resident stages")
@@ -421,13 +424,14 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
     def load_refiner(self) -> nn.Module:
         from .dense_refiner import ViduS3DenseRefiner
 
-        return ViduS3DenseRefiner(
-            path=self.checkpoint.refiner,
-            device=self.device.index or 0,
-            task=self.task,
-            cp_group=self._compute_group().device_group,
-            fused_ops=self.fused_refiner_ops,
-        )
+        with set_current_diffusion_config(self.od_config):
+            return ViduS3DenseRefiner(
+                path=self.checkpoint.refiner,
+                device=self.device.index or 0,
+                task=self.task,
+                cp_group=self._compute_group().device_group,
+                fused_ops=self.fused_refiner_ops,
+            )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Trigger lazy loading and drain the (empty) weight iterator."""

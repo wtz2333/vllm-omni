@@ -567,3 +567,32 @@ def test_offline_mux_consumes_all_refiner_windows_in_order(tmp_path, monkeypatch
         pixels = [frame.to_ndarray(format="rgb24").mean() for frame in container.decode(video=0)]
     assert len(pixels) == 4
     assert max(pixels[:2]) < min(pixels[2:])
+
+
+def test_lazy_attention_construction_selects_vidu_backend(tmp_path, monkeypatch):
+    from vllm_omni.diffusion.attention import selector
+    from vllm_omni.diffusion.config import get_current_diffusion_config_or_none
+    from vllm_omni.diffusion.models.vidu_s3 import dense_backbone, dense_refiner
+
+    config = _config_for(tmp_path, "avatar-mini")
+    config.model_class_name = "ViduS3Pipeline"
+    pipeline = ViduS3Pipeline(od_config=config)
+    monkeypatch.setattr(pipeline_vidu_s3, "get_sp_group", lambda: SimpleNamespace(world_size=1, device_group=None))
+    monkeypatch.setattr(pipeline_vidu_s3.current_omni_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(
+        pipeline_vidu_s3.current_omni_platform, "get_device_capability", lambda *_args: SimpleNamespace(major=9)
+    )
+    observed = []
+
+    def construct(**_kwargs):
+        assert get_current_diffusion_config_or_none() is config
+        observed.append(selector._model_default_backend())
+        return torch.nn.Identity()
+
+    monkeypatch.setattr(dense_backbone, "ViduS3DenseBackbone", construct)
+    monkeypatch.setattr(dense_refiner, "ViduS3DenseRefiner", construct)
+    previous = get_current_diffusion_config_or_none()
+    pipeline.load_backbone()
+    pipeline.load_refiner()
+    assert observed == ["TORCH_SDPA", "TORCH_SDPA"]
+    assert get_current_diffusion_config_or_none() is previous
