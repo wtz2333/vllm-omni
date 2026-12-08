@@ -158,7 +158,7 @@ def test_paired_history_commit_runs_between_media_and_next_window(mocker, input_
     next_window = Window(12, 14, False)
     latents = torch.ones((1, 2, 2, 2))
     video = torch.zeros((5, 1, 1, 3), dtype=torch.uint8)
-    causal = mocker.Mock()
+    causal = mocker.Mock(lifecycle_hook=None)
     causal.prepare.return_value = latents
     pipeline._cache = mocker.Mock(return_value=cache)
     pipeline._decoder_stream = None

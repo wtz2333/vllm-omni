@@ -1,0 +1,394 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping
+from dataclasses import dataclass, field, replace
+from typing import Any, Literal, Protocol, runtime_checkable
+
+import torch
+
+from vllm_omni.experimental.ar_diffusion.streaming_decode import StreamingDecodeState
+
+ARDIFFUSION_SESSION_STATE_FORMAT_VERSION = 1
+SessionCheckpointMode = Literal["warm", "hybrid", "cold"]
+
+
+@dataclass(frozen=True)
+class ShardingMetadata:
+    sp_size: int = 1
+    sp_rank: int = 0
+    tp_size: int = 1
+    tp_rank: int = 0
+    vae_spatial_sharding: bool = False
+    vae_shard_axis: str | None = None
+
+    def validate_compatible(self, other: ShardingMetadata) -> None:
+        if self != other:
+            raise ValueError(f"AR-Diffusion sharding mismatch: expected {self}, got {other}")
+
+
+def sdpa_with_lse(
+    query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, softmax_scale: float | None = None
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Unmasked SDPA in [B, S, H, D] or [S, H, D] layout.
+
+    Output uses the query layout and dtype. The float32 logsumexp is [B, H, Q]
+    for batched inputs and [Q, H] for unbatched inputs.
+    """
+    if (
+        query.ndim not in (3, 4)
+        or query.ndim != key.ndim
+        or key.ndim != value.ndim
+        or query.shape[:-3] != key.shape[:-3]
+        or query.shape[-2:] != key.shape[-2:]
+        or key.shape[:-1] != value.shape[:-1]
+    ):
+        raise ValueError("SDPA requires matching batch and head dimensions and equal key/value sequence lengths")
+    unbatched = query.ndim == 3
+    if unbatched:
+        query, key, value = query.unsqueeze(0), key.unsqueeze(0), value.unsqueeze(0)
+    batch, query_len, heads, head_size = query.shape
+    output = query.new_empty((batch, query_len, heads, value.shape[-1]))
+    lse = query.new_empty((batch, heads, query_len), dtype=torch.float32)
+    dtype = torch.float64 if query.dtype == torch.float64 else torch.float32
+    scale = head_size**-0.5 if softmax_scale is None else softmax_scale
+    q = query.transpose(1, 2).to(dtype)
+    k = key.permute(0, 2, 3, 1).to(dtype)
+    v = value.transpose(1, 2).to(dtype)
+    key_len = key.shape[1]
+    # Bound the eager score workspace even for long video windows.
+    query_block = max(1, (1 << 23) // max(1, batch * heads * key_len))
+    for start in range(0, query_len, query_block):
+        stop = start + query_block
+        scores = (q[:, :, start:stop] @ k) * scale
+        lse[:, :, start:stop] = scores.logsumexp(dim=-1)
+        output[:, start:stop] = (scores.softmax(dim=-1) @ v).transpose(1, 2)
+    if unbatched:
+        return output[0], lse[0].transpose(0, 1)
+    return output, lse
+
+
+def validate_attention_weight(beta: float) -> float:
+    if not math.isfinite(beta) or beta < 0.0:
+        raise ValueError(f"Attention weight beta must be finite and non-negative, got {beta!r}")
+    return float(beta)
+
+
+def merge_lse_attention(
+    o_native: torch.Tensor,
+    lse_native: torch.Tensor,
+    o_donor: torch.Tensor,
+    lse_donor: torch.Tensor,
+    beta: float,
+) -> torch.Tensor:
+    """Merge disjoint attention contexts with a positive multiplier on donor softmax mass."""
+    beta = validate_attention_weight(beta)
+    if beta == 0.0:
+        return o_native
+    native = lse_native.float()
+    donor = lse_donor.float() + math.log(beta)
+    m = torch.maximum(native, donor)
+    # Empty K/V has zero attention mass, including when both contexts are empty.
+    m = m.masked_fill(m == -torch.inf, 0.0)
+    w_native, w_donor = (native - m).exp(), (donor - m).exp()
+    if o_native.ndim == 4:
+        w_native, w_donor = w_native.transpose(1, 2), w_donor.transpose(1, 2)
+    w_native, w_donor = w_native.unsqueeze(-1), w_donor.unsqueeze(-1)
+    total = w_native + w_donor
+    return ((w_native * o_native + w_donor * o_donor) / total.masked_fill(total == 0, 1)).to(o_native.dtype)
+
+
+def attention_with_donor(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    donor: tuple[torch.Tensor, torch.Tensor],
+    beta: float,
+    softmax_scale: float | None = None,
+) -> torch.Tensor:
+    # Keep both partial outputs in float32 until the weighted sum is complete.
+    q = query.float()
+    donor_key, donor_value = (tensor.to(device=q.device) for tensor in donor)
+    native_output, native_lse = sdpa_with_lse(q, key, value, softmax_scale)
+    donor_output, donor_lse = sdpa_with_lse(q, donor_key, donor_value, softmax_scale)
+    return merge_lse_attention(native_output, native_lse, donor_output, donor_lse, beta).to(query.dtype)
+
+
+@dataclass(frozen=True)
+class BlockKVSnapshot:
+    """Post-RoPE rank-local K/V in [B, S, H, D] layout, one pair per layer."""
+
+    layers: tuple[tuple[torch.Tensor, torch.Tensor], ...]
+    start_frame: int
+    num_frames: int
+    tokens_per_frame: int
+    sharding: ShardingMetadata
+    dtype: torch.dtype
+    metadata: Mapping[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class WindowKVSnapshot:
+    """Resident [tokens, local_heads, head_size] rows, in logical page order."""
+
+    branch: str
+    num_layers: int
+    local_heads: int
+    head_size: int
+    dtype: torch.dtype
+    chunk_size: int
+    num_computed_tokens: int
+    completed_chunks: int
+    compacted_tokens: int
+    layers: tuple[tuple[torch.Tensor, torch.Tensor], ...]
+    sharding: ShardingMetadata
+    committed_tokens: int | None = None
+    block_size: int | None = None
+    resident_block_indices: tuple[int, ...] | None = None
+    window_policy: tuple[int, int, bool] | None = None
+
+
+@dataclass(frozen=True)
+class BlockPlannedEvent:
+    session_id: str
+    chunk_index: int
+    start_frame: int
+    num_frames: int
+    latents: torch.Tensor
+    pose: Any
+    camera_actions: Any
+    commit_epoch: int
+    kv_state: Any
+
+
+@dataclass(frozen=True)
+class BlockExecutionDirective:
+    donor_kv: BlockKVSnapshot | None = None
+    overlay_steps: frozenset[int] | None = None
+    step_attention_weights: Mapping[int, float] | None = None
+    latents_override: torch.Tensor | None = None
+
+    def weight_for_step(self, step: int) -> float | None:
+        if self.donor_kv is None or (self.overlay_steps is not None and step not in self.overlay_steps):
+            return None
+        if self.step_attention_weights is not None:
+            if step in self.step_attention_weights:
+                return validate_attention_weight(self.step_attention_weights[step]) or None
+            if self.overlay_steps is None:
+                return None
+        return 1.0
+
+
+@dataclass(frozen=True)
+class BlockDenoiseStepEvent:
+    session_id: str
+    chunk_index: int
+    start_frame: int
+    step: int
+    total_steps: int
+    sigma: float
+    latents: torch.Tensor
+    donor_active: bool
+    donor_weight: float | None
+    pred: torch.Tensor | None = None
+
+
+@dataclass(frozen=True)
+class BlockCleanCommitEvent:
+    session_id: str
+    chunk_index: int
+    start_frame: int
+    num_frames: int
+    clean_latents: torch.Tensor
+    pose: Any
+    camera_actions: Any
+    commit_epoch: int
+    kv_state: Any
+
+
+@runtime_checkable
+class ARDiffusionSessionHook(Protocol):
+    """Callbacks borrow tensors for the duration of the call. Return a directive to alter a block."""
+
+    def on_block_planned(self, event: BlockPlannedEvent) -> BlockExecutionDirective | None:
+        return None
+
+    def on_denoise_step_begin(self, event: BlockDenoiseStepEvent) -> None:
+        return None
+
+    def on_denoise_step_end(self, event: BlockDenoiseStepEvent) -> None:
+        return None
+
+    def on_clean_commit(self, event: BlockCleanCommitEvent) -> None:
+        return None
+
+
+class BlockHookContext:
+    """Carry the plan and its directive across the probes of one hooked block."""
+
+    def __init__(self, hook: ARDiffusionSessionHook, event: BlockPlannedEvent) -> None:
+        self.hook = hook
+        directive = hook.on_block_planned(event)
+        if directive is not None and not isinstance(directive, BlockExecutionDirective):
+            raise TypeError("on_block_planned must return BlockExecutionDirective or None")
+        self.directive = directive
+        override = None if directive is None else directive.latents_override
+        if override is not None and (
+            not isinstance(override, torch.Tensor)
+            or (override.shape, override.dtype, override.device)
+            != (event.latents.shape, event.latents.dtype, event.latents.device)
+        ):
+            raise ValueError("Latents override must match the planned latents in shape, dtype and device")
+        # The runner binds KV only for the current call. Borrow it again at commit.
+        self.plan = replace(event, latents=event.latents if override is None else override, kv_state=None)
+
+    def begin_step(
+        self, step: int, total_steps: int, sigma: float, latents: torch.Tensor, *, enforce_eager: bool
+    ) -> BlockDenoiseStepEvent:
+        weight = None if self.directive is None else self.directive.weight_for_step(step)
+        if weight is not None and not enforce_eager:
+            raise ValueError("AR-Diffusion donor attention requires eager execution")
+        event = BlockDenoiseStepEvent(
+            self.plan.session_id,
+            self.plan.chunk_index,
+            self.plan.start_frame,
+            step,
+            total_steps,
+            sigma,
+            latents,
+            weight is not None,
+            weight,
+        )
+        self.hook.on_denoise_step_begin(event)
+        return event
+
+    def end_step(self, event: BlockDenoiseStepEvent, pred: torch.Tensor) -> None:
+        self.hook.on_denoise_step_end(replace(event, pred=pred))
+
+    def clean_commit(self, clean_latents: torch.Tensor, *, kv_state: Any) -> None:
+        plan = self.plan
+        self.hook.on_clean_commit(
+            BlockCleanCommitEvent(
+                plan.session_id,
+                plan.chunk_index,
+                plan.start_frame,
+                plan.num_frames,
+                clean_latents,
+                plan.pose,
+                plan.camera_actions,
+                plan.commit_epoch + 1,
+                kv_state,
+            )
+        )
+
+
+@dataclass(frozen=True)
+class StreamingDecodeStateSnapshot:
+    frames_decoded: int
+    chunks_decoded: int
+    feat_map: tuple[Any, ...]
+    sharding: ShardingMetadata
+
+    @classmethod
+    def capture(
+        cls, state: StreamingDecodeState, sharding: ShardingMetadata, device: torch.device | str | None
+    ) -> StreamingDecodeStateSnapshot:
+        return cls(
+            state.frames_decoded,
+            state.chunks_decoded,
+            tuple(copy_tensor(entry, device) if isinstance(entry, torch.Tensor) else entry for entry in state.feat_map),
+            sharding,
+        )
+
+    def restore(self, session_id: str, device: torch.device | str) -> StreamingDecodeState:
+        return StreamingDecodeState(
+            session_id=session_id,
+            feat_map=[
+                copy_tensor(entry, device) if isinstance(entry, torch.Tensor) else entry for entry in self.feat_map
+            ],
+            frames_decoded=self.frames_decoded,
+            chunks_decoded=self.chunks_decoded,
+        )
+
+
+@dataclass(frozen=True)
+class CanonicalBlockInputs:
+    """Original clean-forward conditioning for replaying one cold block."""
+
+    prompt_embeds: torch.Tensor
+    condition: torch.Tensor | None = None
+    camera: torch.Tensor | None = None
+    action_condition: torch.Tensor | None = None
+
+    def to(self, device: torch.device | str | None) -> CanonicalBlockInputs:
+        return CanonicalBlockInputs(
+            copy_tensor(self.prompt_embeds, device),
+            copy_optional_tensor(self.condition, device),
+            copy_optional_tensor(self.camera, device),
+            copy_optional_tensor(self.action_condition, device),
+        )
+
+
+@dataclass(frozen=True)
+class ARDiffusionSessionStateBlob:
+    """A checkpoint at a completed, non-EOS block boundary.
+
+    Warm and hybrid retain exact rank-local K/V. Cold replays canonical
+    latents (concatenated along the frame axis) with the original conditioning
+    in block order. The provider supplies this history when exporting.
+    """
+
+    model: str
+    session_id: str
+    chunk_index: int
+    commit_epoch: int
+    rng_state: torch.Tensor
+    sharding: ShardingMetadata
+    format_version: int = ARDIFFUSION_SESSION_STATE_FORMAT_VERSION
+    mode: SessionCheckpointMode = "warm"
+    window_kv: WindowKVSnapshot | None = None
+    canonical_latents: torch.Tensor | None = None
+    canonical_inputs: tuple[CanonicalBlockInputs, ...] = ()
+    text_key: tuple[str, int, str] | None = None
+    camera_tail: Any = None
+    camera_pitch: float = 0.0
+    encoder_cache: tuple[torch.Tensor | None, ...] | None = None
+    condition_fixed_point: torch.Tensor | None = None
+    decoder_state: StreamingDecodeStateSnapshot | None = None
+    decoder_backend: str | None = None
+
+    def validate(self, model: str, sharding: ShardingMetadata, block_frames: int) -> None:
+        if self.format_version != ARDIFFUSION_SESSION_STATE_FORMAT_VERSION or self.model != model:
+            raise ValueError("Incompatible AR-Diffusion session checkpoint version or model")
+        sharding.validate_compatible(self.sharding)
+        if self.decoder_state is not None:
+            sharding.validate_compatible(self.decoder_state.sharding)
+        if self.chunk_index <= 0 or self.commit_epoch != self.chunk_index:
+            raise ValueError("AR-Diffusion session checkpoint requires a completed block and matching commit epoch")
+        if self.mode == "cold":
+            latents = self.canonical_latents
+            if (
+                self.window_kv is not None
+                or latents is None
+                or latents.ndim != 5
+                or latents.shape[2] != self.chunk_index * block_frames
+                or len(self.canonical_inputs) != self.chunk_index
+            ):
+                raise ValueError("Cold restore requires canonical latents and conditioning for every committed block")
+        elif self.mode not in ("warm", "hybrid") or self.window_kv is None:
+            raise ValueError("Warm and hybrid restore require a resident KV window")
+        if self.window_kv is not None:
+            sharding.validate_compatible(self.window_kv.sharding)
+            if self.window_kv.completed_chunks != self.chunk_index * block_frames:
+                raise ValueError("Resident KV window does not match the checkpoint block position")
+
+
+def copy_tensor(tensor: torch.Tensor, device: torch.device | str | None) -> torch.Tensor:
+    return tensor.detach().to(device=device, copy=True, memory_format=torch.contiguous_format)
+
+
+def copy_optional_tensor(tensor: torch.Tensor | None, device: torch.device | str | None) -> torch.Tensor | None:
+    return None if tensor is None else copy_tensor(tensor, device)

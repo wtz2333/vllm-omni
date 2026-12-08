@@ -5,14 +5,15 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from types import SimpleNamespace
-from typing import Any, Self, cast
+from typing import Any, cast
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from typing_extensions import Self
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
@@ -30,7 +31,14 @@ from vllm_omni.experimental.ar_diffusion.kv_cache.paged_attention import (
     ARDiffusionPagedLayerContext,
     ARDiffusionPagedLayerInputs,
     ar_diffusion_paged_attention,
+    gather_paged_video_kv,
     paged_write_attn,
+)
+from vllm_omni.experimental.ar_diffusion.spi import (
+    BlockKVSnapshot,
+    ShardingMetadata,
+    attention_with_donor,
+    validate_attention_weight,
 )
 
 # Re-export these symbols so registry detection works correctly.
@@ -125,7 +133,7 @@ class ABotAttentionCache:
 class ABotTransformerCache:
     """One request's per-layer video K/V and reusable text K/V."""
 
-    self_attention: list[ABotAttentionCache | ARDiffusionPagedLayerContext | ARDiffusionPagedLayerInputs]
+    self_attention: Sequence[ABotAttentionCache | ARDiffusionPagedLayerContext | ARDiffusionPagedLayerInputs | None]
     cross_attention: list[ABotAttentionCache | None]
 
 
@@ -290,11 +298,14 @@ class ABotCausalSelfAttention(nn.Module):
         self,
         hidden_states: torch.Tensor,
         *,
-        cache: ABotAttentionCache | ARDiffusionPagedLayerInputs,
+        cache: ABotAttentionCache | ARDiffusionPagedLayerInputs | None,
         current_start: int,
         rotary_emb: tuple[torch.Tensor, torch.Tensor] | None = None,
         sink_tokens: int = 0,
         update_cache: bool = True,
+        donor_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+        donor_weight: float | None = None,
+        kv_capture: list[tuple[torch.Tensor, torch.Tensor]] | None = None,
     ) -> torch.Tensor:
         qkv, _ = self.qkv(hidden_states)
         q_size = self.tp_inner_dim
@@ -313,13 +324,31 @@ class ABotCausalSelfAttention(nn.Module):
             query = self.rotary_embedding(query, cos, sin)
             key = self.rotary_embedding(key, cos, sin)
 
-        if isinstance(cache, ARDiffusionPagedLayerInputs):
+        if kv_capture is not None:
+            kv_capture.append((key.detach(), value.detach()))
+            hidden_states = self.attn(query, key, value)
+        elif donor_kv is not None and donor_weight is not None and donor_weight != 0.0:
+            validate_attention_weight(donor_weight)
+            if update_cache:
+                raise ValueError("ABot donor attention is available on denoise probes only")
+            if isinstance(cache, ARDiffusionPagedLayerInputs):
+                visible_key, visible_value = gather_paged_video_kv(cache, key, value)
+            elif cache is not None:
+                visible_key, visible_value = self._update_cache(
+                    cache, key, value, current_start, sink_tokens=sink_tokens, update_cache=False
+                )
+            else:
+                raise ValueError("ABot donor attention requires native KV")
+            hidden_states = attention_with_donor(query, visible_key, visible_value, donor_kv, donor_weight)
+        elif isinstance(cache, ARDiffusionPagedLayerInputs):
             if query.shape[0] != 1:
                 raise RuntimeError("ABot AR-Diffusion paged attention requires batch_size=1.")
             hidden_states = paged_write_attn(
                 cache, query[0], key[0], value[0], None, None, self.head_dim**-0.5
             ).unsqueeze(0)
         else:
+            if cache is None:
+                raise ValueError("ABot self-attention requires a cache outside K/V capture")
             visible_key, visible_value = self._update_cache(
                 cache,
                 key,
@@ -589,11 +618,14 @@ class ABotCausalAttentionBlock(nn.Module):
         temb: torch.Tensor,
         rotary_emb: tuple[torch.Tensor, torch.Tensor],
         *,
-        self_cache: ABotAttentionCache | ARDiffusionPagedLayerInputs,
+        self_cache: ABotAttentionCache | ARDiffusionPagedLayerInputs | None,
         cross_cache: ABotAttentionCache | None,
         current_start: int,
         sink_tokens: int = 0,
         update_cache: bool = True,
+        donor_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+        donor_weight: float | None = None,
+        kv_capture: list[tuple[torch.Tensor, torch.Tensor]] | None = None,
     ) -> tuple[torch.Tensor, ABotAttentionCache]:
         modulation = (self.modulation.unsqueeze(1) + temb.float()).to(hidden_states.dtype)
         shift_msa, scale_msa, gate_msa, c_shift_msa, c_scale_msa, c_gate_msa = (
@@ -610,6 +642,9 @@ class ABotCausalAttentionBlock(nn.Module):
             rotary_emb=rotary_emb,
             sink_tokens=sink_tokens,
             update_cache=update_cache,
+            donor_kv=donor_kv,
+            donor_weight=donor_weight,
+            kv_capture=kv_capture,
         )
         hidden_states = hidden_states + attn_output * gate_msa
 
@@ -925,17 +960,38 @@ class ABotWorldCausalTransformer3DModel(nn.Module):
         hidden_states = hidden_states.permute(0, 7, 1, 4, 2, 5, 3, 6)
         return hidden_states.flatten(6, 7).flatten(4, 5).flatten(2, 3)
 
+    def ar_diffusion_sharding(self) -> ShardingMetadata:
+        return ShardingMetadata(
+            tp_size=get_tensor_model_parallel_world_size(), tp_rank=get_tensor_model_parallel_rank()
+        )
+
     def forward(
         self,
         hidden_states: torch.Tensor,
         timestep: torch.Tensor,
         encoder_hidden_states: torch.Tensor,
         *,
-        cache: ABotTransformerCache,
+        cache: ABotTransformerCache | None,
         start_frame: int,
         update_cache: bool,
         action_condition: torch.Tensor | None = None,
+        donor_kv: BlockKVSnapshot | None = None,
+        donor_weight: float | None = None,
+        kv_capture: list[tuple[torch.Tensor, torch.Tensor]] | None = None,
     ) -> torch.Tensor:
+        if kv_capture is not None:
+            if update_cache:
+                raise ValueError("ABot K/V capture requires update_cache=False")
+            cache = ABotTransformerCache([None] * len(self.blocks), [None] * len(self.blocks))
+            donor_kv = None
+        elif donor_kv is not None and donor_weight is not None and donor_weight != 0.0:
+            self.ar_diffusion_sharding().validate_compatible(donor_kv.sharding)
+            if len(donor_kv.layers) != len(self.blocks):
+                raise ValueError("ABot donor K/V snapshot layer count does not match the transformer")
+        else:
+            donor_kv = None
+        if cache is None:
+            raise ValueError("ABot transformer requires a cache outside K/V capture")
         batch_size, channels, frames, height, width = hidden_states.shape
         patch_frames, patch_height, patch_width = self.config.patch_size
 
@@ -1000,7 +1056,8 @@ class ABotWorldCausalTransformer3DModel(nn.Module):
                 action_len=0,
                 query_len=hidden_states.shape[1],
             )
-            cache.self_attention = [layer_context.to_layer_inputs() for layer_context in cache.self_attention]
+            contexts = cast(Sequence[ARDiffusionPagedLayerContext], cache.self_attention)
+            cache.self_attention = [layer_context.to_layer_inputs() for layer_context in contexts]
 
         for idx, block in enumerate(self.blocks):
             hidden_states, cross_cache = block(
@@ -1013,6 +1070,9 @@ class ABotWorldCausalTransformer3DModel(nn.Module):
                 current_start=current_start,
                 sink_tokens=sink_tokens,
                 update_cache=update_cache,
+                donor_kv=None if donor_kv is None else donor_kv.layers[idx],
+                donor_weight=donor_weight,
+                kv_capture=kv_capture,
             )
             cache.cross_attention[idx] = cross_cache
 

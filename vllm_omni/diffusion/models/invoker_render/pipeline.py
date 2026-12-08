@@ -10,7 +10,7 @@ from copy import copy
 from dataclasses import dataclass, field, replace
 from fractions import Fraction
 from pathlib import Path
-from typing import ClassVar
+from typing import Any, ClassVar, cast
 
 import av
 import numpy as np
@@ -40,6 +40,7 @@ from vllm_omni.experimental.ar_diffusion.capability import (
     ARDiffusionSegmentedKVSpec,
 )
 from vllm_omni.experimental.ar_diffusion.kv_cache.state import ARDiffusionKVState
+from vllm_omni.inputs.data import OmniPromptType
 from vllm_omni.model_executor.models.minimax_h3.preprocessing import minimax_h3_multi_image_presentation
 from vllm_omni.platforms import current_omni_platform
 from vllm_omni.quantization.fp8_config import DiffusionFp8Config
@@ -50,6 +51,19 @@ from .codec import CausalVideoDecoder, DecodeState, encode_rgb, prepare_rgb
 from .interaction import ProxyQueue
 from .proxy import BOOTSTRAP_KEY, PAIRED_PACKETS_KEY, PROXY_MODALITY
 from .schedule import DEFAULT_RECENT_LATENTS, Window
+from .spi import (
+    ChunkDecodedEvent,
+    SessionEndEvent,
+    SessionLifecycleHook,
+    SessionStartEvent,
+    SessionStateBlob,
+    get_lifecycle_hook_factory,
+    latent_to_frame_index,
+    restore_decode_state,
+    restore_tae_state,
+    snapshot_decode_state,
+    snapshot_tae_state,
+)
 from .tae import TAEProxyEncoder, TAEStreamState
 
 MAX_FILE_PROXY_FRAMES = 1024
@@ -72,7 +86,7 @@ def read_proxy_video(path: str | Path, size: tuple[int, int]) -> np.ndarray:
             stream = container.streams.video[0]
             if (stream.width, stream.height) != size or stream.average_rate != FPS:
                 raise OmniClientError(f"Invoker-Render requires a {size[0]}x{size[1]} proxy video at 24 FPS")
-            frames = []
+            frames: list[np.ndarray] = []
             start = None
             for frame in container.decode(stream):
                 if len(frames) >= frame_limit:
@@ -95,7 +109,7 @@ def read_proxy_video(path: str | Path, size: tuple[int, int]) -> np.ndarray:
 
 
 def get_invoker_render_pre_process_func(od_config: OmniDiffusionConfig):
-    assets = InvokerRenderAssets.read(od_config.model)
+    assets = InvokerRenderAssets.read(cast(str, od_config.model))
 
     def preprocess(request: OmniDiffusionRequest) -> OmniDiffusionRequest:
         prompt = request.prompt
@@ -166,7 +180,9 @@ def get_invoker_render_pre_process_func(od_config: OmniDiffusionConfig):
         sampling.num_frames = count
         sampling.num_inference_steps = 4
         sampling.extra_args = {**extra, "session_id": request.request_id, "reset": True, "close_session": True}
-        request.prompt = {**prompt, "multi_modal_data": {"image": image.convert("RGB"), media_key: proxy}}
+        request.prompt = cast(
+            OmniPromptType, {**prompt, "multi_modal_data": {"image": image.convert("RGB"), media_key: proxy}}
+        )
         request.sampling_params = sampling
         request.use_step_execution = live
         return request
@@ -184,12 +200,16 @@ class _Session:
     proxy_prefix: np.ndarray | None = None
     tae_state: TAEStreamState | None = None
     pending_history_commit: tuple[Window, torch.Tensor] | None = None
+    restored_source_frames: int = 0
 
 
 class InvokerRenderPipeline(nn.Module, InteractionMixin):
     support_image_input: ClassVar[bool] = True
     dummy_run_num_frames: ClassVar[int] = 0
     supports_step_execution: ClassVar[bool] = True
+    tp_world_size: int = 1
+    tp_rank: int = 0
+    decoder_tp: bool = False
 
     @staticmethod
     def reference_video_decode_spec(*, num_frames: int | None, extra_args: dict) -> ReferenceVideoDecodeSpec:
@@ -198,7 +218,7 @@ class InvokerRenderPipeline(nn.Module, InteractionMixin):
     def __init__(self, *, od_config: OmniDiffusionConfig, prefix: str = "") -> None:
         super().__init__()
         self.device = get_local_device()
-        self.assets = InvokerRenderAssets.read(od_config.model)
+        self.assets = InvokerRenderAssets.read(cast(str, od_config.model))
         parallel = od_config.parallel_config
         self.ulysses = parallel.ulysses_degree
         self.recent_latents = getattr(od_config.cache_config, "invoker_render_recent_latents", DEFAULT_RECENT_LATENTS)
@@ -240,6 +260,9 @@ class InvokerRenderPipeline(nn.Module, InteractionMixin):
             block.attn.layer_index = index
         self.processor = Qwen3VLProcessor.from_pretrained(self.assets.processor, local_files_only=True)
         tp_group = get_tp_group()
+        self.tp_world_size = int(tp_group.world_size)
+        self.tp_rank = int(tp_group.rank_in_group)
+        self.decoder_tp = decoder_tp
         self.text_encoder = MiniMaxH3Qwen3VLEncoder(
             self.assets.text_encoder,
             device=self.device,
@@ -268,6 +291,7 @@ class InvokerRenderPipeline(nn.Module, InteractionMixin):
         sample = self.processor.image_processor(images=[Image.new("RGB", VIDEO_SIZE)], return_tensors="pt")
         self.text_rows = len(self._presentation(sample)[0])
         self._ar_state: ARDiffusionKVState | None = None
+        self._lifecycle_hook: SessionLifecycleHook | None = None
         self.weights_sources = [
             DiffusersPipelineLoader.ComponentSource(
                 self.assets.dit_dir, None, None, "transformer.", fall_back_to_pt=False
@@ -289,6 +313,22 @@ class InvokerRenderPipeline(nn.Module, InteractionMixin):
             image_token_counts=[count],
         )
 
+    @property
+    def lifecycle_hook(self) -> SessionLifecycleHook | None:
+        return getattr(self, "_lifecycle_hook", None)
+
+    def set_lifecycle_hook(self, hook: SessionLifecycleHook | None) -> None:
+        self._lifecycle_hook = hook
+
+    def encode_reference_features(self, image: Image.Image) -> torch.Tensor:
+        inputs = self.processor.image_processor(images=[image.convert("RGB")], return_tensors="pt")
+        ids, _ = self._presentation(inputs)
+        if len(ids) != self.text_rows:
+            raise RuntimeError("Invoker-Render reference image changed the frozen token geometry")
+        return self.text_encoder.encode_ids(
+            ids, pixel_values=inputs["pixel_values"], image_grid_thw=inputs["image_grid_thw"]
+        ).to(self.device)
+
     def _start(self, image: Image.Image, seed: int | None, *, paired_packets: bool = False) -> _Session:
         inputs = self.processor.image_processor(images=[image], return_tensors="pt")
         ids, tags = self._presentation(inputs)
@@ -308,6 +348,7 @@ class InvokerRenderPipeline(nn.Module, InteractionMixin):
             fuse_proxy_prefill=self.fuse_proxy_prefill,
             recent_latents=self.recent_latents,
             paired_windows=self.paired_windows or paired_packets,
+            lifecycle_hook=getattr(self, "_lifecycle_hook", None),
         )
         return _Session(causal, self.decoder.start())
 
@@ -389,7 +430,17 @@ class InvokerRenderPipeline(nn.Module, InteractionMixin):
             pixels = pixels[count:]
         return torch.cat(latents, dim=1)
 
-    def _append(self, session: _Session, pixels: np.ndarray, *, eos: bool, paired_packet: bool = False):
+    def _append(
+        self,
+        session: _Session,
+        pixels: np.ndarray,
+        *,
+        eos: bool,
+        paired_packet: bool = False,
+        source_packet: object | None = None,
+        frame_start: int | None = None,
+        frame_count: int | None = None,
+    ):
         if paired_packet:
             proxy = self._encode_paired_proxy(session, pixels)
         elif self.proxy_encoder is None:
@@ -397,7 +448,146 @@ class InvokerRenderPipeline(nn.Module, InteractionMixin):
         else:
             rgb = prepare_rgb(pixels, self.device, self.assets.proxy_resize)
             proxy = self.proxy_encoder(rgb, eos=eos)
-        return session.causal.append(proxy, eos=eos, paired_packet=paired_packet)
+        if session.causal.lifecycle_hook is None:
+            return session.causal.append(proxy, eos=eos, paired_packet=paired_packet)
+        input_seq = None
+        if source_packet is not None:
+            input_seq = getattr(source_packet, "input_seq", None)
+            if frame_start is None:
+                frame_start = getattr(source_packet, "frame_start", None)
+            if frame_count is None:
+                frame_count = getattr(source_packet, "frame_count", None)
+        return session.causal.append(
+            proxy,
+            eos=eos,
+            paired_packet=paired_packet,
+            input_seq=input_seq,
+            frame_start=frame_start,
+            frame_count=frame_count,
+            source_packet=source_packet,
+        )
+
+    def export_session_state(
+        self,
+        session: _Session,
+        *,
+        target_device: torch.device | str | None = "cpu",
+        metadata: Mapping[str, Any] | None = None,
+    ) -> SessionStateBlob:
+        if session.pending_history_commit is not None:
+            raise RuntimeError("Cannot export session state while a deferred history commit is pending")
+        if session.decoder.finished:
+            raise RuntimeError("Cannot export session state at an EOS boundary")
+        decoder_snapshot = snapshot_decode_state(session.decoder, target_device=target_device)
+        tae_snapshot = (
+            None if session.tae_state is None else snapshot_tae_state(session.tae_state, target_device=target_device)
+        )
+        blob = session.causal.export_session_state(
+            self._cache(),
+            target_device=target_device,
+            decoder_state=decoder_snapshot,
+            tae_state=tae_snapshot,
+            delivered_frames=session.delivered,
+            queued_windows=tuple(session.windows),
+            metadata=metadata,
+        )
+        return replace(
+            blob,
+            tp_world_size=self.tp_world_size,
+            tp_rank=self.tp_rank,
+            decoder_tp=self.decoder_tp,
+            proxy_prefix=None if session.proxy_prefix is None else session.proxy_prefix.copy(),
+        )
+
+    def restore_session_state(
+        self,
+        session: _Session,
+        state_blob: SessionStateBlob,
+        *,
+        restore_rng: bool = True,
+    ) -> None:
+        if session.pending_history_commit is not None:
+            raise RuntimeError("Cannot restore session state while a deferred history commit is pending")
+        if state_blob.decoder_state is None:
+            raise ValueError("Pipeline restore_session_state requires decoder_state in SessionStateBlob")
+        source_tp = state_blob.tp_world_size, state_blob.tp_rank, state_blob.decoder_tp
+        target_tp = self.tp_world_size, self.tp_rank, self.decoder_tp
+        if source_tp != target_tp:
+            raise ValueError(f"Invoker-Render decoder TP mismatch: checkpoint {source_tp}, runtime {target_tp}")
+        decoder = restore_decode_state(state_blob.decoder_state, target_device=self.device)
+        tae_state = (
+            None if state_blob.tae_state is None else restore_tae_state(state_blob.tae_state, target_device=self.device)
+        )
+        session.causal.restore_session_state(self._cache(), state_blob, restore_rng=restore_rng)
+        session.decoder = decoder
+        session.tae_state = tae_state
+        session.proxy_prefix = None if state_blob.proxy_prefix is None else state_blob.proxy_prefix.copy()
+        session.delivered = 0 if state_blob.delivered_frames is None else int(state_blob.delivered_frames)
+        session.restored_source_frames = latent_to_frame_index(state_blob.planner_available)
+        session.windows = deque(state_blob.queued_windows)
+        session.active = None
+        session.pending_history_commit = None
+
+    def rebuild_session_from_compact_state(
+        self,
+        session: _Session,
+        *,
+        seed: int,
+        planner_available: int,
+        planner_position: int,
+        planner_next_stop: int,
+        rope_shift: float,
+        source_clip: int,
+        commit_epoch: int,
+        last_window: Window,
+        delivered_frames: int,
+        proxy_latents: Mapping[int, torch.Tensor],
+        clean_latents: Mapping[int, torch.Tensor],
+        decoder_warmup_positions: Sequence[int] = (),
+        proxy_prefill_start: int | None = None,
+        max_batch_positions: int = 6,
+    ) -> int:
+        if session.pending_history_commit is not None:
+            raise RuntimeError("Cannot rebuild session state while a deferred history commit is pending")
+        rebuilt_segments = session.causal.rebuild_from_compact_state(
+            self._cache(),
+            seed=seed,
+            planner_available=planner_available,
+            planner_position=planner_position,
+            planner_next_stop=planner_next_stop,
+            rope_shift=rope_shift,
+            source_clip=source_clip,
+            commit_epoch=commit_epoch,
+            last_window=last_window,
+            proxy_latents=proxy_latents,
+            clean_latents=clean_latents,
+            proxy_prefill_start=proxy_prefill_start,
+            max_batch_positions=max_batch_positions,
+        )
+        session.decoder = self.decoder.start()
+        warmup_pos = tuple(int(p) for p in decoder_warmup_positions)
+        if warmup_pos:
+            if len(warmup_pos) % 2 != 0:
+                raise ValueError("decoder_warmup_positions must have an even count for paired decoder warmup")
+            session.decoder.position = warmup_pos[0]
+            warmup_stack = torch.cat(
+                [
+                    clean_latents[p].detach().to(device=self.device, dtype=session.causal.image.dtype)
+                    for p in warmup_pos
+                ],
+                dim=1,
+            )
+            self.decoder.decode_to_device(session.decoder, warmup_stack, eos=False)
+        else:
+            session.decoder.position = int(planner_position)
+        session.tae_state = None
+        session.proxy_prefix = None
+        session.delivered = int(delivered_frames)
+        session.restored_source_frames = latent_to_frame_index(int(planner_available))
+        session.windows = deque()
+        session.active = None
+        session.pending_history_commit = None
+        return rebuilt_segments
 
     def _decode(
         self, session: _Session, window: Window, latents: torch.Tensor, *, defer_history_commit: bool = False
@@ -435,9 +625,27 @@ class InvokerRenderPipeline(nn.Module, InteractionMixin):
     def prepare_encode(self, state: StepRequestState, **kwargs) -> StepRequestState:
         if not isinstance(state.prompt, Mapping):
             raise RuntimeError("Invoker-Render live request has no prepared proxy inputs")
-        data = state.prompt["multi_modal_data"]
+        data = cast(Mapping[str, Any], state.prompt)["multi_modal_data"]
         paired_packets = (state.sampling.extra_args or {}).get(PAIRED_PACKETS_KEY, False)
         session = self._start(data["image"], state.sampling.seed, paired_packets=paired_packets)
+        if session.causal.lifecycle_hook is None:
+            factory = get_lifecycle_hook_factory()
+            if factory is not None:
+                hook = factory(
+                    SessionStartEvent(
+                        request_id=state.request_id,
+                        external_req_id=state.external_req_id,
+                        seed=session.causal.seed,
+                        extra_args=state.sampling.extra_args or {},
+                        image=data["image"],
+                        pipeline=self,
+                        causal=session.causal,
+                        cache=self._cache() if self._ar_state is not None else None,
+                        pipeline_session=session,
+                    )
+                )
+                if hook is not None:
+                    session.causal.set_lifecycle_hook(hook)
         queue = ProxyQueue(self.assets.proxy_size, paired_packets=paired_packets)
         for event in data[BOOTSTRAP_KEY]:
             queue.append(queue.packet(event))
@@ -463,6 +671,7 @@ class InvokerRenderPipeline(nn.Module, InteractionMixin):
                     packet.as_frames(queue.size).copy(),
                     eos=packet.eos,
                     paired_packet=queue.paired_packets and packet.input_seq >= 2,
+                    source_packet=packet,
                 )
             )
         if not session.windows:
@@ -542,8 +751,40 @@ class InvokerRenderPipeline(nn.Module, InteractionMixin):
         chunk_index = state.chunk_index
         state.chunk_index += 1
         state.stream_input_drained = window.eos
-        if window.eos and session.delivered != queue.sequence.accepted:
+        if window.eos and session.delivered != session.restored_source_frames + queue.sequence.accepted:
             raise RuntimeError("Invoker-Render EOS left proxy frames unaccounted for")
+        hook = session.causal.lifecycle_hook
+        if hook is not None:
+            decoded_cb = getattr(hook, "on_chunk_decoded", None)
+            if decoded_cb is not None:
+                decoded_cb(
+                    ChunkDecodedEvent(
+                        window=window,
+                        delivered_frames=session.delivered,
+                        chunk_frames=len(video),
+                        eos=window.eos,
+                        commit_epoch=session.causal.committed_epoch,
+                        pipeline=self,
+                        pipeline_session=session,
+                        causal=session.causal,
+                        cache=self._cache() if self._ar_state is not None else None,
+                        pixel_output=video.ndim != 4 or min(video.shape[1:3]) > 0,
+                    )
+                )
+        if window.eos:
+            if hook is not None:
+                end_cb = getattr(hook, "on_session_end", None)
+                if end_cb is not None:
+                    end_cb(
+                        SessionEndEvent(
+                            request_id=state.request_id,
+                            external_req_id=state.external_req_id,
+                            delivered_frames=session.delivered,
+                            finished=True,
+                            causal=session.causal,
+                            cache=self._cache() if self._ar_state is not None else None,
+                        )
+                    )
         return DiffusionOutput(
             output={
                 "payload": {"video": video},
@@ -565,14 +806,15 @@ class InvokerRenderPipeline(nn.Module, InteractionMixin):
         if batch.num_reqs != 1:
             raise ValueError("Invoker-Render handles one request per worker group")
         request = batch.requests[0]
-        data = request.prompt["multi_modal_data"]
+        data = cast(Mapping[str, Any], request.prompt)["multi_modal_data"]
         proxy = data["video"]
         session = self._start(data["image"], request.sampling_params.seed)
         cache = self._cache()
         frames = []
         for start in range(0, len(proxy), PACKET_FRAMES):
             eos = start + PACKET_FRAMES >= len(proxy)
-            for window in self._append(session, proxy[start : start + PACKET_FRAMES], eos=eos):
+            chunk = proxy[start : start + PACKET_FRAMES]
+            for window in self._append(session, chunk, eos=eos, frame_start=start, frame_count=len(chunk)):
                 latents = session.causal.prepare(cache, window)
                 for step in range(4):
                     velocity = session.causal.predict(cache, window, latents, step)

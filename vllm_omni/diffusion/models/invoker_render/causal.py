@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 import torch
 
@@ -22,15 +24,37 @@ from vllm_omni.diffusion.models.taomate_h3.attention import (
     TaoMateH3StreamingAttention,
     stream_context,
 )
-from vllm_omni.experimental.ar_diffusion.kv_cache.segmented import ARDiffusionSegmentedKVState, SegmentHandle
+from vllm_omni.experimental.ar_diffusion.kv_cache.segmented import (
+    ARDiffusionSegmentedKVState,
+    ReadOverlaySpec,
+    ScopedReadOverlay,
+    SegmentHandle,
+    SegmentSnapshot,
+)
+from vllm_omni.experimental.ar_diffusion.spi import attention_with_donor, validate_attention_weight
 
 from .schedule import DEFAULT_RECENT_LATENTS, Window, WindowPlanner
+from .spi import (
+    SESSION_STATE_FORMAT_VERSION,
+    CleanCommitEvent,
+    DecodeStateSnapshot,
+    DenoiseStepEvent,
+    FrameStateSnapshot,
+    ProxyPacketEncodedEvent,
+    SessionLifecycleHook,
+    SessionStateBlob,
+    TAEStreamStateSnapshot,
+    WindowExecutionDirective,
+    WindowPlannedEvent,
+    latent_to_frame_index,
+)
 
 
 @dataclass
 class _CausalContext(StreamContext):
     read_history: bool = True
     proxy_tokens: int = 0
+    overlay_weight: float | None = None
 
 
 class InvokerRenderAttention(TaoMateH3StreamingAttention):
@@ -81,6 +105,27 @@ class InvokerRenderAttention(TaoMateH3StreamingAttention):
         )
         if not context.read_history:
             keys, values = keys[-used:], values[-used:]
+        elif context.overlay_weight is not None and context.overlay_weight > 0.0:
+            spans = context.cache.overlay_donor_spans()
+            if spans:
+                if proxy_tokens or context.mode is StreamMode.CLEAN_COMMIT:
+                    raise RuntimeError("Weighted overlays require a denoise probe without a fused proxy commit")
+                donor_rows = [slice(start, stop) for start, stop in spans]
+                native_rows = [slice(0, spans[0][0])]
+                native_rows.extend(slice(left[1], right[0]) for left, right in zip(spans, spans[1:]))
+                native_rows.append(slice(spans[-1][1], None))
+                merged = attention_with_donor(
+                    q[:used],
+                    torch.cat([keys[rows] for rows in native_rows]),
+                    torch.cat([values[rows] for rows in native_rows]),
+                    (
+                        torch.cat([keys[rows] for rows in donor_rows]),
+                        torch.cat([values[rows] for rows in donor_rows]),
+                    ),
+                    context.overlay_weight,
+                    self.attention.softmax_scale,
+                )
+                return merged if used == q.shape[0] else torch.cat((merged, torch.zeros_like(q[used:])))
         metadata = self.attention._with_kv_cache_dtype(None)
         if proxy_tokens == 0 and used == q.shape[0]:
             output = self.attention._run_local_attention(q[None], keys[None], values[None], metadata)[0]
@@ -137,6 +182,7 @@ class CausalSession:
         fuse_proxy_prefill: bool = False,
         recent_latents: int = DEFAULT_RECENT_LATENTS,
         paired_windows: bool = False,
+        lifecycle_hook: SessionLifecycleHook | None = None,
     ) -> None:
         self.model = model
         self.device = image.device
@@ -165,6 +211,39 @@ class CausalSession:
         self.shift = 0.0
         self.source_clip = 0
         self._rope_cache: tuple[tuple[object, ...], torch.Tensor, torch.Tensor] | None = None
+        self._lifecycle_hook: SessionLifecycleHook | None = lifecycle_hook
+        self._active_window: Window | None = None
+        self._active_directive: WindowExecutionDirective | None = None
+        self._active_overlay_steps: frozenset[int] = frozenset()
+        self._active_overlay_ctx: ScopedReadOverlay | None = None
+        self._committed_epoch = 0
+        self._last_committed_window: Window | None = None
+        self._last_committed_segments: tuple[tuple[int | None, SegmentHandle], ...] = ()
+
+    @property
+    def lifecycle_hook(self) -> SessionLifecycleHook | None:
+        return self._lifecycle_hook
+
+    def set_lifecycle_hook(self, hook: SessionLifecycleHook | None) -> None:
+        if hook is None:
+            self._release_window_overlay()
+            self._active_directive = None
+            self._active_overlay_steps = frozenset()
+        self._lifecycle_hook = hook
+
+    @property
+    def committed_epoch(self) -> int:
+        return self._committed_epoch
+
+    @property
+    def last_committed_window(self) -> Window | None:
+        return self._last_committed_window
+
+    def _release_window_overlay(self) -> None:
+        ctx = self._active_overlay_ctx
+        if ctx is not None:
+            self._active_overlay_ctx = None
+            ctx.__exit__(None, None, None)
 
     @property
     def sigmas(self) -> torch.Tensor:
@@ -175,12 +254,58 @@ class CausalSession:
         self._sigmas = value
         self._sigmas_cpu = tuple(float(item) for item in value.tolist())
 
-    def append(self, proxy: torch.Tensor, *, eos: bool, paired_packet: bool = False) -> tuple[Window, ...]:
+    def append(
+        self,
+        proxy: torch.Tensor,
+        *,
+        eos: bool,
+        paired_packet: bool = False,
+        input_seq: int | None = None,
+        frame_start: int | None = None,
+        frame_count: int | None = None,
+        source_packet: object | None = None,
+    ) -> tuple[Window, ...]:
         expected = 2 if eos or paired_packet else 5
         if proxy.shape != (self.image.shape[0], expected, *self.image.shape[-2:]):
             raise ValueError(f"Unexpected encoded proxy shape: {tuple(proxy.shape)}")
         start = self.planner.available
+        hook = self._lifecycle_hook
+        callback = None if hook is None else getattr(hook, "on_proxy_packet_encoded", None)
+        if callback is not None:
+            prev_planner = (start, self.planner.position, self.planner.next_stop, self.planner.ended)
         plans = self.planner.append(eos=eos, paired_packet=paired_packet)
+        if callback is not None:
+            try:
+                override = callback(
+                    ProxyPacketEncodedEvent(
+                        latent_start=start,
+                        latent_stop=self.planner.available,
+                        proxy_latents=proxy,
+                        eos=eos,
+                        paired_packet=paired_packet,
+                        planned_windows=plans,
+                        input_seq=input_seq,
+                        frame_start=frame_start,
+                        frame_count=frame_count,
+                        source_packet=source_packet,
+                    )
+                )
+                if override is not None:
+                    if not isinstance(override, torch.Tensor):
+                        raise TypeError(
+                            f"on_proxy_packet_encoded override must be torch.Tensor, got {type(override).__name__}"
+                        )
+                    if (override.shape, override.dtype, override.device) != (proxy.shape, proxy.dtype, proxy.device):
+                        raise ValueError("on_proxy_packet_encoded override must match proxy shape, dtype, and device")
+                    proxy = override
+            except BaseException:
+                (
+                    self.planner.available,
+                    self.planner.position,
+                    self.planner.next_stop,
+                    self.planner.ended,
+                ) = prev_planner
+                raise
         if paired_packet:
             while proxy.shape[1]:
                 clip, offset = divmod(start, 5)
@@ -206,6 +331,10 @@ class CausalSession:
             )
 
     def prepare(self, cache: ARDiffusionSegmentedKVState, window: Window) -> torch.Tensor:
+        if self._active_overlay_ctx is not None:
+            self._release_window_overlay()
+        self._active_directive = None
+        self._active_overlay_steps = frozenset()
         if window.start:
             shift = window.rope_shift_blocks * _video_t_span(5)
             if not self.handles or shift != self.shift:
@@ -220,7 +349,68 @@ class CausalSession:
             self.handles = recent
             if not self.fuse_proxy_prefill:
                 self._forward(cache, tuple(range(window.start, window.stop)), video=False, commit=True)
-        return torch.cat([self.frames[index].noise for index in range(window.start, window.stop)], dim=1)
+        latents = torch.cat([self.frames[index].noise for index in range(window.start, window.stop)], dim=1)
+        self._active_window = window
+        hook = self._lifecycle_hook
+        if hook is None:
+            return latents
+        callback = getattr(hook, "on_window_planned", None)
+        if callback is None:
+            return latents
+        directive = callback(
+            WindowPlannedEvent(
+                window=window,
+                latent_range=(window.start, window.stop),
+                frame_range=(latent_to_frame_index(window.start), latent_to_frame_index(window.stop)),
+                cache=cache,
+                handles=tuple(self.handles),
+                tokens_per_frame=int(self.spatial.shape[0]),
+                rope_shift=self.shift,
+                text_rows=len(self.features),
+                latents=latents,
+                fused_proxy_prefill=self.fuse_proxy_prefill and window.start > 0,
+                session=self,
+            )
+        )
+        if directive is not None:
+            if not isinstance(directive, WindowExecutionDirective):
+                raise TypeError(
+                    f"on_window_planned must return WindowExecutionDirective or None, got {type(directive).__name__}"
+                )
+            if directive.latents_override is not None:
+                override = directive.latents_override
+                if not isinstance(override, torch.Tensor):
+                    raise TypeError("WindowExecutionDirective.latents_override must be a torch.Tensor")
+                if (
+                    tuple(override.shape) != tuple(latents.shape)
+                    or override.dtype != latents.dtype
+                    or override.device != latents.device
+                ):
+                    raise ValueError(
+                        "WindowExecutionDirective.latents_override must match window latents shape, dtype, and device"
+                    )
+                latents = override
+            if directive.read_overlay is not None:
+                if not isinstance(directive.read_overlay, ReadOverlaySpec):
+                    raise TypeError("WindowExecutionDirective.read_overlay must be a ReadOverlaySpec")
+                num_steps = len(self._sigmas_cpu) - 1
+                if directive.overlay_steps is None:
+                    overlay_steps = frozenset(range(num_steps))
+                else:
+                    overlay_steps = frozenset(directive.overlay_steps)
+                    if any(type(step) is not int or not 0 <= step < num_steps for step in overlay_steps):
+                        raise ValueError(f"WindowExecutionDirective.overlay_steps must be integers in [0, {num_steps})")
+                if directive.overlay_step_weights is not None:
+                    for step, weight in directive.overlay_step_weights.items():
+                        if type(step) is not int or not 0 <= step < num_steps:
+                            raise ValueError(f"Overlay weight steps must be integers in [0, {num_steps})")
+                        validate_attention_weight(weight)
+                    overlay_steps = frozenset(
+                        step for step in overlay_steps if directive.weight_for_step(step) is not None
+                    )
+                self._active_directive = directive
+                self._active_overlay_steps = overlay_steps
+        return latents
 
     def predict(
         self, cache: ARDiffusionSegmentedKVState, window: Window, latents: torch.Tensor, step: int
@@ -228,35 +418,479 @@ class CausalSession:
         fuse_proxy = self.fuse_proxy_prefill and window.start > 0 and self._proxy_prefill_start != window.start
         if fuse_proxy and step != 0:
             raise RuntimeError("Invoker-Render proxy prefill requires the first denoise step")
-        logits = self._forward(
-            cache,
-            tuple(range(window.start, window.stop)),
-            static=window.start == 0,
-            proxies=window.start == 0 or fuse_proxy,
-            latents=latents,
-            sigma=self.sigmas[step],
-            sigma_float=self._sigmas_cpu[step],
-            commit=fuse_proxy,
-            fuse_proxy=fuse_proxy,
+        hook = self._lifecycle_hook
+        directive = self._active_directive
+        if hook is None and directive is None:
+            logits = self._forward(
+                cache,
+                tuple(range(window.start, window.stop)),
+                static=window.start == 0,
+                proxies=window.start == 0 or fuse_proxy,
+                latents=latents,
+                sigma=self.sigmas[step],
+                sigma_float=self._sigmas_cpu[step],
+                commit=fuse_proxy,
+                fuse_proxy=fuse_proxy,
+            )
+            if fuse_proxy:
+                self._proxy_prefill_start = window.start
+            channels, frames, height, width = latents.shape
+            return minimax_h3_unpatchify_video_tokens(
+                logits, latent_shape=(frames, height // 2, width // 2, channels), patch_size=(1, 2, 2)
+            )[0]
+
+        want_overlay = (
+            directive is not None and directive.read_overlay is not None and step in self._active_overlay_steps
         )
-        if fuse_proxy:
-            self._proxy_prefill_start = window.start
-        channels, frames, height, width = latents.shape
-        return minimax_h3_unpatchify_video_tokens(
-            logits, latent_shape=(frames, height // 2, width // 2, channels), patch_size=(1, 2, 2)
-        )[0]
+        if want_overlay and fuse_proxy:
+            raise RuntimeError("Read overlay cannot be applied during a fused proxy commit step")
+        num_steps = len(self._sigmas_cpu) - 1
+        try:
+            if not want_overlay:
+                self._release_window_overlay()
+            if want_overlay and self._active_overlay_ctx is None:
+                assert directive is not None and directive.read_overlay is not None
+                overlay_ctx = cache.read_overlay(directive.read_overlay)
+                overlay_ctx.__enter__()
+                self._active_overlay_ctx = overlay_ctx
+            step_overlay = self._active_overlay_ctx
+            overlay_weight = None
+            if want_overlay and directive is not None and directive.overlay_step_weights is not None:
+                overlay_weight = directive.weight_for_step(step)
+            if hook is not None:
+                begin_cb = getattr(hook, "on_denoise_step_begin", None)
+                if begin_cb is not None:
+                    begin_cb(
+                        DenoiseStepEvent(
+                            window=window,
+                            step=step,
+                            total_steps=num_steps,
+                            sigma=self._sigmas_cpu[step],
+                            cache=cache,
+                            latents=latents,
+                            overlay=step_overlay,
+                        )
+                    )
+            logits = self._forward(
+                cache,
+                tuple(range(window.start, window.stop)),
+                static=window.start == 0,
+                proxies=window.start == 0 or fuse_proxy,
+                latents=latents,
+                sigma=self.sigmas[step],
+                sigma_float=self._sigmas_cpu[step],
+                commit=fuse_proxy,
+                fuse_proxy=fuse_proxy,
+                overlay_weight=overlay_weight,
+            )
+            if fuse_proxy:
+                self._proxy_prefill_start = window.start
+            channels, frames, height, width = latents.shape
+            velocity = minimax_h3_unpatchify_video_tokens(
+                logits, latent_shape=(frames, height // 2, width // 2, channels), patch_size=(1, 2, 2)
+            )[0]
+            if self._active_overlay_ctx is not None and (step + 1) not in self._active_overlay_steps:
+                self._release_window_overlay()
+            if hook is not None:
+                end_cb = getattr(hook, "on_denoise_step_end", None)
+                if end_cb is not None:
+                    vel_override = end_cb(
+                        DenoiseStepEvent(
+                            window=window,
+                            step=step,
+                            total_steps=num_steps,
+                            sigma=self._sigmas_cpu[step],
+                            cache=cache,
+                            latents=latents,
+                            overlay=step_overlay,
+                            velocity=velocity,
+                        )
+                    )
+                    if vel_override is not None:
+                        if not isinstance(vel_override, torch.Tensor):
+                            raise TypeError(
+                                f"on_denoise_step_end override must be torch.Tensor, got {type(vel_override).__name__}"
+                            )
+                        if (
+                            tuple(vel_override.shape) != tuple(velocity.shape)
+                            or vel_override.dtype != velocity.dtype
+                            or vel_override.device != velocity.device
+                        ):
+                            raise ValueError(
+                                "on_denoise_step_end override must match velocity shape, dtype, and device"
+                            )
+                        velocity = vel_override
+            return velocity
+        except BaseException:
+            self._release_window_overlay()
+            raise
 
     def commit(self, cache: ARDiffusionSegmentedKVState, window: Window, latents: torch.Tensor) -> None:
+        if getattr(cache, "overlay_active", False) is True:
+            raise RuntimeError("Cannot perform clean commit while a segmented KV read overlay is active")
+        self._active_directive = None
+        self._active_overlay_steps = frozenset()
         if not bool(torch.isfinite(latents).all()):
             raise RuntimeError("Invoker-Render generated nonfinite latents")
         positions = tuple(range(window.start, window.stop))
         for i, index in enumerate(positions):
             self.frames[index].clean = latents[:, i : i + 1].detach().clone()
-        if window.start and not window.eos:
+        kv_committed = window.start > 0 and not window.eos
+        if kv_committed:
             start = max(1, window.stop - 12)
             self._forward(cache, positions, proxies=False, commit=True, retain_start=start)
         start = max(1, window.stop - 12)
         self.frames = {index: frame for index, frame in self.frames.items() if index == 0 or index >= start}
+        self._active_window = None
+        self._last_committed_window = window
+        if not window.eos:
+            self._committed_epoch += 1
+            hook = self._lifecycle_hook
+            if hook is not None:
+                callback = getattr(hook, "on_clean_commit", None)
+                if callback is not None:
+                    committed_handles = (
+                        tuple((pos, handle) for pos, handle in self._last_committed_segments if pos is not None)
+                        if kv_committed
+                        else ()
+                    )
+                    callback(
+                        CleanCommitEvent(
+                            window=window,
+                            latent_range=(window.start, window.stop),
+                            frame_range=(latent_to_frame_index(window.start), latent_to_frame_index(window.stop)),
+                            committed_handles=committed_handles,
+                            retained_handles=tuple(self.handles),
+                            clean_latents=latents,
+                            cache=cache,
+                            rope_shift=self.shift,
+                            planner_available=self.planner.available,
+                            planner_position=self.planner.position,
+                            commit_epoch=self._committed_epoch,
+                            kv_committed=kv_committed,
+                        )
+                    )
+
+    def export_session_state(
+        self,
+        cache: ARDiffusionSegmentedKVState,
+        *,
+        target_device: torch.device | str | None = "cpu",
+        decoder_state: DecodeStateSnapshot | None = None,
+        tae_state: TAEStreamStateSnapshot | None = None,
+        delivered_frames: int | None = None,
+        queued_windows: Sequence[Window] = (),
+        metadata: Mapping[str, Any] | None = None,
+    ) -> SessionStateBlob:
+        if self.planner.ended or (self._last_committed_window is not None and self._last_committed_window.eos):
+            raise RuntimeError("Cannot export session state at an EOS boundary")
+        if decoder_state is not None and decoder_state.finished:
+            raise RuntimeError("Cannot export session state for a finished EOS decoder")
+        if any(window.eos for window in queued_windows):
+            raise RuntimeError("Cannot export session state when an EOS window is queued")
+        if self._active_window is not None:
+            raise RuntimeError("Cannot export session state before the active window completes clean commit")
+        if self._committed_epoch == 0 or self._last_committed_window is None:
+            raise RuntimeError("Cannot export session state before the first clean commit")
+        if cache.commit_active:
+            raise RuntimeError("Cannot export session state while a segmented KV commit is active")
+        if cache.overlay_active:
+            raise RuntimeError("Cannot export session state while a segmented KV read overlay is active")
+        if tuple(handle for _, handle in self.handles) != cache.handles:
+            raise RuntimeError("Session handle list does not match committed segmented KV cache")
+
+        dst = self.device if target_device is None else torch.device(target_device)
+        kv_segments = cache.snapshot_segments([handle for _, handle in self.handles], target_device=dst)
+        frames = {
+            index: FrameStateSnapshot(
+                proxy=frame.proxy.detach().to(device=dst).clone().contiguous(),
+                proxy_noise=frame.proxy_noise.detach().to(device=dst).clone().contiguous(),
+                noise=frame.noise.detach().to(device=dst).clone().contiguous(),
+                clean_noise=frame.clean_noise.detach().to(device=dst).clone().contiguous(),
+                clean=None if frame.clean is None else frame.clean.detach().to(device=dst).clone().contiguous(),
+            )
+            for index, frame in self.frames.items()
+        }
+        return SessionStateBlob(
+            format_version=SESSION_STATE_FORMAT_VERSION,
+            seed=int(self.seed),
+            ulysses=int(self.ulysses),
+            fuse_proxy_prefill=bool(self.fuse_proxy_prefill),
+            recent_latents=int(self.planner.recent_latents),
+            paired_windows=bool(self.planner.paired_windows),
+            text_rows=len(self.features),
+            image_shape=tuple(self.image.shape),
+            image_noise=self.image_noise.detach().to(device=dst).clone().contiguous(),
+            planner_available=int(self.planner.available),
+            planner_position=int(self.planner.position),
+            planner_next_stop=int(self.planner.next_stop),
+            planner_ended=False,
+            rope_shift=float(self.shift),
+            source_clip=int(self.source_clip),
+            proxy_prefill_start=self._proxy_prefill_start,
+            commit_epoch=int(self._committed_epoch),
+            last_window=self._last_committed_window,
+            handle_positions=tuple(pos for pos, _ in self.handles),
+            kv_segments=kv_segments,
+            frames=frames,
+            cpu_rng_state=torch.random.get_rng_state().clone(),
+            decoder_state=decoder_state,
+            tae_state=tae_state,
+            delivered_frames=delivered_frames,
+            queued_windows=tuple(queued_windows),
+            metadata=dict(metadata) if metadata is not None else {},
+        )
+
+    def restore_session_state(
+        self,
+        cache: ARDiffusionSegmentedKVState,
+        state_blob: SessionStateBlob,
+        *,
+        restore_rng: bool = True,
+    ) -> SessionStateBlob:
+        if not isinstance(state_blob, SessionStateBlob):
+            raise TypeError(f"Expected SessionStateBlob, got {type(state_blob).__name__}")
+        if state_blob.format_version != SESSION_STATE_FORMAT_VERSION:
+            raise ValueError(
+                f"Unsupported SessionStateBlob format_version {state_blob.format_version}, "
+                f"expected {SESSION_STATE_FORMAT_VERSION}"
+            )
+        if state_blob.planner_ended or state_blob.last_window.eos:
+            raise RuntimeError("Cannot restore session state from an EOS boundary")
+        if state_blob.decoder_state is not None and state_blob.decoder_state.finished:
+            raise RuntimeError("Cannot restore session state for a finished EOS decoder")
+        if any(window.eos for window in state_blob.queued_windows):
+            raise RuntimeError("Cannot restore session state with a queued EOS window")
+        if state_blob.commit_epoch <= 0:
+            raise ValueError("SessionStateBlob commit_epoch must be positive")
+        if cache.commit_active:
+            raise RuntimeError("Cannot restore session state while a segmented KV commit is active")
+        if cache.overlay_active:
+            raise RuntimeError("Cannot restore session state while a segmented KV read overlay is active")
+        if state_blob.ulysses != self.ulysses:
+            raise ValueError(f"SessionStateBlob ulysses {state_blob.ulysses} does not match session {self.ulysses}")
+        if state_blob.fuse_proxy_prefill != self.fuse_proxy_prefill:
+            raise ValueError("SessionStateBlob fuse_proxy_prefill does not match session configuration")
+        if state_blob.recent_latents != self.planner.recent_latents:
+            raise ValueError("SessionStateBlob recent_latents does not match session planner")
+        if state_blob.paired_windows != self.planner.paired_windows:
+            raise ValueError("SessionStateBlob paired_windows does not match session planner")
+        if state_blob.text_rows != len(self.features):
+            raise ValueError("SessionStateBlob text_rows does not match session prompt geometry")
+        if state_blob.image_shape != tuple(self.image.shape):
+            raise ValueError("SessionStateBlob image_shape does not match session reference image")
+        if len(state_blob.handle_positions) != len(state_blob.kv_segments):
+            raise ValueError("SessionStateBlob handle_positions length does not match kv_segments length")
+
+        new_handles = cache.import_segments(state_blob.kv_segments, replace_retained=True)
+        self.seed = int(state_blob.seed)
+        self.image_noise = state_blob.image_noise.detach().to(device=self.device).clone().contiguous()
+        self.planner.available = int(state_blob.planner_available)
+        self.planner.position = int(state_blob.planner_position)
+        self.planner.next_stop = int(state_blob.planner_next_stop)
+        self.planner.ended = False
+        self.shift = float(state_blob.rope_shift)
+        self.source_clip = int(state_blob.source_clip)
+        self._proxy_prefill_start = state_blob.proxy_prefill_start
+        self._committed_epoch = int(state_blob.commit_epoch)
+        self._last_committed_window = state_blob.last_window
+        self._active_window = None
+        self._active_directive = None
+        self._active_overlay_steps = frozenset()
+        self._active_overlay_ctx = None
+        self._last_committed_segments = ()
+        self._rope_cache = None
+        self.handles = list(zip(state_blob.handle_positions, new_handles, strict=True))
+        self.frames = {
+            int(index): _Frame(
+                proxy=frame.proxy.detach().to(device=self.device).clone().contiguous(),
+                proxy_noise=frame.proxy_noise.detach().to(device=self.device).clone().contiguous(),
+                noise=frame.noise.detach().to(device=self.device).clone().contiguous(),
+                clean_noise=frame.clean_noise.detach().to(device=self.device).clone().contiguous(),
+                clean=None if frame.clean is None else frame.clean.detach().to(device=self.device).clone().contiguous(),
+            )
+            for index, frame in state_blob.frames.items()
+        }
+        if restore_rng:
+            torch.random.set_rng_state(state_blob.cpu_rng_state.to(device="cpu", dtype=torch.uint8).clone())
+        return state_blob
+
+    def rebuild_from_compact_state(
+        self,
+        cache: ARDiffusionSegmentedKVState,
+        *,
+        seed: int,
+        planner_available: int,
+        planner_position: int,
+        planner_next_stop: int,
+        rope_shift: float,
+        source_clip: int,
+        commit_epoch: int,
+        last_window: Window,
+        proxy_latents: Mapping[int, torch.Tensor],
+        clean_latents: Mapping[int, torch.Tensor],
+        proxy_prefill_start: int | None = None,
+        max_batch_positions: int = 6,
+    ) -> int:
+        if last_window.eos:
+            raise RuntimeError("Cannot rebuild session state from an EOS boundary")
+        if commit_epoch <= 0:
+            raise ValueError("Compact rebuild commit_epoch must be positive")
+        if max_batch_positions <= 0:
+            raise ValueError("max_batch_positions must be positive")
+        if cache.commit_active:
+            raise RuntimeError("Cannot rebuild session state while a segmented KV commit is active")
+        if cache.overlay_active:
+            raise RuntimeError("Cannot rebuild session state while a segmented KV read overlay is active")
+        if 0 not in proxy_latents or 0 not in clean_latents:
+            raise ValueError("Compact rebuild requires proxy and clean latents for position 0")
+
+        expected_shape = (self.image.shape[0], 1, *self.image.shape[-2:])
+        cache.retain([])
+        self.handles = []
+        self.seed = int(seed)
+        self.image_noise = torch.randn(
+            self.image.shape, generator=generator("cpu", self.seed, "first_frame", "static")
+        ).to(self.device)
+        self.shift = float(rope_shift)
+        self.source_clip = int(source_clip)
+        self._proxy_prefill_start = proxy_prefill_start
+        self._committed_epoch = int(commit_epoch)
+        self._last_committed_window = last_window
+        self._active_window = None
+        self._active_directive = None
+        self._active_overlay_steps = frozenset()
+        self._active_overlay_ctx = None
+        self._last_committed_segments = ()
+        self._rope_cache = None
+
+        self.planner.available = int(planner_available)
+        self.planner.position = int(planner_position)
+        self.planner.next_stop = int(planner_next_stop)
+        self.planner.ended = False
+
+        all_positions = sorted(set(int(p) for p in proxy_latents) | set(int(p) for p in clean_latents))
+        clip_noises: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+        noise_shape = (self.image.shape[0], 5, *self.image.shape[-2:])
+        self.frames = {}
+        for pos in all_positions:
+            if pos not in proxy_latents:
+                raise ValueError(f"Compact rebuild missing proxy latent for position {pos}")
+            proxy_t = proxy_latents[pos].detach().to(device=self.device, dtype=self.image.dtype).clone().contiguous()
+            if tuple(proxy_t.shape) != expected_shape:
+                raise ValueError(
+                    f"Compact rebuild proxy_latents[{pos}] shape {tuple(proxy_t.shape)} != {expected_shape}"
+                )
+            clean_src = clean_latents.get(pos)
+            clean_t: torch.Tensor | None = None
+            if clean_src is not None:
+                clean_t = clean_src.detach().to(device=self.device, dtype=self.image.dtype).clone().contiguous()
+                if tuple(clean_t.shape) != expected_shape:
+                    raise ValueError(
+                        f"Compact rebuild clean_latents[{pos}] shape {tuple(clean_t.shape)} != {expected_shape}"
+                    )
+            clip, offset = divmod(pos, 5)
+            if clip not in clip_noises:
+                p_noise = torch.randn(noise_shape, generator=generator("cpu", self.seed, "proxy", clip)).to(self.device)
+                rng = generator(self.device, self.seed, "cwm_rgb", 0, clip)
+                n_noise = torch.randn(noise_shape, device=self.device, generator=rng)
+                c_noise = torch.randn(noise_shape, device=self.device, generator=rng)
+                clip_noises[clip] = (p_noise, n_noise, c_noise)
+            p_noise, n_noise, c_noise = clip_noises[clip]
+            row = slice(offset, offset + 1)
+            self.frames[pos] = _Frame(
+                proxy=proxy_t,
+                proxy_noise=p_noise[:, row],
+                noise=n_noise[:, row],
+                clean_noise=c_noise[:, row],
+                clean=clean_t,
+            )
+
+        self._forward(cache, (0,), static=True, commit=True, prefix=True)
+        rebuilt_positions = [pos for pos in all_positions if pos > 0 and self.frames[pos].clean is not None]
+        for start_idx in range(0, len(rebuilt_positions), max_batch_positions):
+            batch = tuple(rebuilt_positions[start_idx : start_idx + max_batch_positions])
+            self._forward(cache, batch, proxies=True, video=True, commit=True)
+        return len(self.handles)
+
+    def compile_kv_snapshot(
+        self,
+        cache: ARDiffusionSegmentedKVState,
+        positions: Sequence[int] = (),
+        *,
+        static: bool = False,
+        proxies: bool = True,
+        video: bool = True,
+        read_history: bool = False,
+        rope_shift: float | None = None,
+        image_override: torch.Tensor | None = None,
+        features_override: torch.Tensor | None = None,
+        proxy_overrides: Mapping[int, torch.Tensor] | None = None,
+        clean_overrides: Mapping[int, torch.Tensor] | None = None,
+        target_device: torch.device | str | None = None,
+    ) -> SegmentSnapshot:
+        """Run a read-only forward projection and snapshot the assembled K/V rows.
+
+        Does not allocate physical KV pages, mutate committed history, or modify
+        session state or RoPE caches.
+        """
+        if cache.commit_active:
+            raise RuntimeError("Cannot compile KV snapshot while a segmented KV commit is active")
+        if cache.overlay_active:
+            raise RuntimeError("Cannot compile KV snapshot while a segmented KV read overlay is active")
+        pos_tuple = tuple(int(p) for p in positions)
+        if not static and not pos_tuple:
+            raise ValueError("compile_kv_snapshot requires static=True or at least one position")
+        if image_override is not None:
+            if not isinstance(image_override, torch.Tensor):
+                raise TypeError("image_override must be a torch.Tensor")
+            if tuple(image_override.shape) != tuple(self.image.shape):
+                raise ValueError(
+                    f"image_override shape {tuple(image_override.shape)} does not match image {tuple(self.image.shape)}"
+                )
+            image_override = image_override.detach().to(device=self.device, dtype=self.image.dtype)
+        if features_override is not None:
+            if not isinstance(features_override, torch.Tensor):
+                raise TypeError("features_override must be a torch.Tensor")
+            if tuple(features_override.shape) != tuple(self.features.shape):
+                raise ValueError(
+                    f"features_override shape {tuple(features_override.shape)} does not match features "
+                    f"{tuple(self.features.shape)}"
+                )
+            features_override = features_override.detach().to(device=self.device, dtype=self.features.dtype)
+        expected_frame_shape = (self.image.shape[0], 1, *self.image.shape[-2:])
+        checked_proxy: dict[int, torch.Tensor] | None = None
+        if proxy_overrides is not None:
+            checked_proxy = {}
+            for pos, tensor in proxy_overrides.items():
+                if not isinstance(tensor, torch.Tensor) or tuple(tensor.shape) != expected_frame_shape:
+                    raise ValueError(f"proxy_overrides[{pos}] must match frame latent shape {expected_frame_shape}")
+                checked_proxy[int(pos)] = tensor.detach().to(device=self.device, dtype=self.image.dtype)
+        checked_clean: dict[int, torch.Tensor] | None = None
+        if clean_overrides is not None:
+            checked_clean = {}
+            for pos, tensor in clean_overrides.items():
+                if not isinstance(tensor, torch.Tensor) or tuple(tensor.shape) != expected_frame_shape:
+                    raise ValueError(f"clean_overrides[{pos}] must match frame latent shape {expected_frame_shape}")
+                checked_clean[int(pos)] = tensor.detach().to(device=self.device, dtype=self.image.dtype)
+
+        self._forward(
+            cache,
+            pos_tuple,
+            static=static,
+            proxies=proxies,
+            video=video,
+            commit=False,
+            prefix=static,
+            read_history_override=read_history,
+            rope_shift_override=rope_shift,
+            image_override=image_override,
+            features_override=features_override,
+            proxy_overrides=checked_proxy,
+            clean_overrides=checked_clean,
+            update_rope_cache=False,
+        )
+        return cache.snapshot_assembled_media(target_device=target_device)
 
     def _forward(
         self,
@@ -273,13 +907,24 @@ class CausalSession:
         sigma: torch.Tensor | None = None,
         sigma_float: float | None = None,
         fuse_proxy: bool = False,
+        read_history_override: bool | None = None,
+        rope_shift_override: float | None = None,
+        image_override: torch.Tensor | None = None,
+        features_override: torch.Tensor | None = None,
+        proxy_overrides: Mapping[int, torch.Tensor] | None = None,
+        clean_overrides: Mapping[int, torch.Tensor] | None = None,
+        update_rope_cache: bool = True,
+        overlay_weight: float | None = None,
     ) -> torch.Tensor:
         rows, tags, rope = [], [], []
         image_rows, text_rows, output_rows = [], [], []
         target_spans: list[tuple[int, int]] = []
         has_context_time = False
         segments: list[tuple[int | None, int]] = []
-        text_len = len(self.features)
+        active_features = self.features if features_override is None else features_override
+        active_image = self.image if image_override is None else image_override
+        effective_shift = self.shift if rope_shift_override is None else float(rope_shift_override)
+        text_len = len(active_features)
         cursor = 0
         target_time = None if sigma is None else (1.0 - sigma.float())
         context_time = self._context_time
@@ -308,24 +953,37 @@ class CausalSession:
 
         if static:
             has_context_time = True
-            rows.append(torch.zeros(text_len, self.image.shape[0] * 4, device=self.device))
+            rows.append(torch.zeros(text_len, active_image.shape[0] * 4, device=self.device))
             tags.append(self.tags)
             text_rows.append(indices(text_len))
             pos = torch.zeros(text_len, 3, dtype=torch.float64)
-            pos[:, 0] = torch.arange(text_len, dtype=torch.float64) + self.shift
+            pos[:, 0] = torch.arange(text_len, dtype=torch.float64) + effective_shift
             rope.append(pos)
             cursor += text_len
-            add(self.image, self.image_noise, 0, text_len + self.shift)
+            add(active_image, self.image_noise, 0, text_len + effective_shift)
         for offset, index in enumerate(positions):
             previous = cursor
-            frame = self.frames[index]
+            frame = self.frames.get(index)
             if proxies:
-                add(frame.proxy, frame.proxy_noise, index, text_len)
+                proxy_val = proxy_overrides.get(index) if proxy_overrides is not None else None
+                if proxy_val is None:
+                    if frame is None:
+                        raise RuntimeError(f"Missing Invoker-Render proxy history for position {index}")
+                    proxy_val = frame.proxy
+                proxy_noise = frame.proxy_noise if frame is not None else torch.zeros_like(proxy_val)
+                add(proxy_val, proxy_noise, index, text_len)
             if video and not fuse_proxy:
-                value = frame.clean if latents is None else latents[:, offset : offset + 1]
-                if value is None:
-                    raise RuntimeError("Missing Invoker-Render clean video history")
-                add(value, frame.clean_noise, index, text_len, target=latents is not None)
+                clean_override = clean_overrides.get(index) if clean_overrides is not None else None
+                if latents is not None:
+                    value = latents[:, offset : offset + 1]
+                elif clean_override is not None:
+                    value = clean_override
+                else:
+                    if frame is None or frame.clean is None:
+                        raise RuntimeError("Missing Invoker-Render clean video history")
+                    value = frame.clean
+                clean_noise = frame.clean_noise if frame is not None else torch.zeros_like(value)
+                add(value, clean_noise, index, text_len, target=latents is not None)
             if not prefix:
                 segments.append((index, cursor - previous))
         if prefix:
@@ -380,25 +1038,27 @@ class CausalSession:
             image_ids,
             used + padding,
             media_span=(0, used),
-            read_history=not prefix,
+            read_history=(not prefix) if read_history_override is None else bool(read_history_override),
             proxy_tokens=proxy_tokens,
+            overlay_weight=overlay_weight,
         )
         rope_key = (
             positions,
             static,
-            self.shift if static else 0.0,
+            effective_shift if static else 0.0,
             bool(proxies and video and not fuse_proxy),
             fuse_proxy,
             padding,
         )
         rope_table: torch.Tensor | None = None
-        if self._rope_cache is not None and self._rope_cache[0] == rope_key:
+        if update_rope_cache and self._rope_cache is not None and self._rope_cache[0] == rope_key:
             img_position_ids, rope_table = self._rope_cache[1], self._rope_cache[2]
         else:
             img_position_ids = torch.cat(rope)[None].to(self.device)
             if isinstance(self.model, MiniMaxH3DiTModel):
                 rope_table = self.model.prepare_rope_table(img_position_ids, seq_len=total_len)
-                self._rope_cache = (rope_key, img_position_ids, rope_table)
+                if update_rope_cache:
+                    self._rope_cache = (rope_key, img_position_ids, rope_table)
         model_kwargs = {
             "x": torch.cat(rows)[None],
             "audio_x": rows[0].new_zeros(1, used + padding, self.model.arch.audio_latents_dim),
@@ -406,7 +1066,7 @@ class CausalSession:
             "unique_timesteps": unique,
             "inverse_indices": inverse,
             "token_tags": torch.cat(tags),
-            "prompt_embeds": self.features if static else self.features[:0],
+            "prompt_embeds": active_features if static else active_features[:0],
             "img_pos_info": {"position_ids": image_ids},
             "text_pos_info": {"position_ids": text_rows[0] if text_rows else empty},
             "audio_pos_info": {"position_ids": empty},
@@ -437,6 +1097,8 @@ class CausalSession:
                     retained = [(index, handle) for index, handle in retained if index is None or index >= retain_start]
                 cache.commit(retain=[handle for _, handle in retained])
                 self.handles = retained
+                if self._lifecycle_hook is not None:
+                    self._last_committed_segments = tuple(new)
         except BaseException:
             if commit:
                 cache.rollback()

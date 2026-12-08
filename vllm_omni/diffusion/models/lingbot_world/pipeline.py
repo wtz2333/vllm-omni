@@ -88,6 +88,19 @@ from vllm_omni.experimental.ar_diffusion.kv_cache.conditioning import (
     ConditioningKVIdentity,
     ConditioningKVRepresentation,
 )
+from vllm_omni.experimental.ar_diffusion.spi import (
+    ARDiffusionSessionHook,
+    ARDiffusionSessionStateBlob,
+    BlockHookContext,
+    BlockKVSnapshot,
+    BlockPlannedEvent,
+    CanonicalBlockInputs,
+    SessionCheckpointMode,
+    ShardingMetadata,
+    StreamingDecodeStateSnapshot,
+    copy_optional_tensor,
+    copy_tensor,
+)
 from vllm_omni.experimental.ar_diffusion.streaming_decode import (
     StreamingDecodeState,
     WanStreamingDecoder,
@@ -673,7 +686,7 @@ class LingBotWorldCausalDMDPipeline(
                 )
         self.device = get_local_device()
         dtype = getattr(od_config, "dtype", torch.bfloat16)
-        model = od_config.model
+        model = cast(str, od_config.model)
         local_files_only = os.path.exists(model)
         managed_component_placement = resolve_offload_strategy(od_config) in (
             OffloadStrategy.MODEL_LEVEL,
@@ -1001,7 +1014,8 @@ class LingBotWorldCausalDMDPipeline(
             raise ValueError("LingBot World does not support caller-provided latents.")
 
         prompt_value = req.prompts[0]
-        multi_modal_data: dict[str, Any]
+        multi_modal_data: Any
+        prompt: object
         if isinstance(prompt_value, str):
             prompt = prompt_value
             multi_modal_data = {}
@@ -1517,8 +1531,218 @@ class LingBotWorldCausalDMDPipeline(
                 reuse_last_step_kv=self._reuse_last_step_kv,
                 first_block_kv_cpu_limit_bytes=self._first_block_kv_cpu_limit_bytes,
             )
+            runner.ar_diffusion_hook = self.ar_diffusion_hook
             self._dmd_block_runner = runner
         return runner
+
+    @property
+    def ar_diffusion_hook(self) -> ARDiffusionSessionHook | None:
+        return getattr(self, "_ar_diffusion_hook", None)
+
+    def set_ar_diffusion_hook(self, hook: ARDiffusionSessionHook | None) -> None:
+        self._ar_diffusion_hook = hook
+        runner = getattr(self, "_dmd_block_runner", None)
+        if runner is not None:
+            runner.ar_diffusion_hook = hook
+
+    def compile_kv_snapshot(
+        self,
+        latents: torch.Tensor,
+        *,
+        condition: torch.Tensor,
+        camera: torch.Tensor,
+        prompt_embeds: torch.Tensor,
+        target_start_frame: int,
+        target_device: torch.device | str | None = None,
+    ) -> BlockKVSnapshot:
+        return self._dmd_blocks.compile_kv_snapshot(
+            latents,
+            condition=condition,
+            camera=camera,
+            prompt_embeds=prompt_embeds,
+            target_start_frame=target_start_frame,
+            target_device=target_device,
+        )
+
+    def _checkpoint_sharding(self) -> ShardingMetadata:
+        sharding = self.transformer.ar_diffusion_sharding()
+        axis = getattr(self, "_vae_shard_split_dim", None)
+        return replace(sharding, vae_spatial_sharding=axis is not None, vae_shard_axis=axis)
+
+    def _checkpoint_kv(self, kv_state: ARDiffusionKVState | None) -> ARDiffusionKVState:
+        kv = self._ar_diffusion_kv_state if kv_state is None else kv_state
+        if kv is None:
+            raise RuntimeError("LingBot session checkpoints require an AR-Diffusion KV state")
+        if getattr(self, "_worldkv_config", None) is not None:
+            raise ValueError("LingBot session checkpoints require native paged window KV")
+        return kv
+
+    @torch.no_grad()
+    def export_session_state(
+        self,
+        session_id: str | None = None,
+        *,
+        step_state: StepRequestState | None = None,
+        kv_state: ARDiffusionKVState | None = None,
+        mode: SessionCheckpointMode = "warm",
+        target_device: torch.device | str | None = "cpu",
+        canonical_latents: torch.Tensor | None = None,
+        canonical_inputs: Sequence[CanonicalBlockInputs] = (),
+    ) -> ARDiffusionSessionStateBlob:
+        """Export the committed tick or the supplied stepwise request at a chunk boundary."""
+        kv = self._checkpoint_kv(kv_state)
+        session_id = kv.session_id if session_id is None else session_id
+        if session_id != kv.session_id or (step_state is not None and step_state.request_id != session_id):
+            raise ValueError("LingBot checkpoint session does not match the KV state or step request")
+        saved = self._ar_sessions[session_id]
+        if saved.next_chunk_index <= 0 or saved.pending_encoder_cache is not None:
+            raise RuntimeError("LingBot session checkpoint requires a completed block")
+        block_frames = self.transformer.config.num_frames_per_block
+        if kv.adapter(self._AR_BRANCH).completed_chunks != saved.next_chunk_index * block_frames:
+            raise RuntimeError("LingBot KV and model state must refer to the same committed block")
+        rng_state = saved.generator_state
+        camera_tail, camera_pitch = saved.camera_tail, saved.camera_pitch
+        text_key = saved.text_cache_key
+        if step_state is not None:
+            if step_state.request_denoise_completed or step_state.chunk_index != saved.next_chunk_index:
+                raise RuntimeError("LingBot session checkpoint requires a non-EOS chunk boundary")
+            inputs: _LingBotRequestInputs = step_state.extra["inputs"]
+            rng_state = inputs.generator.get_state()
+            camera_tail, camera_pitch = step_state.extra["camera_tail"], step_state.extra["camera_pitch"]
+            text_key = (inputs.prompt, inputs.max_sequence_length, str(self.transformer.dtype))
+        if rng_state is None:
+            raise RuntimeError("LingBot stepwise checkpoint requires the step request for RNG and camera state")
+        sharding = self._checkpoint_sharding()
+        decoder = self._streaming_decode_states.get(session_id)
+        blob = ARDiffusionSessionStateBlob(
+            model="lingbot_world",
+            session_id=session_id,
+            chunk_index=saved.next_chunk_index,
+            commit_epoch=saved.next_chunk_index,
+            rng_state=copy_tensor(rng_state, "cpu"),
+            sharding=sharding,
+            mode=mode,
+            window_kv=None
+            if mode == "cold"
+            else kv.snapshot_window_kv(self._AR_BRANCH, target_device=target_device, sharding=sharding),
+            canonical_latents=copy_optional_tensor(canonical_latents, target_device),
+            canonical_inputs=tuple(inputs.to(target_device) for inputs in canonical_inputs),
+            text_key=text_key,
+            camera_tail=None
+            if camera_tail is None
+            else CameraTrajectory(copy_tensor(camera_tail.poses, "cpu"), copy_tensor(camera_tail.intrinsics, "cpu")),
+            camera_pitch=camera_pitch,
+            encoder_cache=None
+            if saved.encoder_cache is None
+            else tuple(copy_optional_tensor(entry, target_device) for entry in saved.encoder_cache),
+            condition_fixed_point=copy_optional_tensor(saved.condition_fixed_point, target_device),
+            decoder_state=None
+            if decoder is None
+            else StreamingDecodeStateSnapshot.capture(decoder, sharding, target_device),
+        )
+        blob.validate("lingbot_world", sharding, block_frames)
+        return blob
+
+    @torch.no_grad()
+    def restore_session_state(
+        self,
+        blob: ARDiffusionSessionStateBlob,
+        *,
+        step_state: StepRequestState | None = None,
+        kv_state: ARDiffusionKVState | None = None,
+    ) -> None:
+        kv = self._checkpoint_kv(kv_state)
+        session_id = kv.session_id
+        block_frames = self.transformer.config.num_frames_per_block
+        sharding = self._checkpoint_sharding()
+        blob.validate("lingbot_world", sharding, block_frames)
+        saved = self._ar_sessions.get(session_id)
+        if saved is not None and saved.pending_encoder_cache is not None:
+            raise RuntimeError("Cannot restore LingBot session state while a chunk is in progress")
+        generator = None
+        if step_state is not None:
+            if step_state.request_id != session_id or (
+                step_state.total_chunks is not None and blob.chunk_index >= step_state.total_chunks
+            ):
+                raise ValueError("LingBot checkpoint must match an open step request with remaining chunks")
+            inputs: _LingBotRequestInputs = step_state.extra["inputs"]
+            generator = inputs.generator
+            if blob.text_key != (inputs.prompt, inputs.max_sequence_length, str(self.transformer.dtype)):
+                raise ValueError("LingBot checkpoint text key does not match the step request")
+        rng_state = copy_tensor(blob.rng_state, "cpu")
+        if rng_state.dtype != torch.uint8 or rng_state.ndim != 1:
+            raise ValueError("LingBot checkpoint RNG state must be a byte vector")
+        if generator is not None:
+            torch.Generator(device=generator.device).set_state(rng_state)
+        tail = blob.camera_tail
+        saved = _LingBotARSessionState(
+            next_chunk_index=blob.chunk_index,
+            text_cache_key=blob.text_key,
+            generator_state=rng_state if step_state is None else None,
+            camera_tail=None
+            if tail is None
+            else CameraTrajectory(copy_tensor(tail.poses, "cpu"), copy_tensor(tail.intrinsics, "cpu")),
+            camera_pitch=blob.camera_pitch,
+            encoder_cache=None
+            if blob.encoder_cache is None
+            else [copy_optional_tensor(entry, self.device) for entry in blob.encoder_cache],
+            condition_fixed_point=copy_optional_tensor(blob.condition_fixed_point, self.device),
+        )
+        decoder = None if blob.decoder_state is None else blob.decoder_state.restore(session_id, self.device)
+        if blob.window_kv is not None:
+            kv.restore_window_kv(self._AR_BRANCH, blob.window_kv, expected_sharding=sharding)
+        else:
+            self._replay_checkpoint_kv(blob, kv, block_frames)
+        kv.clear_cross_attention()
+        self._ar_sessions[session_id] = saved
+        self._release_streaming_decode_state(session_id)
+        if decoder is not None:
+            self._streaming_decode_states[session_id] = decoder
+        if step_state is not None:
+            assert generator is not None
+            generator.set_state(rng_state)
+            step_state.chunk_index = blob.chunk_index
+            step_state.step_index = step_state.step_in_chunk = 0
+            step_state.latents = None
+            step_state.extra["camera_tail"] = saved.camera_tail
+            step_state.extra["camera_pitch"] = saved.camera_pitch
+            step_state.extra.pop("ar_diffusion_block_hooks", None)
+
+    def _replay_checkpoint_kv(
+        self, blob: ARDiffusionSessionStateBlob, kv: ARDiffusionKVState, block_frames: int
+    ) -> None:
+        if kv._require_window_boundary(self._AR_BRANCH).completed_chunks:
+            raise ValueError("Cold LingBot replay requires an empty KV state")
+        latents = blob.canonical_latents
+        assert latents is not None
+        patch_frames, patch_height, patch_width = self.transformer.config.patch_size
+        seq_len = (
+            (block_frames // patch_frames) * (latents.shape[3] // patch_height) * (latents.shape[4] // patch_width)
+        )
+        if any(item.condition is None or item.camera is None for item in blob.canonical_inputs):
+            raise ValueError("Cold LingBot replay requires image and camera conditioning for each block")
+        try:
+            for index, item in enumerate(blob.canonical_inputs):
+                start = index * block_frames
+                assert item.condition is not None and item.camera is not None
+                cache = LingBotTransformerCache(
+                    self_attention=kv.get_kv_caches(self._AR_BRANCH, seq_len, commit_current=True),
+                    cross_attention=[None] * kv.num_layers,
+                )
+                self._dmd_blocks.commit_block_kv(
+                    latents=latents[:, :, start : start + block_frames].to(self.device),
+                    condition=item.condition.to(self.device),
+                    camera=item.camera.to(self.device),
+                    prompt_embeds=item.prompt_embeds.to(self.device),
+                    cache=cache,
+                    ar=None,
+                    start_frame=start,
+                    force_clean=True,
+                )
+                kv.commit_paged_context(self._AR_BRANCH)
+        except BaseException:
+            kv.reset()
+            raise
 
     def _ar_block_context(
         self,
@@ -1546,6 +1770,7 @@ class LingBotWorldCausalDMDPipeline(
         generator: torch.Generator,
         progress_bar: TqdmProgressBar[Any],
         camera_pose: torch.Tensor | None = None,
+        **hook_kwargs: Any,
     ) -> torch.Tensor:
         return self._dmd_blocks.generate_block(
             condition=condition,
@@ -1558,7 +1783,23 @@ class LingBotWorldCausalDMDPipeline(
             generator=generator,
             progress_bar=progress_bar,
             camera_pose=camera_pose,
+            **hook_kwargs,
         )
+
+    @staticmethod
+    def _publish_tick_commit(
+        session_state: _LingBotARSessionState,
+        generator: torch.Generator,
+        encoder_cache: list[torch.Tensor | None],
+        camera_tail: CameraTrajectory,
+        camera_pitch: float | None,
+    ) -> None:
+        session_state.generator_state = generator.get_state()
+        session_state.encoder_cache = encoder_cache
+        session_state.camera_tail = camera_tail
+        if camera_pitch is not None:
+            session_state.camera_pitch = camera_pitch
+        session_state.next_chunk_index += 1
 
     def _session_text_caches(
         self,
@@ -1765,6 +2006,7 @@ class LingBotWorldCausalDMDPipeline(
         memory_config = getattr(self, "_worldkv_config", None)
         if memory_config is not None and memory_config.retrieval_frames:
             trajectory = inputs.camera_trajectory
+            assert trajectory is not None
             if inputs.camera_actions is None:
                 trajectory = CameraTrajectory(
                     poses=trajectory.poses[: inputs.num_frames], intrinsics=trajectory.intrinsics[: inputs.num_frames]
@@ -1774,6 +2016,23 @@ class LingBotWorldCausalDMDPipeline(
         generated_blocks: list[torch.Tensor] = []
         total_steps = (inputs.num_latent_frames // block_frames) * len(LINGBOT_DMD_TIMESTEPS)
         first_start_frame = tick.chunk_index * block_frames if tick is not None else 0
+        hook = self.ar_diffusion_hook
+        hook_kwargs: dict[str, Any] = {}
+        if hook is not None:
+            hook_kwargs.update(
+                session_id=req.request_id if tick is None else tick.session_id,
+                pose=inputs.camera_trajectory,
+                camera_actions=inputs.camera_actions,
+            )
+            if session_state is not None:
+                hook_kwargs["publish_commit"] = partial(
+                    self._publish_tick_commit,
+                    session_state,
+                    inputs.generator,
+                    pending_encoder_cache,
+                    camera_tail,
+                    camera_pitch,
+                )
         with self.progress_bar(total=total_steps) as progress_bar:
             # Phase 3: generate left-to-right in latent-frame blocks. The
             # monotonically increasing ``start_frame`` is also the temporal
@@ -1796,6 +2055,7 @@ class LingBotWorldCausalDMDPipeline(
                         schedule=schedule,
                         generator=inputs.generator,
                         progress_bar=progress_bar,
+                        **hook_kwargs,
                         **(
                             {"camera_pose": retrieval_poses[local_start_frame + block_frames // 2]}
                             if retrieval_poses is not None
@@ -1808,17 +2068,13 @@ class LingBotWorldCausalDMDPipeline(
         # all latent blocks have been generated. Release it before VAE decode
         # so the two large allocations do not overlap.
         cache = None
-        if tick is not None:
+        if tick is not None and hook is None:
             assert session_state is not None
-            session_state.generator_state = inputs.generator.get_state()
-            session_state.encoder_cache = pending_encoder_cache
-            session_state.camera_tail = camera_tail
-            if camera_pitch is not None:
-                session_state.camera_pitch = camera_pitch
-            session_state.next_chunk_index += 1
+            self._publish_tick_commit(session_state, inputs.generator, pending_encoder_cache, camera_tail, camera_pitch)
 
         # Phase 4: either expose model-space latents or invert the checkpoint's
         # latent normalization and decode to pixel-space video.
+        output: torch.Tensor | dict[str, Any]
         if tick is not None:
             output = {
                 "payload": {"latents": generated_latents},
@@ -1829,15 +2085,16 @@ class LingBotWorldCausalDMDPipeline(
         else:
             latent_mean, latent_std = self._vae_latent_stats(generated_latents)
             vae_latents = (generated_latents * latent_std + latent_mean).to(dtype=self.vae.dtype)
-            output = self.vae.decode(vae_latents, return_dict=False)[0]
-            if output.shape[2] != inputs.num_frames:
+            video: torch.Tensor = self.vae.decode(vae_latents, return_dict=False)[0]
+            if video.shape[2] != inputs.num_frames:
                 raise RuntimeError(
                     "vae.decode returned an incompatible temporal geometry: "
-                    f"expected {inputs.num_frames} frames, got {output.shape[2]}."
+                    f"expected {inputs.num_frames} frames, got {video.shape[2]}."
                 )
+            output = video
         return DiffusionOutput(
             output=output,
-            stage_durations=self.stage_durations if hasattr(self, "stage_durations") else None,
+            stage_durations=cast(dict[str, float], getattr(self, "stage_durations", None)),
         )
 
     def _vae_would_tile(self, latents: torch.Tensor) -> bool:
@@ -2151,6 +2408,7 @@ class LingBotWorldCausalDMDPipeline(
             dtype=extra["dtype"],
         )
         previous = extra.get("camera_tail")
+        chunk_actions = None
 
         if extra.get("camera_action_script") is not None:
             if (
@@ -2253,10 +2511,11 @@ class LingBotWorldCausalDMDPipeline(
         extra["camera_cache"] = CameraModulationCache()
         extra["camera_tail"] = camera_tail
         extra["start_frame"] = start_frame
+        prompt_embeds = cast(torch.Tensor, state.prompt_embeds)
         extra["ar_cross_attention"] = self._ar_text_caches(
-            cast(torch.Tensor, state.prompt_embeds),
+            prompt_embeds,
             invalidate=False,
-            condition_revision=(inputs.prompt, int(inputs.max_sequence_length), str(state.prompt_embeds.dtype)),
+            condition_revision=(inputs.prompt, int(inputs.max_sequence_length), str(prompt_embeds.dtype)),
         )
         state.latents = randn_tensor(
             (
@@ -2278,6 +2537,24 @@ class LingBotWorldCausalDMDPipeline(
         state.step_in_chunk = 0
         state.step_index = 0
         session_state.pending_encoder_cache = pending_encoder_cache
+        hook = self.ar_diffusion_hook
+        if hook is not None:
+            block_hooks = BlockHookContext(
+                hook,
+                BlockPlannedEvent(
+                    state.request_id,
+                    state.chunk_index,
+                    start_frame,
+                    block_frames,
+                    state.latents,
+                    retrieval_pose,
+                    chunk_actions,
+                    state.chunk_index,
+                    self._ar_diffusion_kv_state,
+                ),
+            )
+            extra["ar_diffusion_block_hooks"] = block_hooks
+            state.latents = block_hooks.plan.latents
 
     def denoise_step(
         self,
@@ -2307,6 +2584,8 @@ class LingBotWorldCausalDMDPipeline(
         schedule = extra["schedule"]
         step_in_chunk = state.step_in_chunk
         ar_context = self._ar_block_context(extra["ar_cross_attention"])
+        planned_hooks = extra.get("ar_diffusion_block_hooks")
+        block_hooks = planned_hooks if self.ar_diffusion_hook is not None else None
         return self._dmd_blocks.probe_step(
             current_latents=latents,
             condition=extra["condition"],
@@ -2319,6 +2598,10 @@ class LingBotWorldCausalDMDPipeline(
             step_index=step_in_chunk,
             camera_cache=extra["camera_cache"],
             camera_pose=extra.get("retrieval_pose"),
+            block_hooks=block_hooks,
+            sigma=schedule[step_in_chunk][1],
+            total_steps=len(schedule),
+            force_clean=planned_hooks is not None,
         )
 
     def step_scheduler(self, state: StepRequestState, noise_pred: torch.Tensor, **kwargs: Any) -> None:
@@ -2353,6 +2636,7 @@ class LingBotWorldCausalDMDPipeline(
         session_state = self._ar_sessions[state.request_id]
         if session_state.pending_encoder_cache is None:
             raise RuntimeError("LingBot condition encoder has no prepared chunk to commit.")
+        block_hooks = extra.pop("ar_diffusion_block_hooks", None)
         self._dmd_blocks.commit_block_kv(
             latents=latents,
             condition=extra["condition"],
@@ -2363,6 +2647,7 @@ class LingBotWorldCausalDMDPipeline(
             start_frame=int(extra["start_frame"]),
             camera_cache=extra.pop("camera_cache"),
             camera_pose=extra.get("retrieval_pose"),
+            force_clean=block_hooks is not None,
         )
         completed_chunk_index = state.chunk_index
         inputs: _LingBotRequestInputs = extra["inputs"]
@@ -2389,9 +2674,11 @@ class LingBotWorldCausalDMDPipeline(
         session_state.pending_encoder_cache = None
         session_state.next_chunk_index += 1
         state.chunk_index += 1
+        if block_hooks is not None and self.ar_diffusion_hook is not None:
+            block_hooks.clean_commit(latents, kv_state=self._ar_diffusion_kv_state)
         return DiffusionOutput(
             output=output,
-            stage_durations=self.stage_durations if hasattr(self, "stage_durations") else None,
+            stage_durations=cast(dict[str, float], getattr(self, "stage_durations", None)),
             chunk_index=completed_chunk_index,
             total_chunks=state.total_chunks,
             finished=state.request_denoise_completed,

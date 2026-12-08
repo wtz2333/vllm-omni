@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Generic paging mechanics + chunk-window eviction spec for the AR-Diffusion engine.
 
 Engine-generic, model-agnostic primitives — the layer a second model (e.g. the
@@ -18,7 +19,8 @@ Cosmos port) reuses unchanged. Three concerns live here:
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 import torch
@@ -226,6 +228,26 @@ class ChunkWindowManager(SlidingWindowManager):
             sink_chunks=spec.sink_chunks,
             reset_at_boundary=spec.reset_at_boundary,
         )
+
+    @contextmanager
+    def stage_window_blocks(
+        self, request_id: str, block_count: int, resident_indices: tuple[int, ...]
+    ) -> Iterator[list[int]]:
+        """Allocate and fill a replacement table before releasing the previous window."""
+        if self.enable_caching:
+            raise RuntimeError("AR-Diffusion window restore requires prefix caching to be disabled")
+        blocks = self.block_pool.get_new_blocks(len(resident_indices))
+        replacement = [self._null_block] * block_count
+        for index, block in zip(resident_indices, blocks, strict=True):
+            replacement[index] = block
+        try:
+            yield [block.block_id for block in replacement]
+        except BaseException:
+            self.block_pool.free_blocks(blocks)
+            raise
+        self.free(request_id)
+        self.req_to_blocks[request_id] = replacement
+        self.num_cached_block[request_id] = 0
 
     def compact_block_table(self, request_id: str) -> int:
         """Remove the evicted gap after the sink; return its size in tokens.

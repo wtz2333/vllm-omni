@@ -1019,6 +1019,35 @@ def _write_kv_slots(pool: torch.Tensor, slots: torch.Tensor, values: torch.Tenso
         pool[slots] = values
 
 
+def gather_paged_video_kv(
+    inputs: ARDiffusionPagedLayerInputs, key: torch.Tensor, value: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Gather the native singleton forward's visible rows for eager donor attention."""
+    if key.shape[0] != 1 or inputs.action_slots.numel():
+        raise ValueError("Eager donor attention requires singleton paged video K/V without action slots")
+    for pool, current in ((inputs.key_pool, key), (inputs.value_pool, value)):
+        _write_kv_slots(pool, inputs.video_slots, current[0])
+        if inputs.private_slots is not None:
+            count = inputs.private_slots.numel()
+            torch.index_select(pool[:-count], 0, inputs.private_slots, out=pool[-count:])
+    length = int(inputs.seq_lens[0])
+    size = inputs.block_size
+    key_pages = inputs.key_pool.unflatten(0, (-1, size))
+    value_pages = inputs.value_pool.unflatten(0, (-1, size))
+    if inputs.stage_key is not None and inputs.stage_key.numel() and inputs.stage_value is not None:
+        # A following native step may reuse the history staging for this chunk.
+        blocks = inputs.max_seq_len // size
+        table = inputs.block_table[0, :blocks].long()
+        staged_key, staged_value = inputs.stage_key[: inputs.max_seq_len], inputs.stage_value[: inputs.max_seq_len]
+        _stage_window(staged_key, staged_value, key_pages, value_pages, table, blocks, size, first_block=0)
+        return staged_key[None, :length], staged_value[None, :length]
+    table = inputs.block_table[0, : -(-length // size)].long()
+    return (
+        key_pages.index_select(0, table).flatten(0, 1)[None, :length],
+        value_pages.index_select(0, table).flatten(0, 1)[None, :length],
+    )
+
+
 # ── Fused write+attend custom op (torch.compile-safe) ──────────────────────
 #
 # One opaque op per layer keeps the compiled DiT block fullgraph: dynamo treats

@@ -10,7 +10,7 @@ import warnings
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, ClassVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
 import numpy as np
 import PIL.Image
@@ -45,6 +45,18 @@ from vllm_omni.experimental.ar_diffusion.capability import (
     ARDiffusionKVBranchSpec,
     ARDiffusionKVCacheSpec,
 )
+from vllm_omni.experimental.ar_diffusion.spi import (
+    ARDiffusionSessionHook,
+    ARDiffusionSessionStateBlob,
+    BlockHookContext,
+    BlockKVSnapshot,
+    BlockPlannedEvent,
+    CanonicalBlockInputs,
+    SessionCheckpointMode,
+    StreamingDecodeStateSnapshot,
+    copy_optional_tensor,
+    copy_tensor,
+)
 from vllm_omni.experimental.ar_diffusion.streaming_decode import StreamingDecodeState, WanStreamingDecoder
 
 from .abot_world_transformer import (
@@ -53,7 +65,7 @@ from .abot_world_transformer import (
     ABotWorldCausalTransformer3DModel,
 )
 from .actions import CAMERA_ACTION_SCRIPT_KEY, PREPROCESSED_CAMERA_ACTION_SCRIPT_KEY
-from .interaction import ABotCameraSession
+from .interaction import ABotCameraSession, ActionFrames
 from .taew2_2 import TAEW2Decoder
 
 if TYPE_CHECKING:
@@ -179,6 +191,14 @@ class _ABotRequestInputs:
     generator: torch.Generator
 
 
+@dataclass(frozen=True)
+class _ABotCameraCheckpoint:
+    mode: Literal["state", "script"] | None
+    held_actions: tuple[str, ...]
+    script_frames: ActionFrames
+    script_event_id: str | None
+
+
 def _resolve_local_model_path(model: str) -> str:
     """Require an already-downloaded local ABot checkpoint."""
 
@@ -193,7 +213,7 @@ def _resolve_local_model_path(model: str) -> str:
 def _validate_local_model_files(model_path: str, *, vae_backend: str = "wan") -> None:
     if vae_backend not in {"wan", "taew2_2"}:
         raise ValueError("abot_vae must be 'wan' or 'taew2_2'.")
-    required_files = (
+    required_files: tuple[str, ...] = (
         "config.json",
         "diffusion_pytorch_model.safetensors",
         "models_t5_umt5-xxl-enc-bf16.pth",
@@ -244,7 +264,7 @@ def _convert_wan_umt5_encoder_state_dict(
     return converted
 
 
-def _positive_finite_flow_shift(value: object) -> float:
+def _positive_finite_flow_shift(value: Any) -> float:
     if isinstance(value, bool):
         raise ValueError("flow_shift must be a positive finite number.")
     try:
@@ -421,7 +441,7 @@ class ABotWorldCausalPipeline(
         self.od_config = od_config
         self.device = get_local_device()
         dtype = getattr(od_config, "dtype", torch.bfloat16)
-        model = od_config.model
+        model = cast(str, od_config.model)
         model_path = _resolve_local_model_path(model)
         model_config = getattr(od_config, "model_config", None) or {}
         self._vae_backend = model_config.get("abot_vae", "wan")
@@ -622,6 +642,196 @@ class ABotWorldCausalPipeline(
         if state is not None:
             state.release()
 
+    @property
+    def ar_diffusion_hook(self) -> ARDiffusionSessionHook | None:
+        return getattr(self, "_ar_diffusion_hook", None)
+
+    def set_ar_diffusion_hook(self, hook: ARDiffusionSessionHook | None) -> None:
+        self._ar_diffusion_hook = hook
+
+    @torch.no_grad()
+    def compile_kv_snapshot(
+        self,
+        latents: torch.Tensor,
+        *,
+        prompt_embeds: torch.Tensor,
+        target_start_frame: int,
+        action_condition: torch.Tensor | None = None,
+        target_device: torch.device | str | None = None,
+    ) -> BlockKVSnapshot:
+        patch_frames, patch_height, patch_width = self.transformer.config.patch_size
+        if target_start_frame < 0 or target_start_frame % patch_frames:
+            raise ValueError("ABot K/V snapshot start frame must align to the temporal patch size")
+        captured: list[tuple[torch.Tensor, torch.Tensor]] = []
+        self.transformer(
+            hidden_states=latents.to(dtype=self.transformer.dtype),
+            timestep=torch.zeros((latents.shape[0], latents.shape[2]), device=latents.device, dtype=torch.float32),
+            encoder_hidden_states=prompt_embeds,
+            cache=None,
+            start_frame=target_start_frame,
+            update_cache=False,
+            action_condition=action_condition,
+            kv_capture=captured,
+        )
+        return BlockKVSnapshot(
+            layers=tuple(
+                (copy_tensor(key, target_device), copy_tensor(value, target_device)) for key, value in captured
+            ),
+            start_frame=target_start_frame,
+            num_frames=latents.shape[2],
+            tokens_per_frame=(latents.shape[3] // patch_height) * (latents.shape[4] // patch_width),
+            sharding=self.transformer.ar_diffusion_sharding(),
+            dtype=captured[0][0].dtype,
+        )
+
+    def _checkpoint_kv(self, state: StepRequestState, kv_state: ARDiffusionKVState | None) -> ARDiffusionKVState:
+        kv = self._ar_diffusion_kv_state if kv_state is None else kv_state
+        if kv is None or kv.session_id != state.request_id:
+            raise ValueError("ABot checkpoint requires the KV state for the supplied step request")
+        if state.extra.get("start_frame") == state.chunk_index * self._num_frame_per_block:
+            raise RuntimeError("ABot session checkpoint requires a completed chunk boundary")
+        return kv
+
+    @torch.no_grad()
+    def export_session_state(
+        self,
+        session_id: str | None = None,
+        *,
+        step_state: StepRequestState,
+        kv_state: ARDiffusionKVState | None = None,
+        mode: SessionCheckpointMode = "warm",
+        target_device: torch.device | str | None = "cpu",
+        canonical_latents: torch.Tensor | None = None,
+        canonical_inputs: Sequence[CanonicalBlockInputs] = (),
+    ) -> ARDiffusionSessionStateBlob:
+        """Export a non-EOS stepwise request after publishing its clean chunk."""
+        kv = self._checkpoint_kv(step_state, kv_state)
+        if session_id is not None and session_id != kv.session_id:
+            raise ValueError("ABot checkpoint session ID does not match the step request")
+        chunk_index = step_state.chunk_index
+        if chunk_index <= 0 or step_state.request_denoise_completed:
+            raise RuntimeError("ABot session checkpoint requires a completed non-EOS chunk")
+        sharding = self.transformer.ar_diffusion_sharding()
+        decoder = self._streaming_decode_states.get(kv.session_id)
+        camera = step_state.interaction_sessions.get("camera")
+        camera_tail = None
+        if isinstance(camera, ABotCameraSession):
+            with camera.lock:
+                camera_tail = _ABotCameraCheckpoint(
+                    camera.mode, camera.held_actions, camera.script_frames, camera.script_event_id
+                )
+        inputs: _ABotRequestInputs = step_state.extra["inputs"]
+        blob = ARDiffusionSessionStateBlob(
+            model="abot_world",
+            session_id=kv.session_id,
+            chunk_index=chunk_index,
+            commit_epoch=chunk_index,
+            rng_state=inputs.generator.get_state(),
+            sharding=sharding,
+            mode=mode,
+            window_kv=None
+            if mode == "cold"
+            else kv.snapshot_window_kv(self._AR_BRANCH, target_device=target_device, sharding=sharding),
+            canonical_latents=copy_optional_tensor(canonical_latents, target_device),
+            canonical_inputs=tuple(item.to(target_device) for item in canonical_inputs),
+            text_key=(inputs.prompt, inputs.max_sequence_length, str(self.transformer.dtype)),
+            camera_tail=camera_tail,
+            decoder_state=None
+            if decoder is None
+            else StreamingDecodeStateSnapshot.capture(decoder, sharding, target_device),
+            decoder_backend=self._vae_backend,
+        )
+        blob.validate("abot_world", sharding, self._num_frame_per_block)
+        return blob
+
+    @torch.no_grad()
+    def restore_session_state(
+        self,
+        blob: ARDiffusionSessionStateBlob,
+        *,
+        step_state: StepRequestState,
+        kv_state: ARDiffusionKVState | None = None,
+    ) -> None:
+        kv = self._checkpoint_kv(step_state, kv_state)
+        sharding = self.transformer.ar_diffusion_sharding()
+        blob.validate("abot_world", sharding, self._num_frame_per_block)
+        if step_state.total_chunks is not None and blob.chunk_index >= step_state.total_chunks:
+            raise ValueError("ABot checkpoint requires a step request with remaining chunks")
+        if blob.decoder_state is not None and blob.decoder_backend != self._vae_backend:
+            raise ValueError("ABot checkpoint decoder backend does not match the runtime")
+        inputs: _ABotRequestInputs = step_state.extra["inputs"]
+        if blob.text_key != (inputs.prompt, inputs.max_sequence_length, str(self.transformer.dtype)):
+            raise ValueError("ABot checkpoint text key does not match the step request")
+        rng_state = blob.rng_state.cpu()
+        torch.Generator(device=inputs.generator.device).set_state(rng_state)
+        camera = step_state.interaction_sessions.get("camera")
+        camera_tail = blob.camera_tail
+        if camera_tail is not None:
+            if not isinstance(camera_tail, _ABotCameraCheckpoint):
+                raise ValueError("ABot checkpoint has incompatible camera state")
+            if camera is None:
+                camera = ABotCameraSession()
+            elif not isinstance(camera, ABotCameraSession):
+                raise ValueError("ABot checkpoint requires a compatible camera interaction session")
+        decoder = None if blob.decoder_state is None else blob.decoder_state.restore(kv.session_id, self.device)
+        if blob.window_kv is not None:
+            kv.restore_window_kv(self._AR_BRANCH, blob.window_kv, expected_sharding=sharding)
+        else:
+            self._replay_checkpoint_kv(blob, kv)
+        kv.clear_cross_attention()
+        previous_decoder = self._streaming_decode_states.pop(kv.session_id, None)
+        if previous_decoder is not None:
+            previous_decoder.release()
+        if decoder is not None:
+            self._streaming_decode_states[kv.session_id] = decoder
+        if isinstance(camera, ABotCameraSession):
+            with camera.lock:
+                camera.mode = None if camera_tail is None else camera_tail.mode
+                camera.held_actions = () if camera_tail is None else camera_tail.held_actions
+                camera.script_frames = () if camera_tail is None else camera_tail.script_frames
+                camera.script_event_id = None if camera_tail is None else camera_tail.script_event_id
+                camera.chunk_actions = None
+            step_state.interaction_sessions["camera"] = camera
+        inputs.generator.set_state(rng_state)
+        step_state.chunk_index = blob.chunk_index
+        step_state.step_index = step_state.step_in_chunk = 0
+        step_state.latents = None
+        step_state.extra.pop("start_frame", None)
+        step_state.extra.pop("ar_diffusion_block_hooks", None)
+
+    def _replay_checkpoint_kv(self, blob: ARDiffusionSessionStateBlob, kv: ARDiffusionKVState) -> None:
+        if kv._require_window_boundary(self._AR_BRANCH).completed_chunks:
+            raise ValueError("Cold ABot replay requires an empty KV state")
+        latents = blob.canonical_latents
+        assert latents is not None
+        block_frames = self._num_frame_per_block
+        patch_frames, patch_height, patch_width = self.transformer.config.patch_size
+        seq_len = (
+            (block_frames // patch_frames) * (latents.shape[3] // patch_height) * (latents.shape[4] // patch_width)
+        )
+        try:
+            for index, item in enumerate(blob.canonical_inputs):
+                start = index * block_frames
+                cache = ABotTransformerCache(
+                    self_attention=kv.get_kv_caches(self._AR_BRANCH, seq_len, commit_current=True),
+                    cross_attention=[None] * kv.num_layers,
+                )
+                self.transformer(
+                    hidden_states=latents[:, :, start : start + block_frames].to(
+                        device=self.device, dtype=self.transformer.dtype
+                    ),
+                    timestep=torch.zeros((1, block_frames), device=self.device, dtype=torch.float32),
+                    encoder_hidden_states=item.prompt_embeds.to(self.device),
+                    cache=cache,
+                    start_frame=start,
+                    update_cache=True,
+                    action_condition=None if item.action_condition is None else item.action_condition.to(self.device),
+                )
+                kv.commit_paged_context(self._AR_BRANCH)
+        except BaseException:
+            kv.reset()
+            raise
+
     # ── Request parsing ──────────────────────────────────────────────────
 
     def _parse_request(self, req: DiffusionRequestBatch) -> _ABotRequestInputs:
@@ -633,7 +843,7 @@ class ABotWorldCausalPipeline(
             raise ValueError("ABot-World requires the runner-provided torch.Generator.")
 
         prompt_value = req.prompts[0]
-        multi_modal_data: dict[str, Any]
+        multi_modal_data: Any
         if isinstance(prompt_value, dict):
             prompt = prompt_value.get("prompt") or ""
             multi_modal_data = prompt_value.get("multi_modal_data") or {}
@@ -716,7 +926,7 @@ class ABotWorldCausalPipeline(
             raise ValueError("output_type must be one of 'latent', 'np', 'pt', or 'pil'.")
 
         return _ABotRequestInputs(
-            prompt=prompt.strip(),
+            prompt=cast(str, prompt).strip(),
             image=image,
             reference_images=reference_images,
             camera_action_script=camera_action_script,
@@ -935,7 +1145,7 @@ class ABotWorldCausalPipeline(
                 seq_len=seq_len,
                 commit_current=commit_current,
             ),
-            cross_attention=cross_attention,
+            cross_attention=cast(list[ABotAttentionCache | None], cross_attention),
         )
 
     def _generate_block(
@@ -951,10 +1161,31 @@ class ABotWorldCausalPipeline(
         cache: ABotTransformerCache | None,
         ar_cross_attention: list[ABotAttentionCache] | None,
         progress_bar: TqdmProgressBar[Any],
+        session_id: str = "",
     ) -> torch.Tensor:
         out_channels = int(self.transformer.config.out_channels)
         current_latents = noise_latent
-        replace_first = start_frame == 0 and first_frame_latent is not None
+        first_frame = first_frame_latent if start_frame == 0 else None
+        hook = self.ar_diffusion_hook
+        block_hooks = None
+        if hook is not None:
+            chunk_index = start_frame // current_latents.shape[2]
+            kv_state = self._ar_diffusion_kv_state
+            block_hooks = BlockHookContext(
+                hook,
+                BlockPlannedEvent(
+                    session_id or (kv_state.session_id if kv_state is not None else ""),
+                    chunk_index,
+                    start_frame,
+                    current_latents.shape[2],
+                    current_latents,
+                    None,
+                    action_condition,
+                    chunk_index,
+                    kv_state if kv_state is not None else cache,
+                ),
+            )
+            current_latents = block_hooks.plan.latents
 
         for step_idx, (ts_val, sigma) in enumerate(schedule):
             if not self.od_config.enforce_eager:
@@ -966,13 +1197,22 @@ class ABotWorldCausalPipeline(
                 device=self.device,
                 dtype=torch.float32,
             )
-            if replace_first:
+            if first_frame is not None:
                 timestep[:, 0] = 0
 
             # Replace first frame with clean latent at every DMD step
-            if replace_first:
-                current_latents[:, :, 0] = first_frame_latent[:, :, 0]
+            if first_frame is not None:
+                current_latents[:, :, 0] = first_frame[:, :, 0]
 
+            event = None
+            donor_kv = None
+            if block_hooks is not None:
+                event = block_hooks.begin_step(
+                    step_idx, len(schedule), sigma, current_latents, enforce_eager=self.od_config.enforce_eager
+                )
+                if event.donor_active:
+                    assert block_hooks.directive is not None
+                    donor_kv = block_hooks.directive.donor_kv
             current_cache = (
                 self._ar_transformer_cache(
                     latent=current_latents,
@@ -990,8 +1230,12 @@ class ABotWorldCausalPipeline(
                 start_frame=start_frame,
                 update_cache=False,
                 action_condition=action_condition,
+                donor_kv=donor_kv,
+                donor_weight=None if event is None else event.donor_weight,
             )
             flow_pred = flow_pred[:, :out_channels]
+            if block_hooks is not None and event is not None:
+                block_hooks.end_step(event, flow_pred)
 
             x0 = current_latents - sigma * flow_pred.float()
             if step_idx + 1 < len(schedule):
@@ -1004,8 +1248,8 @@ class ABotWorldCausalPipeline(
                 current_latents = x0
             progress_bar.update()
 
-        if replace_first:
-            current_latents[:, :, 0] = first_frame_latent[:, :, 0]
+        if first_frame is not None:
+            current_latents[:, :, 0] = first_frame[:, :, 0]
 
         # Commit clean latents to KV cache (context_noise=0)
         commit_timestep = torch.zeros((1, current_latents.shape[2]), device=self.device, dtype=torch.float32)
@@ -1032,6 +1276,8 @@ class ABotWorldCausalPipeline(
             if state is None:
                 raise RuntimeError("ABot AR state disappeared before KV commit.")
             state.commit_paged_context(self._AR_BRANCH)
+        if block_hooks is not None:
+            block_hooks.clean_commit(current_latents, kv_state=kv_state if kv_state is not None else cache)
         return current_latents
 
     def _require_bound_ar_state(self) -> None:
@@ -1082,12 +1328,11 @@ class ABotWorldCausalPipeline(
         start_frame = state.chunk_index * block_frames
         camera = state.interaction_sessions.get("camera")
         live_actions = camera.chunk_actions if isinstance(camera, ABotCameraSession) else None
+        actions = live_actions
         if inputs.camera_action_script is not None:
             if live_actions is not None:
                 raise ValueError("Cannot use mid-generation camera interaction together with camera_action_script.")
             actions = inputs.camera_action_script[state.chunk_index]
-        else:
-            actions = live_actions
         state.extra["start_frame"] = start_frame
         state.extra["action_condition"] = self._build_action_tensor(
             actions, block_frames, inputs.height, inputs.width, state.extra["dtype"]
@@ -1109,6 +1354,24 @@ class ABotWorldCausalPipeline(
         )
         state.step_in_chunk = 0
         state.step_index = 0
+        hook = self.ar_diffusion_hook
+        if hook is not None:
+            block_hooks = BlockHookContext(
+                hook,
+                BlockPlannedEvent(
+                    state.request_id,
+                    state.chunk_index,
+                    start_frame,
+                    block_frames,
+                    state.latents,
+                    None,
+                    actions,
+                    state.chunk_index,
+                    self._ar_diffusion_kv_state,
+                ),
+            )
+            state.extra["ar_diffusion_block_hooks"] = block_hooks
+            state.latents = block_hooks.plan.latents
 
     def denoise_step(
         self,
@@ -1134,6 +1397,15 @@ class ABotWorldCausalPipeline(
         timestep = torch.full((1, latents.shape[2]), ts_val, device=self.device, dtype=torch.float32)
         if start_frame == 0:
             timestep[:, 0] = 0
+        block_hooks = state.extra.get("ar_diffusion_block_hooks") if self.ar_diffusion_hook is not None else None
+        event = None
+        donor_kv = None
+        if block_hooks is not None:
+            event = block_hooks.begin_step(
+                step, len(state.extra["schedule"]), sigma, latents, enforce_eager=self.od_config.enforce_eager
+            )
+            if event.donor_active:
+                donor_kv = block_hooks.directive.donor_kv
         cache = self._ar_transformer_cache(
             latent=latents,
             cross_attention=state.extra["ar_cross_attention"],
@@ -1147,8 +1419,13 @@ class ABotWorldCausalPipeline(
             start_frame=start_frame,
             update_cache=False,
             action_condition=state.extra["action_condition"],
+            donor_kv=donor_kv,
+            donor_weight=None if event is None else event.donor_weight,
         )
-        return flow_pred[:, : int(self.transformer.config.out_channels)]
+        flow_pred = flow_pred[:, : int(self.transformer.config.out_channels)]
+        if block_hooks is not None and event is not None:
+            block_hooks.end_step(event, flow_pred)
+        return flow_pred
 
     def step_scheduler(self, state: StepRequestState, noise_pred: torch.Tensor, **kwargs: Any) -> None:
         del kwargs
@@ -1193,6 +1470,9 @@ class ABotWorldCausalPipeline(
             payload = {"video": self._format_video(frames, inputs.output_type)}
         completed_chunk = state.chunk_index
         state.chunk_index += 1
+        block_hooks = extra.pop("ar_diffusion_block_hooks", None)
+        if self.ar_diffusion_hook is not None and block_hooks is not None:
+            block_hooks.clean_commit(latents, kv_state=self._ar_diffusion_kv_state)
         finished = state.request_denoise_completed
         return DiffusionOutput(
             output={
@@ -1205,7 +1485,7 @@ class ABotWorldCausalPipeline(
                     ).to_dict()
                 },
             },
-            stage_durations=self.stage_durations if hasattr(self, "stage_durations") else None,
+            stage_durations=cast(dict[str, float], getattr(self, "stage_durations", None)),
             chunk_index=completed_chunk,
             total_chunks=state.total_chunks,
             finished=finished,
@@ -1271,7 +1551,7 @@ class ABotWorldCausalPipeline(
         latent_w = inputs.width // self.vae_scale_factor_spatial
 
         first_frame_cond = self._encode_first_frame(inputs.image, inputs.height, inputs.width, dtype)
-        cache = self.transformer.allocate_cache(
+        cache: ABotTransformerCache | None = self.transformer.allocate_cache(
             batch_size=1,
             latent_height=latent_h,
             latent_width=latent_w,
@@ -1303,6 +1583,7 @@ class ABotWorldCausalPipeline(
                         cache=cache,
                         ar_cross_attention=None,
                         progress_bar=progress_bar,
+                        session_id=req.request_id if self.ar_diffusion_hook is not None else "",
                     )
                 )
 
@@ -1323,7 +1604,7 @@ class ABotWorldCausalPipeline(
 
         return DiffusionOutput(
             output=output,
-            stage_durations=self.stage_durations if hasattr(self, "stage_durations") else None,
+            stage_durations=cast(dict[str, float], getattr(self, "stage_durations", None)),
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:

@@ -15,6 +15,7 @@ the ``ar`` argument, so this class never reaches back into the pipeline.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
@@ -33,10 +34,18 @@ from vllm_omni.experimental.ar_diffusion.kv_cache.first_block import (
     FirstBlockKVStore,
     fingerprint_first_block_inputs,
 )
+from vllm_omni.experimental.ar_diffusion.spi import (
+    ARDiffusionSessionHook,
+    BlockHookContext,
+    BlockKVSnapshot,
+    BlockPlannedEvent,
+    copy_tensor,
+)
 
 if TYPE_CHECKING:
+    from tqdm.std import tqdm as TqdmProgressBar
+
     from vllm_omni.diffusion.models.lingbot_world.transformer import CausalLingBotWorldTransformer3DModel
-    from vllm_omni.diffusion.models.progress_bar import TqdmProgressBar
     from vllm_omni.experimental.ar_diffusion.kv_cache.state import ARDiffusionKVState
 
 
@@ -71,6 +80,7 @@ class LingBotDMDBlockRunner:
         self.transformer = transformer
         self.device = device
         self.enforce_eager = enforce_eager
+        self.ar_diffusion_hook: ARDiffusionSessionHook | None = None
         # Experimental approximation: cache x_t/t_last features instead of x0/t=0.
         self.reuse_last_step_kv = reuse_last_step_kv
         self.first_block_kv = (
@@ -99,6 +109,7 @@ class LingBotDMDBlockRunner:
         height = condition.shape[3] // patch_height
         width = condition.shape[4] // patch_width
         memory_config = getattr(self.transformer, "worldkv_config", None)
+        cross_attention = cast(list[LingBotAttentionCache | None], ar.cross_attention)
         if memory_config is not None:
             memory = ar.state.worldkv(
                 ar.branch,
@@ -107,14 +118,14 @@ class LingBotDMDBlockRunner:
             )
             if camera_pose is not None:
                 memory.set_pose(camera_pose)
-            return LingBotTransformerCache([], ar.cross_attention, worldkv=memory)
+            return LingBotTransformerCache([], cross_attention, worldkv=memory)
         return LingBotTransformerCache(
             self_attention=ar.state.get_kv_caches(
                 ar.branch,
                 seq_len=frames * height * width,
                 commit_current=commit_current,
             ),
-            cross_attention=ar.cross_attention,
+            cross_attention=cross_attention,
         )
 
     def _block_cache(
@@ -136,6 +147,40 @@ class LingBotDMDBlockRunner:
 
     # ── one block ────────────────────────────────────────────────────────
 
+    @torch.no_grad()
+    def compile_kv_snapshot(
+        self,
+        latents: torch.Tensor,
+        *,
+        condition: torch.Tensor,
+        camera: torch.Tensor,
+        prompt_embeds: torch.Tensor,
+        target_start_frame: int,
+        target_device: torch.device | str | None = None,
+    ) -> BlockKVSnapshot:
+        captured: list[tuple[torch.Tensor, torch.Tensor]] = []
+        self.transformer(
+            hidden_states=torch.cat((latents.to(dtype=condition.dtype), condition), dim=1),
+            timestep=torch.zeros(1, device=latents.device, dtype=torch.float32),
+            encoder_hidden_states=prompt_embeds,
+            camera_hidden_states=camera,
+            cache=None,
+            start_frame=target_start_frame,
+            update_cache=False,
+            kv_capture=captured,
+        )
+        _, patch_height, patch_width = self.transformer.config.patch_size
+        return BlockKVSnapshot(
+            layers=tuple(
+                (copy_tensor(key, target_device), copy_tensor(value, target_device)) for key, value in captured
+            ),
+            start_frame=target_start_frame,
+            num_frames=latents.shape[2],
+            tokens_per_frame=(latents.shape[3] // patch_height) * (latents.shape[4] // patch_width),
+            sharding=self.transformer.ar_diffusion_sharding(),
+            dtype=captured[0][0].dtype,
+        )
+
     def probe_step(
         self,
         *,
@@ -150,6 +195,10 @@ class LingBotDMDBlockRunner:
         step_index: int,
         camera_cache: CameraModulationCache | None = None,
         camera_pose: torch.Tensor | None = None,
+        block_hooks: BlockHookContext | None = None,
+        sigma: float = 0.0,
+        total_steps: int = 0,
+        force_clean: bool = False,
     ) -> torch.Tensor:
         """Predict flow for one denoise step.
 
@@ -160,6 +209,15 @@ class LingBotDMDBlockRunner:
         holds it across separate calls (the stepwise path); ``generate_block``
         opens the window itself instead.
         """
+        event = None
+        donor_kv = None
+        if block_hooks is not None:
+            event = block_hooks.begin_step(
+                step_index, total_steps, sigma, current_latents, enforce_eager=self.enforce_eager
+            )
+            if event.donor_active:
+                assert block_hooks.directive is not None
+                donor_kv = block_hooks.directive.donor_kv
         if not self.enforce_eager:
             torch.compiler.cudagraph_mark_step_begin()
         set_forward_context_denoise_step_idx(step_index)
@@ -167,7 +225,7 @@ class LingBotDMDBlockRunner:
         # Checkpoint channel contract:
         # [noise/x_t(16), temporal_mask(4), image_latent(16)] -> 36.
         model_input = torch.cat((current_latents.to(dtype=condition.dtype), condition), dim=1)
-        commit_probe = self.reuse_last_step_kv and step_index == 3
+        commit_probe = self.reuse_last_step_kv and step_index == 3 and not force_clean and block_hooks is None
         flow_prediction = self.transformer(
             hidden_states=model_input,
             timestep=timestep,
@@ -179,12 +237,16 @@ class LingBotDMDBlockRunner:
             start_frame=start_frame,
             update_cache=commit_probe,
             camera_modulation_cache=camera_cache,
+            donor_kv=donor_kv,
+            donor_weight=None if event is None else event.donor_weight,
         )
         if flow_prediction.shape != current_latents.shape:
             raise RuntimeError(
                 "transformer flow prediction shape must match the 16-channel noise latent, "
                 f"got {tuple(flow_prediction.shape)} and {tuple(current_latents.shape)}."
             )
+        if block_hooks is not None and event is not None:
+            block_hooks.end_step(event, flow_prediction)
         return flow_prediction
 
     def apply_transition(
@@ -223,6 +285,7 @@ class LingBotDMDBlockRunner:
         start_frame: int,
         camera_cache: CameraModulationCache | None = None,
         camera_pose: torch.Tensor | None = None,
+        force_clean: bool = False,
     ) -> None:
         """Write the finished block's clean x0 into KV and commit its pages.
 
@@ -231,7 +294,7 @@ class LingBotDMDBlockRunner:
         stepwise path both modes finalize from ``post_decode()``.
         ``camera_cache`` is as in ``probe_step``.
         """
-        if self.reuse_last_step_kv:
+        if self.reuse_last_step_kv and not force_clean:
             if ar is not None:
                 ar.state.commit_paged_context(ar.branch)
             return
@@ -309,10 +372,33 @@ class LingBotDMDBlockRunner:
         generator: torch.Generator,
         progress_bar: TqdmProgressBar[Any],
         camera_pose: torch.Tensor | None = None,
+        session_id: str = "",
+        pose: Any = None,
+        camera_actions: Any = None,
+        publish_commit: Callable[[], None] | None = None,
     ) -> torch.Tensor:
         """Request mode: all probes of one block, then its commit."""
         block_shape = (1, self.transformer.config.out_channels, *condition.shape[2:5])
         current_latents = randn_tensor(block_shape, generator=generator, device=self.device, dtype=torch.float32)
+        hook = self.ar_diffusion_hook
+        block_hooks = None
+        if hook is not None:
+            chunk_index = start_frame // condition.shape[2]
+            block_hooks = BlockHookContext(
+                hook,
+                BlockPlannedEvent(
+                    session_id or (ar.state.session_id if ar is not None else ""),
+                    chunk_index,
+                    start_frame,
+                    condition.shape[2],
+                    current_latents,
+                    pose if pose is not None else camera_pose,
+                    camera_actions,
+                    chunk_index,
+                    ar.state if ar is not None else cache,
+                ),
+            )
+            current_latents = block_hooks.plan.latents
         # Every forward below -- each probe and the commit -- reads the same camera trajectory, so the camera
         # injector is built once per block: one cache for the whole loop, exactly as the stepwise path holds
         # one per block across its separate calls.
@@ -330,6 +416,9 @@ class LingBotDMDBlockRunner:
                 step_index=step_index,
                 camera_cache=camera_cache,
                 camera_pose=camera_pose,
+                block_hooks=block_hooks,
+                sigma=sigma,
+                total_steps=len(schedule),
             )
             next_sigma = schedule[step_index + 1][1] if step_index + 1 < len(schedule) else None
             current_latents = self.apply_transition(
@@ -346,5 +435,10 @@ class LingBotDMDBlockRunner:
             start_frame=start_frame,
             camera_cache=camera_cache,
             camera_pose=camera_pose,
+            force_clean=block_hooks is not None,
         )
+        if block_hooks is not None:
+            if publish_commit is not None:
+                publish_commit()
+            block_hooks.clean_commit(current_latents, kv_state=ar.state if ar is not None else cache)
         return current_latents

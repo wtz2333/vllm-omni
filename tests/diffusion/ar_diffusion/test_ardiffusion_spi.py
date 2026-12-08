@@ -1,0 +1,591 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import Mock
+
+import pytest
+import torch
+import torch.distributed as dist
+import torch.nn.functional as F
+from torch import nn
+from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
+from vllm.model_executor import parameter
+from vllm.model_executor.layers import linear
+
+from vllm_omni.diffusion.attention import layer
+from vllm_omni.diffusion.attention.backends.sdpa import SDPABackend
+from vllm_omni.diffusion.layers.custom_op import CustomOp
+from vllm_omni.diffusion.models.abot_world import abot_world_transformer as abot_transformer
+from vllm_omni.diffusion.models.abot_world import pipeline_abot_world as abot
+from vllm_omni.diffusion.models.lingbot_world import dmd_block
+from vllm_omni.diffusion.models.lingbot_world import pipeline as lingbot
+from vllm_omni.diffusion.models.lingbot_world import transformer as lingbot_transformer
+from vllm_omni.diffusion.worker.utils import StepRequestState
+from vllm_omni.experimental.ar_diffusion import spi
+from vllm_omni.experimental.ar_diffusion.capability import ARDiffusionKVBranchSpec
+from vllm_omni.experimental.ar_diffusion.kv_cache import ARDiffusionKVCache, ARDiffusionKVConfig
+from vllm_omni.experimental.ar_diffusion.kv_cache.paged_attention import paged_write_attn
+from vllm_omni.experimental.ar_diffusion.kv_cache.state import ARDiffusionKVState
+from vllm_omni.experimental.ar_diffusion.streaming_decode import StreamingDecodeState
+from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+CPU = torch.device("cpu")
+FRAMES = 3
+TOKENS_PER_FRAME = 2
+HEADS = 2
+HEAD_SIZE = 8
+LAYERS = 2
+SCHEDULE = ((1.0, 0.8), (0.75, 0.6), (0.5, 0.4), (0.25, 0.2))
+
+
+def _sdpa(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    return F.scaled_dot_product_attention(q.transpose(-3, -2), k.transpose(-3, -2), v.transpose(-3, -2)).transpose(
+        -3, -2
+    )
+
+
+@pytest.mark.parametrize("batched", [False, True])
+def test_lse_merge_matches_concatenated_attention(batched):
+    rng = torch.Generator().manual_seed(51)
+    q = torch.randn(2, 4, 3, 8, generator=rng)
+    k = torch.randn(2, 6, 3, 8, generator=rng)
+    v = torch.randn(2, 6, 3, 8, generator=rng)
+    d_k = torch.randn(2, 3, 3, 8, generator=rng)
+    d_v = torch.randn(2, 3, 3, 8, generator=rng)
+    if not batched:
+        q, k, v, d_k, d_v = (tensor[0] for tensor in (q, k, v, d_k, d_v))
+
+    native, native_lse = spi.sdpa_with_lse(q, k, v)
+    donor, donor_lse = spi.sdpa_with_lse(q, d_k, d_v)
+    assert native_lse.dtype == torch.float32
+    assert native_lse.shape == ((2, 3, 4) if batched else (4, 3))
+    assert spi.merge_lse_attention(native, native_lse, donor, donor_lse, 0) is native
+    out = spi.merge_lse_attention(native, native_lse, donor, donor_lse, 1)
+    expected = _sdpa(q, torch.cat((k, d_k), dim=-3), torch.cat((v, d_v), dim=-3))
+    torch.testing.assert_close(out, expected, atol=1e-5, rtol=0)
+    distances = [
+        torch.linalg.vector_norm(spi.merge_lse_attention(native, native_lse, donor, donor_lse, beta) - native)
+        for beta in (1.0, 0.5, 0.01, 0.0)
+    ]
+    assert all(left > right for left, right in zip(distances, distances[1:]))
+
+
+@pytest.mark.parametrize("beta", [-1.0, float("nan"), float("inf")])
+def test_invalid_attention_weight_is_rejected(beta):
+    value = torch.ones(1, 1, 1)
+    lse = torch.zeros(1, 1)
+    with pytest.raises(ValueError, match="finite and non-negative"):
+        spi.merge_lse_attention(value, lse, value, lse, beta)
+    snapshot = spi.BlockKVSnapshot((), 0, 1, 1, spi.ShardingMetadata(), torch.float32)
+    with pytest.raises(ValueError, match="finite and non-negative"):
+        spi.BlockExecutionDirective(donor_kv=snapshot, step_attention_weights={0: beta}).weight_for_step(0)
+
+
+def test_block_execution_directive_step_gating():
+    donor = spi.BlockKVSnapshot((), 0, 1, 1, spi.ShardingMetadata(), torch.float32)
+    assert spi.BlockExecutionDirective(step_attention_weights={0: 1}).weight_for_step(0) is None
+    assert spi.BlockExecutionDirective(donor_kv=donor).weight_for_step(0) == 1
+    step_weights = {0: 0.25, 1: 0.0, 3: 0.75}
+    with_weights = spi.BlockExecutionDirective(donor_kv=donor, step_attention_weights=step_weights)
+    gated = replace(with_weights, overlay_steps=frozenset({0, 1, 2}))
+    assert [with_weights.weight_for_step(step) for step in range(4)] == [0.25, None, None, 0.75]
+    assert [gated.weight_for_step(step) for step in range(4)] == [0.25, None, 1.0, None]
+
+
+def _make_cache(*, heads=HEADS, chunk_size=TOKENS_PER_FRAME, block_size=TOKENS_PER_FRAME, window_chunks=6):
+    return ARDiffusionKVCache(
+        ARDiffusionKVConfig(enable=True, chunk_size=chunk_size, window_chunks=window_chunks, sink_chunks=1),
+        num_layers=LAYERS,
+        num_kv_heads=heads,
+        head_size=HEAD_SIZE,
+        dtype=torch.float32,
+        block_size=block_size,
+        max_model_len=128,
+        available_bytes=4 << 20,
+        kv_branches=(ARDiffusionKVBranchSpec("main", 0),),
+        session_capacity=3,
+        frames_per_block=FRAMES,
+        device=CPU,
+    )
+
+
+def _make_state(cache: ARDiffusionKVCache, name: str) -> ARDiffusionKVState:
+    return ARDiffusionKVState(cache, name, {"main": cache.begin_request(name)}, num_layers=LAYERS)
+
+
+def _write_paged(state: ARDiffusionKVState, rows: torch.Tensor) -> None:
+    for index, context in enumerate(state.get_kv_caches("main", rows.shape[0], commit_current=True)):
+        context.forward_ctx.prepare(CPU, action_len=0, query_len=rows.shape[0])
+        paged_write_attn(context.to_layer_inputs(), rows, rows + index, -rows, None, None, HEAD_SIZE**-0.5)
+    state.commit_paged_context("main")
+
+
+def _assert_window_equal(actual: spi.WindowKVSnapshot, expected: spi.WindowKVSnapshot) -> None:
+    assert replace(actual, layers=()) == replace(expected, layers=())
+    for (actual_key, actual_value), (expected_key, expected_value) in zip(actual.layers, expected.layers, strict=True):
+        assert torch.equal(actual_key, expected_key)
+        assert torch.equal(actual_value, expected_value)
+
+
+def test_window_snapshot_restores_compaction_and_resident_rows():
+    cache = _make_cache(chunk_size=6, block_size=4, window_chunks=3)
+    source = _make_state(cache, "source")
+    target = _make_state(cache, "target")
+    sharding = spi.ShardingMetadata(sp_size=2, sp_rank=1)
+    rows = torch.arange(6 * HEADS * HEAD_SIZE, dtype=torch.float32).reshape(6, HEADS, HEAD_SIZE)
+    for step in range(13):
+        _write_paged(source, rows + step * 100)
+    snapshot = source.snapshot_window_kv("main", sharding=sharding)
+    assert snapshot.compacted_tokens > 0
+    assert snapshot.completed_chunks == 13
+    assert snapshot.num_computed_tokens + snapshot.compacted_tokens == 13 * 6
+    assert snapshot.committed_tokens == 13 * 6
+    with pytest.raises(ValueError, match="sharding mismatch"):
+        target.restore_window_kv("main", snapshot, expected_sharding=replace(sharding, sp_rank=0))
+    assert target.adapter("main").completed_chunks == 0
+    target.restore_window_kv("main", snapshot, expected_sharding=sharding)
+    _assert_window_equal(target.snapshot_window_kv("main", sharding=sharding), snapshot)
+    # The resumed block takes the same eviction/compaction path.
+    for state in (source, target):
+        _write_paged(state, rows + 1700)
+    _assert_window_equal(
+        target.snapshot_window_kv("main", sharding=sharding),
+        source.snapshot_window_kv("main", sharding=sharding),
+    )
+    source.close()
+    target.close()
+
+
+def _set_cpu_parallel(monkeypatch: pytest.MonkeyPatch, *, size: int = 1, rank: int = 0, group=None) -> None:
+    for module in (linear, parameter, abot_transformer, lingbot_transformer):
+        monkeypatch.setattr(module, "get_tensor_model_parallel_world_size", lambda: 1)
+        monkeypatch.setattr(module, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(layer, "get_attn_backend_for_role", lambda **kwargs: (SDPABackend, None))
+    monkeypatch.setattr(CustomOp, "dispatch_forward", lambda op: op.forward_native)
+    monkeypatch.setattr(
+        lingbot_transformer,
+        "get_sp_group",
+        lambda: SimpleNamespace(ulysses_world_size=size, ulysses_rank=rank, ulysses_group=group),
+    )
+
+
+@torch.no_grad()
+def _make_model(family: str):
+    options = dict(
+        patch_size=(1, 2, 2),
+        num_attention_heads=HEADS,
+        attention_head_dim=HEAD_SIZE,
+        in_channels=4,
+        out_channels=2 if family == "lingbot" else 4,
+        text_dim=8,
+        freq_dim=8,
+        ffn_dim=16,
+        num_layers=LAYERS,
+    )
+    if family == "lingbot":
+        model = lingbot_transformer.CausalLingBotWorldTransformer3DModel(
+            **options, num_frames_per_block=FRAMES, sliding_window_num_frames=6, sink_size=1, rope_max_seq_len=32
+        )
+    else:
+        model = abot_transformer.ABotWorldCausalTransformer3DModel(**options)
+    rng = torch.Generator().manual_seed(13)
+    for weight in model.parameters():
+        weight.uniform_(-0.25, 0.25, generator=rng)
+    for module in model.modules():
+        if isinstance(module, linear.LinearBase):
+            module.cpu_linear = F.linear
+    return model.eval()
+
+
+def _make_pipeline(family: str, model):
+    pipeline_cls = lingbot.LingBotWorldCausalDMDPipeline if family == "lingbot" else abot.ABotWorldCausalPipeline
+    pipeline = pipeline_cls.__new__(pipeline_cls)
+    nn.Module.__init__(pipeline)
+    pipeline.transformer = model
+    pipeline.device = CPU
+    pipeline.od_config = SimpleNamespace(enforce_eager=True)
+    pipeline._ar_diffusion_kv_state = None
+    pipeline._streaming_decode_states = {}
+    pipeline._ar_text_caches = lambda *args, **kwargs: [None] * LAYERS
+    if family == "lingbot":
+        pipeline._ar_sessions = {}
+        pipeline._first_block_kv_cpu_limit_bytes = 0
+        pipeline._reuse_last_step_kv = False
+    else:
+        pipeline.vae_scale_factor_spatial = 1
+        pipeline._vae_backend = "wan"
+        pipeline._num_frame_per_block = FRAMES
+        pipeline._build_action_tensor = lambda *args: None
+    return pipeline
+
+
+def _block_inputs(model) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    rng = torch.Generator().manual_seed(31)
+    return (
+        torch.randn(1, model.config.out_channels, FRAMES, 2, 4, generator=rng),
+        torch.randn(1, 2, FRAMES, 2, 4, generator=rng),
+        torch.randn(1, 384, FRAMES, 2, 4, generator=rng),
+        torch.randn(1, 5, 8, generator=rng),
+    )
+
+
+def _allocate_direct(model):
+    return model.allocate_cache(batch_size=1, latent_height=2, latent_width=4, device=CPU, dtype=torch.float32)
+
+
+class _Hook(spi.ARDiffusionSessionHook):
+    def __init__(self, directive: spi.BlockExecutionDirective | None = None) -> None:
+        self.directive = directive
+        self.plans: list[spi.BlockPlannedEvent] = []
+        self.begins: list[spi.BlockDenoiseStepEvent] = []
+        self.ends: list[spi.BlockDenoiseStepEvent] = []
+        self.commits: list[spi.BlockCleanCommitEvent] = []
+
+    def on_block_planned(self, event: spi.BlockPlannedEvent) -> spi.BlockExecutionDirective | None:
+        self.plans.append(event)
+        return self.directive
+
+    def on_denoise_step_begin(self, event: spi.BlockDenoiseStepEvent) -> None:
+        self.begins.append(event)
+
+    def on_denoise_step_end(self, event: spi.BlockDenoiseStepEvent) -> None:
+        self.ends.append(event)
+
+    def on_clean_commit(self, event: spi.BlockCleanCommitEvent) -> None:
+        self.commits.append(event)
+
+
+def _make_step_request(family, pipeline, name, clean, condition, camera, text) -> StepRequestState:
+    generator = torch.Generator().manual_seed(5)
+    request = StepRequestState(
+        request_id=name,
+        sampling=OmniDiffusionSamplingParams(generator=generator),
+        prompt_embeds=text,
+        total_chunks=4,
+        chunk_num_steps=len(SCHEDULE),
+    )
+    request.extra.update(
+        inputs=SimpleNamespace(
+            generator=generator,
+            output_type="latent",
+            num_frame_per_block=FRAMES,
+            camera_action_script=None,
+            prompt="world",
+            max_sequence_length=text.shape[1],
+            height=2,
+            width=4,
+        ),
+        schedule=SCHEDULE,
+        dtype=torch.float32,
+    )
+    if family == "lingbot":
+        pipeline._ar_sessions[name] = lingbot._LingBotARSessionState()
+        pipeline._next_condition_chunk = lambda *args, **kwargs: (condition, [condition[:, :, -1:].clone()])
+        request.extra.update(
+            block_frames=FRAMES,
+            camera_pitch=0.25,
+            camera_trajectory_cache=lingbot.CameraTrajectory(
+                torch.eye(4).expand(FRAMES * 4, 4, 4), torch.ones(FRAMES * 4, 4)
+            ),
+            camera_embedding_cache=camera.repeat(1, 1, 4, 1, 1),
+        )
+    else:
+        request.extra["first_frame_latent"] = clean[:, :, :1]
+    return request
+
+
+def _run_stepwise(pipeline, request: StepRequestState) -> torch.Tensor:
+    pipeline.prepare_next_chunk(request)
+    for _ in SCHEDULE:
+        pred = pipeline.denoise_step(None, states=[request])
+        pipeline.step_scheduler(request, pred)
+    pipeline.post_decode(request)
+    assert request.latents is not None
+    return request.latents
+
+
+@pytest.mark.parametrize("family", ["lingbot", "abot"])
+@pytest.mark.parametrize("stepwise", [False, True])
+@torch.no_grad()
+def test_pipeline_no_hook_creates_no_events_and_keeps_native_output(monkeypatch, family, stepwise):
+    _set_cpu_parallel(monkeypatch)
+    model = _make_model(family)
+    pipeline = _make_pipeline(family, model)
+    clean, condition, camera, text = _block_inputs(model)
+
+    def run():
+        if stepwise:
+            kv = _make_state(_make_cache(), "stepwise")
+            request = _make_step_request(family, pipeline, kv.session_id, clean, condition, camera, text)
+            with pipeline.bind_ar_diffusion_state(kv.session_id, kv):
+                result = _run_stepwise(pipeline, request)
+            kv.close()
+            return result
+        kwargs: dict[str, Any] = {
+            "prompt_embeds": text,
+            "cache": _allocate_direct(model),
+            "ar_cross_attention": None,
+            "start_frame": 0,
+            "schedule": SCHEDULE,
+            "generator": torch.Generator().manual_seed(5),
+            "progress_bar": Mock(),
+        }
+        if family == "lingbot":
+            return pipeline._generate_block(condition=condition, camera=camera, **kwargs)
+        return pipeline._generate_block(
+            noise_latent=clean.clone(), first_frame_latent=None, action_condition=None, **kwargs
+        )
+
+    forbidden = Mock(side_effect=AssertionError("native execution created an SPI event"))
+    with monkeypatch.context() as patch:
+        for module in (abot, lingbot, dmd_block):
+            patch.setattr(module, "BlockPlannedEvent", forbidden)
+        patch.setattr(spi, "BlockDenoiseStepEvent", forbidden)
+        patch.setattr(spi, "BlockCleanCommitEvent", forbidden)
+        native = run()
+    assert forbidden.call_count == 0
+    hook = _Hook()
+    pipeline.set_ar_diffusion_hook(hook)
+    assert torch.equal(run(), native)
+    assert len(hook.plans) == len(hook.commits) == 1
+    assert len(hook.begins) == len(hook.ends) == len(SCHEDULE)
+    assert hook.commits[0].commit_epoch == 1
+    assert all(event.pred is not None for event in hook.ends)
+
+
+def _project(attention, hidden: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    q, k, v = attention.qkv(hidden)[0].chunk(3, dim=-1)
+    heads = (HEADS, HEAD_SIZE)
+    return attention.norm_q(q).unflatten(2, heads), attention.norm_k(k).unflatten(2, heads), v.unflatten(2, heads)
+
+
+@pytest.mark.parametrize("family", ["lingbot", "abot"])
+@pytest.mark.parametrize("paged", [False, True])
+@torch.no_grad()
+def test_self_attention_merges_donor_with_the_native_window(monkeypatch, family, paged):
+    _set_cpu_parallel(monkeypatch)
+    model = _make_model(family)
+    attention = model.blocks[0].self_attn
+    rng = torch.Generator().manual_seed(29)
+    history = torch.randn(1, FRAMES * TOKENS_PER_FRAME, HEADS * HEAD_SIZE, generator=rng)
+    current = torch.randn(1, FRAMES * TOKENS_PER_FRAME, HEADS * HEAD_SIZE, generator=rng)
+    _, old_key, old_value = _project(attention, history)
+    if paged:
+        owner = _make_state(_make_cache(), "donor")
+        commit = owner.get_kv_caches("main", history.shape[1], commit_current=True)[0]
+        commit.forward_ctx.prepare(CPU, action_len=0, query_len=history.shape[1])
+        attention(history, cache=commit.to_layer_inputs(), current_start=0, sink_tokens=TOKENS_PER_FRAME)
+        owner.commit_paged_context("main")
+        probe = owner.get_kv_caches("main", current.shape[1])[0]
+        probe.forward_ctx.prepare(CPU, action_len=0, query_len=current.shape[1])
+        cache = probe.to_layer_inputs()
+    else:
+        cache = _allocate_direct(model).self_attention[0]
+        attention(history, cache=cache, current_start=0, sink_tokens=TOKENS_PER_FRAME)
+    q, k, v = _project(attention, current)
+    donor_key = torch.randn(1, 3, HEADS, HEAD_SIZE, generator=rng)
+    donor_value = torch.randn(1, 3, HEADS, HEAD_SIZE, generator=rng) + 1
+    kwargs = dict(cache=cache, current_start=history.shape[1], sink_tokens=TOKENS_PER_FRAME, update_cache=False)
+    native = attention(current, **kwargs)
+    with_donor = dict(donor_kv=(donor_key, donor_value), **kwargs)
+    assert torch.equal(attention(current, donor_weight=0, **with_donor), native)
+    full = attention(current, donor_weight=1, **with_donor)
+    expected = _sdpa(q, torch.cat((old_key, k, donor_key), dim=1), torch.cat((old_value, v, donor_value), dim=1))
+    torch.testing.assert_close(full, attention.o(expected.flatten(2)), atol=1e-5, rtol=0)
+    blended = attention(current, donor_weight=0.1, **with_donor)
+    assert 0 < torch.linalg.vector_norm(blended - native) < torch.linalg.vector_norm(full - native)
+    assert torch.equal(attention(current, **kwargs), native)
+    if paged:
+        owner.close()
+
+
+@pytest.mark.parametrize("family", ["lingbot", "abot"])
+@torch.no_grad()
+def test_stepwise_hook_uses_donor_only_on_selected_steps(monkeypatch, family):
+    _set_cpu_parallel(monkeypatch)
+    model = _make_model(family)
+    pipeline = _make_pipeline(family, model)
+    clean, condition, camera, text = _block_inputs(model)
+    compile_kwargs = dict(condition=condition, camera=camera) if family == "lingbot" else {}
+    donor = pipeline.compile_kv_snapshot(clean, prompt_embeds=text, target_start_frame=0, **compile_kwargs)
+    override = torch.zeros_like(clean)
+    directive = spi.BlockExecutionDirective(donor, frozenset({0, 1}), {0: 1.0, 1: 0.25}, latents_override=override)
+    hook = _Hook(directive)
+    pipeline.set_ar_diffusion_hook(hook)
+    kv = _make_state(_make_cache(), "gated")
+    request = _make_step_request(family, pipeline, kv.session_id, clean, condition, camera, text)
+    with pipeline.bind_ar_diffusion_state(kv.session_id, kv):
+        pipeline.prepare_next_chunk(request)
+        assert request.latents is override
+        for step in range(len(SCHEDULE)):
+            pred = pipeline.denoise_step(None, states=[request])
+            assert hook.ends[-1].pred is pred
+            pipeline.set_ar_diffusion_hook(None)
+            native = pipeline.denoise_step(None, states=[request])
+            pipeline.set_ar_diffusion_hook(hook)
+            assert torch.equal(pred, native) == (step >= 2)
+            pipeline.step_scheduler(request, pred)
+        pipeline.post_decode(request)
+    assert [event.donor_weight for event in hook.begins] == [1.0, 0.25, None, None]
+    assert kv.adapter("main").completed_chunks == FRAMES
+    assert hook.commits[0].kv_state is kv
+    kv.close()
+
+
+@pytest.mark.parametrize("mode", ["warm", "hybrid", "cold"])
+@pytest.mark.parametrize("family", ["lingbot", "abot"])
+@torch.no_grad()
+def test_commit_epoch_checkpoint_resumes_stepwise_rollout(monkeypatch, family, mode):
+    _set_cpu_parallel(monkeypatch)
+    model = _make_model(family)
+    pipeline = _make_pipeline(family, model)
+    clean, condition, camera, text = _block_inputs(model)
+    source = _make_state(_make_cache(), "source")
+    target = _make_state(source.kv_cache, "target")
+    before = _make_step_request(family, pipeline, source.session_id, clean, condition, camera, text)
+    after = _make_step_request(family, pipeline, target.session_id, clean, condition, camera, text)
+    if family == "lingbot":
+        sharding = spi.ShardingMetadata(sp_size=2, sp_rank=1)
+        monkeypatch.setattr(model, "ar_diffusion_sharding", lambda: sharding)
+        pipeline._vae_shard_split_dim = "width"
+        pipeline._ar_sessions[source.session_id].condition_fixed_point = condition
+    else:
+        before.interaction_sessions["camera"] = abot.ABotCameraSession(
+            mode="script", script_frames=(("w",),), script_event_id="camera-1"
+        )
+    with pipeline.bind_ar_diffusion_state(source.session_id, source):
+        committed = _run_stepwise(pipeline, before)
+    feature = torch.ones(1, 3, 2, 4, 2)
+    pipeline._streaming_decode_states[source.session_id] = StreamingDecodeState(
+        source.session_id, [feature, "first"], frames_decoded=9, chunks_decoded=1
+    )
+    canonical = (
+        spi.CanonicalBlockInputs(text, condition=condition, camera=camera)
+        if family == "lingbot"
+        else spi.CanonicalBlockInputs(text)
+    )
+    blob = pipeline.export_session_state(
+        step_state=before, kv_state=source, mode=mode, canonical_latents=committed, canonical_inputs=(canonical,)
+    )
+    assert blob.commit_epoch == blob.chunk_index == 1
+    assert (blob.window_kv is None) == (mode == "cold")
+    assert blob.decoder_state is not None
+    if family == "lingbot":
+        assert blob.decoder_state.sharding == spi.ShardingMetadata(2, 1, 1, 0, True, "width")
+        for invalid in (replace(blob.sharding, sp_rank=0), replace(blob.sharding, vae_shard_axis="height")):
+            bad_decoder = replace(blob.decoder_state, sharding=invalid)
+            with pytest.raises(ValueError, match="sharding mismatch"):
+                pipeline.restore_session_state(
+                    replace(blob, decoder_state=bad_decoder), step_state=after, kv_state=target
+                )
+            assert target.adapter("main").completed_chunks == 0
+    with pytest.raises(ValueError, match="sharding mismatch"):
+        pipeline.restore_session_state(
+            replace(blob, sharding=replace(blob.sharding, tp_size=2)), step_state=after, kv_state=target
+        )
+    pipeline.restore_session_state(blob, step_state=after, kv_state=target)
+    assert after.chunk_index == 1
+    assert torch.equal(after.extra["inputs"].generator.get_state(), blob.rng_state)
+    decoder = pipeline._streaming_decode_states[target.session_id]
+    assert (decoder.frames_decoded, decoder.chunks_decoded) == (9, 1)
+    assert decoder.feat_map[1] == "first"
+    assert torch.equal(decoder.feat_map[0], feature)
+    assert decoder.feat_map[0].data_ptr() != feature.data_ptr()
+    if family == "lingbot":
+        saved = pipeline._ar_sessions[target.session_id]
+        assert torch.equal(saved.encoder_cache[0], condition[:, :, -1:])
+        assert torch.equal(saved.condition_fixed_point, condition)
+        assert saved.camera_pitch == 0.25
+        assert torch.equal(saved.camera_tail.poses, blob.camera_tail.poses)
+    else:
+        camera_session = after.interaction_sessions["camera"]
+        assert isinstance(camera_session, abot.ABotCameraSession)
+        assert (camera_session.mode, camera_session.script_frames, camera_session.script_event_id) == (
+            "script",
+            (("w",),),
+            "camera-1",
+        )
+    _assert_window_equal(target.snapshot_window_kv("main"), source.snapshot_window_kv("main"))
+    with pipeline.bind_ar_diffusion_state(source.session_id, source):
+        expected = _run_stepwise(pipeline, before)
+    with pipeline.bind_ar_diffusion_state(target.session_id, target):
+        actual = _run_stepwise(pipeline, after)
+    assert torch.equal(actual, expected)
+    source.close()
+    target.close()
+
+
+@torch.no_grad()
+def _sp_capture_worker(rank: int, rendezvous: str) -> None:
+    torch.set_num_threads(1)
+    dist.init_process_group(
+        "gloo", init_method=f"file://{rendezvous}", world_size=2, rank=rank, timeout=timedelta(seconds=45)
+    )
+    try:
+        config = VllmConfig(device_config=DeviceConfig(device="cpu"))
+        with pytest.MonkeyPatch.context() as patch, set_current_vllm_config(config):
+            _set_cpu_parallel(patch)
+            reference = _make_pipeline("lingbot", _make_model("lingbot"))
+            clean, condition, camera, text = _block_inputs(reference.transformer)
+            kwargs = dict(condition=condition, camera=camera, prompt_embeds=text, target_start_frame=FRAMES)
+            full = reference.compile_kv_snapshot(clean, **kwargs)
+
+            _set_cpu_parallel(patch, size=2, rank=rank, group=dist.group.WORLD)
+            model = _make_model("lingbot")
+            model.load_state_dict(reference.transformer.state_dict())
+            pipeline = _make_pipeline("lingbot", model)
+
+            def split(_module, _inputs, output):
+                return tuple(tensor.chunk(2, dim=1 if index < 3 else 0)[rank] for index, tensor in enumerate(output))
+
+            def gather(_module, _inputs, output):
+                shards = [torch.empty_like(output), torch.empty_like(output)]
+                dist.all_gather(shards, output.contiguous())
+                return torch.cat(shards, dim=1)
+
+            model.sp_prepare.register_forward_hook(split)
+            model.sp_output_gather.register_forward_hook(gather)
+            kv = _make_state(_make_cache(heads=1), f"sp-{rank}")
+            _write_paged(kv, torch.ones(FRAMES * TOKENS_PER_FRAME, 1, HEAD_SIZE))
+            before = kv.snapshot_window_kv("main")
+            pools = [tensor.view(torch.uint8).clone() for tensor in (*kv.kv_cache._k_pools, *kv.kv_cache._v_pools)]
+            with pipeline.bind_ar_diffusion_state(kv.session_id, kv):
+                shard = pipeline.compile_kv_snapshot(clean, **kwargs)
+            assert shard.sharding == spi.ShardingMetadata(sp_size=2, sp_rank=rank)
+            assert shard.start_frame == FRAMES and shard.tokens_per_frame == TOKENS_PER_FRAME
+            assert len(shard.layers) == LAYERS
+            for local, complete in zip(shard.layers, full.layers, strict=True):
+                for actual, expected in zip(local, complete, strict=True):
+                    assert actual.shape == (1, FRAMES * TOKENS_PER_FRAME, 1, HEAD_SIZE)
+                    torch.testing.assert_close(actual, expected[:, :, rank : rank + 1], atol=1e-6, rtol=1e-5)
+            _assert_window_equal(kv.snapshot_window_kv("main"), before)
+            for tensor, previous in zip((*kv.kv_cache._k_pools, *kv.kv_cache._v_pools), pools, strict=True):
+                assert torch.equal(tensor.view(torch.uint8), previous)
+            with pytest.raises(ValueError, match="sharding mismatch"):
+                model(
+                    torch.cat((clean, condition), dim=1),
+                    torch.zeros(1),
+                    text,
+                    camera,
+                    cache=None,
+                    start_frame=FRAMES,
+                    update_cache=False,
+                    donor_kv=full,
+                    donor_weight=1.0,
+                )
+            kv.close()
+    finally:
+        dist.destroy_process_group()
+
+
+def test_sp2_compile_captures_rank_local_post_exchange_kv(tmp_path: Path):
+    torch.multiprocessing.spawn(_sp_capture_worker, args=(str(tmp_path / "gloo"),), nprocs=2)

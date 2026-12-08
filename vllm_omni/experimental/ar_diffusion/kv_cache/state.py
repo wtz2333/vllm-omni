@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import torch
 from vllm.logger import init_logger
@@ -14,12 +14,13 @@ from vllm.logger import init_logger
 from vllm_omni.experimental.ar_diffusion.kv_cache.conditioning import ConditioningKVScope
 from vllm_omni.experimental.ar_diffusion.kv_cache.first_block import FirstBlockKVSnapshot
 from vllm_omni.experimental.ar_diffusion.kv_cache.lifecycle import KVBackend, KVCacheLifecycle
-from vllm_omni.experimental.ar_diffusion.kv_cache.paged import compute_slot_mapping
+from vllm_omni.experimental.ar_diffusion.kv_cache.paged import ChunkWindowManager, compute_slot_mapping
 from vllm_omni.experimental.ar_diffusion.kv_cache.paged_attention import (
     ARDiffusionPagedForwardContext,
     ARDiffusionPagedLayerContext,
 )
 from vllm_omni.experimental.ar_diffusion.kv_cache.segmented import ARDiffusionSegmentedKVState
+from vllm_omni.experimental.ar_diffusion.spi import ShardingMetadata, WindowKVSnapshot
 
 
 @dataclass(frozen=True)
@@ -284,6 +285,113 @@ class ARDiffusionKVState(KVBackend[PagedKVTask, list[ARDiffusionPagedLayerContex
             kv_cache.commit_chunk(adapter)
         self._committed[kv_branch] = key.token_count
         self._paged_pending[kv_branch] = None
+
+    def _require_window_boundary(self, kv_branch: str) -> ARDiffusionRequestAdapter:
+        adapter = self.adapter(kv_branch)
+        if self.kv_cache.segmented_spec is not None or kv_branch in self._worldkv_memories:
+            raise ValueError("Window snapshots require runner-owned frame-window KV")
+        if self._paged_pending[kv_branch] is not None:
+            raise RuntimeError("Window snapshots require a completed KV commit")
+        return adapter
+
+    def _resident_positions(self, blocks: tuple[int, ...], token_count: int) -> torch.Tensor:
+        size = self.kv_cache.block_size
+        return torch.tensor(
+            [position for index in blocks for position in range(index * size, min((index + 1) * size, token_count))],
+            dtype=torch.long,
+        )
+
+    def snapshot_window_kv(
+        self,
+        kv_branch: str,
+        *,
+        target_device: torch.device | str | None = "cpu",
+        sharding: ShardingMetadata | None = None,
+    ) -> WindowKVSnapshot:
+        adapter = self._require_window_boundary(kv_branch)
+        cache = self.kv_cache
+        count = adapter.num_computed_tokens
+        table = cache.block_table(adapter)
+        block_count = -(-count // cache.block_size)
+        indices = tuple(index for index, block in enumerate(table[:block_count]) if block != cache.null_block_id)
+        slots = compute_slot_mapping(table, self._resident_positions(indices, count), cache.block_size).to(cache.device)
+        layers = tuple(
+            (
+                key.index_select(0, slots).detach().to(device=target_device),
+                value.index_select(0, slots).detach().to(device=target_device),
+            )
+            for key, value in zip(cache._k_pools, cache._v_pools, strict=True)
+        )
+        return WindowKVSnapshot(
+            branch=kv_branch,
+            num_layers=self.num_layers,
+            local_heads=cache.num_kv_heads,
+            head_size=cache.head_size,
+            dtype=cache.dtype,
+            chunk_size=cache.spec.chunk_size,
+            num_computed_tokens=count,
+            completed_chunks=adapter.completed_chunks,
+            compacted_tokens=adapter.compacted_tokens,
+            layers=layers,
+            sharding=sharding or ShardingMetadata(),
+            committed_tokens=self._committed[kv_branch],
+            block_size=cache.block_size,
+            resident_block_indices=indices,
+            window_policy=(cache.spec.window_chunks, cache.spec.sink_chunks, cache.spec.reset_at_boundary),
+        )
+
+    def restore_window_kv(
+        self, kv_branch: str, snapshot: WindowKVSnapshot, *, expected_sharding: ShardingMetadata | None = None
+    ) -> None:
+        adapter = self._require_window_boundary(kv_branch)
+        cache = self.kv_cache
+        (expected_sharding or ShardingMetadata()).validate_compatible(snapshot.sharding)
+        if (
+            snapshot.branch != kv_branch
+            or snapshot.num_layers != self.num_layers
+            or len(snapshot.layers) != self.num_layers
+            or (snapshot.local_heads, snapshot.head_size, snapshot.dtype, snapshot.chunk_size)
+            != (cache.num_kv_heads, cache.head_size, cache.dtype, cache.spec.chunk_size)
+            or snapshot.block_size not in (None, cache.block_size)
+            or snapshot.window_policy
+            not in (None, (cache.spec.window_chunks, cache.spec.sink_chunks, cache.spec.reset_at_boundary))
+        ):
+            raise ValueError("Window KV snapshot has incompatible storage geometry")
+        count = snapshot.num_computed_tokens
+        completed = snapshot.completed_chunks
+        compacted = snapshot.compacted_tokens
+        committed = snapshot.committed_tokens
+        if committed is None:
+            committed = completed * snapshot.chunk_size
+        if (
+            min(count, completed, compacted, committed) < 0
+            or count + compacted != adapter.num_prompt_tokens + completed * snapshot.chunk_size
+            or compacted % cache.block_size
+            or compacted % snapshot.chunk_size
+            or committed > completed * snapshot.chunk_size
+        ):
+            raise ValueError("Window KV snapshot has invalid token counters")
+
+        block_count = -(-count // cache.block_size)
+        indices = snapshot.resident_block_indices
+        if indices is None:
+            indices = tuple(range(block_count))
+        if tuple(sorted(set(indices))) != indices or any(index < 0 or index >= block_count for index in indices):
+            raise ValueError("Window KV snapshot has invalid resident block indices")
+        positions = self._resident_positions(indices, count)
+        shape = (positions.numel(), cache.num_kv_heads, cache.head_size)
+        if any(tensor.shape != shape or tensor.dtype != cache.dtype for pair in snapshot.layers for tensor in pair):
+            raise ValueError(f"Window KV snapshot layers must contain {shape} tensors in {cache.dtype}")
+
+        manager = cast(ChunkWindowManager, cache.manager.coordinator.single_type_managers[0])
+        with manager.stage_window_blocks(adapter.request_id, block_count, indices) as table:
+            slots = compute_slot_mapping(table, positions, cache.block_size).to(cache.device)
+            for layer, (key, value) in enumerate(snapshot.layers):
+                cache._k_pools[layer].index_copy_(0, slots, key.to(cache.device))
+                cache._v_pools[layer].index_copy_(0, slots, value.to(cache.device))
+        adapter._completed_chunks = completed
+        adapter.compacted_tokens = compacted
+        self._committed[kv_branch] = committed
 
     def is_cross_attention_populated(self, kv_branch: str, cache_name: str) -> bool:
         self.adapter(kv_branch)
