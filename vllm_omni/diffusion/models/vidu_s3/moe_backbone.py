@@ -72,8 +72,10 @@ class ViduS3MoEBackbone(nn.Module):
         sink_frame_num: int | None = None,
         kv_cache_max_frames: int | None = None,
         tp_group: dist.ProcessGroup | None = None,
+        reuse_history: bool = False,
     ) -> None:
         super().__init__()
+        self.reuse_history = reuse_history
         if task not in ("avatar", "editing"):
             raise ValueError(f"Unknown task: {task!r}")
         if dtype != torch.bfloat16 and not (isinstance(dtype, str) and dtype.lower() == "bf16"):
@@ -276,7 +278,7 @@ class ViduS3MoEBackbone(nn.Module):
                 dtype=torch.float32,
             )
             video = noise.to(self.device).reshape(1, frames, height, width, channels).permute(0, 4, 1, 2, 3)
-            avatar_window = AvatarWindow(tuple({} for _ in self.vidu_blocks)) if avatar else None
+            avatar_window = AvatarWindow(tuple({} for _ in self.vidu_blocks)) if avatar and self.reuse_history else None
             window = None
             if not avatar and len(self.timesteps) > 2:
                 history = self.history if paged is None else tuple(paged.layers)
@@ -930,7 +932,6 @@ class MoEAttention(nn.Module):
                     self.c_proj.tp_partition = "row"
 
     def project_qkv(self, layer: W4A8Linear, x: Tensor, counts: tuple[int, ...]) -> Tensor:
-        # Column-parallel QKV shards share inv_smooth, so quantize before the exchange.
         gather = None if self.tp_group is None else partial(gather_sequence, counts=counts, group=self.tp_group)
         return layer(x, gather_rows=gather)
 

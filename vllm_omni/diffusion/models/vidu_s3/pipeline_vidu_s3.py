@@ -229,7 +229,6 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
     supports_step_execution: ClassVar[bool] = True
     denoise_step_updates_state: ClassVar[bool] = True
     dummy_run_num_frames: ClassVar[int] = 0
-    ar_diffusion_warmup_eager: ClassVar[bool] = True
     support_image_input: ClassVar[bool] = True
     support_audio_input: ClassVar[bool] = True
 
@@ -243,6 +242,8 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         validate_configuration(od_config)
 
         cfg = getattr(od_config, "model_config", None) or {}
+        kv_warmup = cfg.get("ar_diffusion_kv_config")
+        self.ar_diffusion_warmup_eager = isinstance(kv_warmup, dict) and kv_warmup.get("warmup_cudagraph") is True
         variant_str = str(cfg.get("model_variant", "avatar-pro"))
         if variant_str not in MODEL_VARIANTS:
             raise ValueError(f"model_variant must be one of {', '.join(MODEL_VARIANTS)}")
@@ -376,12 +377,17 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
 
     def load_vae(self) -> ViduS3VideoCodec:
         patch_size = self.od_config.parallel_config.vae_patch_parallel_size
+        group = self._compute_group() if self.variant == "pro" or patch_size > 1 else None
         return ViduS3VideoCodec(
             self.wan_vae_path(),
             self.model_root / "lightvae" / "decoder.safetensors",
-            group=self._compute_group().device_group if self.variant == "pro" or patch_size > 1 else None,
+            group=group.device_group if group is not None else None,
             device=self.device,
+            error_group=group.cpu_group if group is not None else None,
         )
+
+    def _reuse_history(self) -> bool:
+        return self.od_config.step_execution and self.stage_residency == "resident"
 
     def load_backbone(self) -> nn.Module:
         device = self.device.index or 0
@@ -393,6 +399,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 device=device,
                 task=self.task,
                 tp_group=get_tp_group().device_group,
+                reuse_history=self._reuse_history(),
             )
         from .dense_backbone import ViduS3DenseBackbone
 
@@ -403,6 +410,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             device=device,
             task=self.task,
             cp_group=cp_group,
+            reuse_history=self._reuse_history(),
         )
         if self.od_config.diffusion_use_graph:
             if self.stage_residency != "resident":
@@ -413,7 +421,6 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
     def load_refiner(self) -> nn.Module:
         from .dense_refiner import ViduS3DenseRefiner
 
-        # The refiner shards tokens across the ranks processing this clip.
         return ViduS3DenseRefiner(
             path=self.checkpoint.refiner,
             device=self.device.index or 0,
@@ -480,6 +487,9 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         pending = frames * self.ar_grid_tokens + (BODY_AUDIO if avatar else 0)
         static_tokens = MAX_TEXT_TOKENS + (0 if avatar else 2 * self.ar_grid_tokens)
         condition_bytes = 4 * layers * heads * head_size * static_tokens
+        history_bytes = 4 * layers * heads * head_size * retained if self._reuse_history() else 0
+        if self.od_config.diffusion_use_graph:
+            history_bytes += 2 * (history_bytes + condition_bytes + 8 * self.ar_grid_tokens * heads * head_size)
         # The causal decoder feature maps scale with the canvas area. Reserve
         # space for its BF16 history and the longest admitted source latents.
         media_bytes = self.ar_grid_tokens * (2 * 1024**2 + 4 * 48 * ((MAX_REALTIME_FRAMES + 3) // 4))
@@ -493,7 +503,10 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             sink_frames=sink,
             kv_branches=(ARDiffusionKVBranchSpec(AR_KV_BRANCH, 0),),
             session_capacity=1,
-            model_owned_state_bytes_per_session=condition_bytes + media_bytes + self._offloaded_stage_bytes,
+            model_owned_state_bytes_per_session=condition_bytes
+            + history_bytes
+            + media_bytes
+            + self._offloaded_stage_bytes,
             segmented=ARDiffusionSegmentedKVSpec(
                 block_size=128,
                 max_retained_tokens=retained,
@@ -1045,6 +1058,8 @@ def validate_parallelism(od_config: OmniDiffusionConfig, variant: str) -> None:
     not use and the backbone would reject the size mid-request.
     """
     parallel = od_config.parallel_config
+    if od_config.diffusion_use_graph and parallel.world_size != 1:
+        raise ValueError("Vidu S3 Editing CUDA Graph currently requires one Ulysses rank")
     if parallel.vae_patch_parallel_size not in (1, parallel.world_size):
         raise ValueError("Vidu S3 VAE patch parallelism requires 1 or all ranks processing the clip")
     if variant == "pro":

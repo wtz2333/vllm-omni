@@ -49,8 +49,10 @@ class ViduS3DenseBackbone(nn.Module):
     editing_graph: GraphedForward | None = None
 
     def enable_editing_graph(self) -> None:
+        if self.cp_group is not None:
+            raise ValueError("Vidu S3 Editing CUDA Graph requires a single rank")
         self.editing_graph = GraphedForward(
-            self.editing_step, device=self.device, group=self.cp_group, max_entries=4, name="vidu-s3-editing"
+            self.editing_step, device=self.device, max_entries=2, name="vidu-s3-editing"
         )
 
     def __init__(
@@ -67,8 +69,10 @@ class ViduS3DenseBackbone(nn.Module):
         kv_cache_max_frames: int | None = None,
         cp_group: dist.ProcessGroup | None = None,
         tp_group=None,
+        reuse_history: bool = False,
     ) -> None:
         super().__init__()
+        self.reuse_history = reuse_history
         if task not in ("avatar", "editing"):
             raise ValueError(f"Unknown task: {task!r}")
         avatar = task == "avatar"
@@ -297,17 +301,17 @@ class ViduS3DenseBackbone(nn.Module):
             conditions.append(condition)
             new_audio.append(raw_audio)
 
-        video_history = tuple(
-            block.self_attention.rotate_video_history([part.video[i] for part in cache], history_rope)
-            if cache
-            else None
-            for i, block in enumerate(self.vidu_blocks)
-        )
+        video_history = tuple([part.video[i] for part in cache] for i in range(len(self.vidu_blocks)))
+        if self.reuse_history:
+            video_history = tuple(
+                block.self_attention.rotate_video_history(history, history_rope) if history else None
+                for block, history in zip(self.vidu_blocks, video_history, strict=True)
+            )
         # Sink KV is clean (t=0). Rolling KV comes from the last noisy evaluation.
         if prefill:
             video = head[0, :, 0].flatten(1).T.to(self.device, self.dtype)
             video = split_sequence(video, self.cp_group)
-            _, new_video = self(video, 0, conditions, video_history, video_rope, write=True)
+            _, new_video = self(video, 0, conditions, video_history, video_rope, history_rope, write=True)
         else:
             video = torch.randn(
                 (frames * height * width, channels),
@@ -326,12 +330,13 @@ class ViduS3DenseBackbone(nn.Module):
                     conditions,
                     video_history,
                     video_rope,
+                    history_rope,
                     write=not in_sink and step == 1,
                 )
                 video = video + velocity * (s - t)
             video = video.to(self.dtype)
             if in_sink:
-                _, new_video = self(video, 0, conditions, video_history, video_rope, write=True)
+                _, new_video = self(video, 0, conditions, video_history, video_rope, history_rope, write=True)
 
         if paged is None:
             cache = (*cache, ChunkKV(new_video, new_audio))
@@ -466,6 +471,7 @@ class ViduS3DenseBackbone(nn.Module):
         conditions,
         video_history,
         video_rope,
+        history_rope,
         *,
         write: bool,
     ):
@@ -479,6 +485,7 @@ class ViduS3DenseBackbone(nn.Module):
                 condition,
                 history,
                 video_rope,
+                history_rope,
             )
             if write:
                 saved.append(kv)
@@ -505,7 +512,10 @@ class ViduS3DenseBackbone(nn.Module):
 
     def editing_denoise(self, video, source, pos, cache, *, cache_sink):
         source = self.patch_embed(split_sequence(source, self.cp_group))
-        histories = tuple(history_parts([part[i] for part in cache], pos) for i in range(len(self.vidu_blocks)))
+        raw_histories = tuple([part[i] for part in cache] for i in range(len(self.vidu_blocks)))
+        histories = (
+            tuple(history_parts(history, pos) for history in raw_histories) if self.reuse_history else raw_histories
+        )
         forward = self.editing_step
         if self.editing_graph is not None and len(cache) == self.sink_chunks + self.window_chunks:
             forward = self.editing_graph
@@ -729,7 +739,7 @@ class DenseAttention(nn.Module):
             key = key + self.r_embed.weight[0]
         return KV(key, value)
 
-    def forward(self, video, conditions: Conditions, history: KV | None, video_rope):
+    def forward(self, video, conditions: Conditions, history: KV | list[KV] | None, video_rope, history_rope):
         counts = sequence_counts(video_rope.cos.shape[0], self.cp_group)
         qkv = self.x_qkv(video).unflatten(-1, (self.heads, 3, self.head_dim))
         q, k, v = sequence_to_heads(qkv, counts, self.cp_group).unbind(-2)
@@ -743,6 +753,8 @@ class DenseAttention(nn.Module):
         if conditions.reference is not None:
             keys.append(conditions.reference.key)
             values.append(conditions.reference.value)
+        if isinstance(history, list):
+            history = self.rotate_video_history(history, history_rope) if history else None
         if history is not None:
             keys.append(history.key)
             values.append(history.value)
@@ -782,7 +794,7 @@ class DenseAttention(nn.Module):
         target,
         source,
         conditions: EditingConditions | None,
-        history: tuple[list[Tensor], list[Tensor]],
+        history: list[KV] | tuple[list[Tensor], list[Tensor]],
         pos: EditingPositions,
         *,
         cache_sink: bool,
@@ -804,7 +816,7 @@ class DenseAttention(nn.Module):
         nk = apply_rotary(nk, pos.source_segment, low_precision=True)
         nv = nv.contiguous()
 
-        history_keys, history_values = history
+        history_keys, history_values = history_parts(history, pos) if isinstance(history, list) else history
         keys = (*history_keys, conditions.reference.key, conditions.caption.key, xk, nk)
         values = (*history_values, conditions.reference.value, conditions.caption.value, xv, nv)
         out = self.attend(xq[None], torch.cat(keys)[None], torch.cat(values)[None])[0]
@@ -912,9 +924,9 @@ class DenseBlock(ViduS3BackboneBlock):
             reference = reference + self.norm(self.x_mlp(self.norm(reference) * rms)) * rmg
         return caption, audio, reference, conditions, raw_audio
 
-    def forward_avatar(self, video, step: int, conditions, history, video_rope):
+    def forward_avatar(self, video, step: int, conditions, history, video_rope, history_rope):
         scale, gate, mlp_scale, mlp_gate = self.x_modulation[step].unbind(0)
-        attended, kv = self.self_attention(self.norm(video) * scale, conditions, history, video_rope)
+        attended, kv = self.self_attention(self.norm(video) * scale, conditions, history, video_rope, history_rope)
         video = video + self.norm(attended) * gate
         video = video + self.norm(self.x_mlp(self.norm(video) * mlp_scale)) * mlp_gate
         return video, kv

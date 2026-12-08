@@ -32,7 +32,6 @@ def _vidu_parallel_worker(rank, rendezvous):
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2)
     group = dist.group.WORLD
     try:
-        # An Avatar window has 25 audio tokens, so ranks receive unequal input lengths.
         values = torch.arange(25 * 4 * 3 * 2).reshape(25, 4, 3, 2)
         counts = sequence_counts(len(values), group)
         local = values.split(counts)[rank]
@@ -40,10 +39,11 @@ def _vidu_parallel_worker(rank, rendezvous):
         torch.testing.assert_close(exchanged, values[:, 2 * rank : 2 * rank + 2])
         torch.testing.assert_close(heads_to_sequence(exchanged, counts, group), local)
 
-        # Use deterministic tile pixels to exercise the real gather/broadcast and halo crop.
         codec = ViduS3VideoCodec.__new__(ViduS3VideoCodec)
         torch.nn.Module.__init__(codec)
         codec.group = group
+        codec.error_group = group
+        codec._error_status = torch.zeros((), dtype=torch.int32)
         codec.from_latent = lambda value: value
         codec.decode_local = lambda value: value.repeat_interleave(16, dim=-2).repeat_interleave(16, dim=-1)
         z = torch.arange(3 * 3 * 5 * 9, dtype=torch.float32).reshape(1, 3, 3, 5, 9)
@@ -59,6 +59,15 @@ def _vidu_parallel_worker(rank, rendezvous):
                 torch.testing.assert_close(decoded.last_frame, expected[:, :, -1:])
             else:
                 assert decoded.last_frame is None
+        with pytest.MonkeyPatch.context() as patch:
+            if rank == 0:
+
+                def fail_assemble(*_args, **_kwargs):
+                    raise torch.OutOfMemoryError("injected output-rank allocation failure")
+
+                patch.setattr(torch, "cat", fail_assemble)
+            with pytest.raises(torch.OutOfMemoryError, match="Vidu S3 VAE frame assembly"):
+                codec.decode_chunk(z, needs_reference=True)
     finally:
         dist.destroy_process_group()
 
@@ -79,6 +88,30 @@ def test_vidu_cuda_graph_static_conditions_preserve_fields_and_refresh():
     copy_into(static, updated)
     torch.testing.assert_close(static.reference.key, updated.reference.key)
     torch.testing.assert_close(static.caption.value, updated.caption.value)
+
+
+def test_vidu_resident_history_is_included_in_ar_admission(tmp_path, monkeypatch):
+    monkeypatch.setattr(vidu, "get_local_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(vidu, "get_sp_group", lambda: SimpleNamespace(world_size=1))
+    monkeypatch.setattr(
+        vidu, "resolve_checkpoint", lambda *_: ({"num_attention_heads": 32, "hidden_size": 128, "num_layers": 2}, None)
+    )
+    config = _config_for(tmp_path, "avatar-mini")
+    config.step_execution = config.streaming_output = True
+    config.engine_backend = vidu.AR_ENGINE
+    config.model_config["stage_residency"] = "resident"
+    resident = vidu.ViduS3Pipeline(od_config=config)
+    assert not resident.ar_diffusion_warmup_eager
+    config.model_config["stage_residency"] = "cpu_offload"
+    config.model_config["ar_diffusion_kv_config"] = {"warmup_cudagraph": True}
+    offloaded = vidu.ViduS3Pipeline(od_config=config)
+    assert offloaded.ar_diffusion_warmup_eager
+    resident_spec = resident.ar_diffusion_kv_cache_spec()
+    offloaded_spec = offloaded.ar_diffusion_kv_cache_spec()
+    retained = resident_spec.segmented.max_retained_tokens
+    assert resident_spec.model_owned_state_bytes_per_session - offloaded_spec.model_owned_state_bytes_per_session == (
+        4 * 2 * 128 * retained
+    )
 
 
 @pytest.mark.parametrize(("kind", "field"), [("mini", "gemm_backend"), ("refiner", "precision"), ("pro", "precision")])

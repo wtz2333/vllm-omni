@@ -296,7 +296,7 @@ and `vidu_s3.refiner` roles. The default on supported CUDA devices is
 `TORCH_SDPA`. Set `model_config.fused_refiner_ops: true` to enable the optional
 fused refiner normalization and INT8 SwiGLU path.
 
-Resident realtime Editing Mini can set `diffusion_use_graph: true` to capture
+Single-GPU resident realtime Editing Mini can set `diffusion_use_graph: true` to capture
 steady-state full-window denoising. Using `enforce_eager: false` requests
 regional compilation for the same deployment. Set
 `model_config.ar_diffusion_kv_config.warmup_cudagraph: true` to exercise a
@@ -352,7 +352,7 @@ the Vidu S3-specific status and topology.
 | Text-encoder placement | One copy on rank 0 without TP (CUDA or host); sharded over the TP ranks with TP | — |
 | VAE parallelism | Mini can set `vae_patch_parallel_size` to its full Ulysses degree. Pro uses its full TP group. | [VAE parallelism](../../docs/user_guide/diffusion/parallelism/vae_parallelism.md) |
 | CFG parallel, pipeline parallel, HSDP | Not supported; rejected at construction | [Feature matrix](../../docs/user_guide/diffusion_features.md) |
-| Batching and CUDA graphs | One request at a time. Resident realtime Editing Mini supports opt-in steady-state graphs. | [Feature matrix](../../docs/user_guide/diffusion_features.md) |
+| Batching and CUDA graphs | One request at a time. Single-GPU resident realtime Editing Mini supports opt-in steady-state graphs. | [Feature matrix](../../docs/user_guide/diffusion_features.md) |
 | Online serving | AR-Diffusion streaming with the realtime deploy configs | [Realtime WebSocket](#realtime-websocket) |
 | Stage residency | Optional whole-stage CPU offload of the backbone and refiner for realtime profiles | [Realtime WebSocket](#realtime-websocket) |
 | Cache acceleration and LoRA | Not supported | [Feature matrix](../../docs/user_guide/diffusion_features.md) |

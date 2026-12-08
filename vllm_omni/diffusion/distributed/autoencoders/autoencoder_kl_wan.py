@@ -378,7 +378,6 @@ class OmniAutoencoderKLWan(AutoencoderKLWan):
             dst = self._vllm_omni_wan_spatial_shard_dst
             group = self._vllm_omni_wan_spatial_shard_group
             produce_output = dst is None or dist.get_rank(group=group) == dst
-        # decode_frames owns its cache and always starts a fresh video.
         if (
             decode_state is None
             and on_chunk is None
@@ -401,7 +400,6 @@ class OmniAutoencoderKLWan(AutoencoderKLWan):
         else:
             previous = decode_state._features
             first_chunk = previous is None
-            # Publish the updated list only after the entire window succeeds.
             features = [None] * self._cached_conv_counts["decoder"] if previous is None else previous.copy()
         callback_error: BaseException | None = None
         try:

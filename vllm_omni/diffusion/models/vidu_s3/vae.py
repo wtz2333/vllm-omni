@@ -33,6 +33,7 @@ from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import (
     OmniAutoencoderKLWan,
     WanDecodeState,
 )
+from vllm_omni.diffusion.distributed.utils import sync_stage_errors
 
 # ---------------------------------------------------------------------------
 # Architecture constants
@@ -194,9 +195,15 @@ class ViduS3VideoCodec(nn.Module):
         student: Path,
         group: dist.ProcessGroup | None = None,
         device: torch.device | str | int | None = None,
+        *,
+        error_group: dist.ProcessGroup | None = None,
     ) -> None:
         super().__init__()
+        if group is not None and dist.get_world_size(group) > 1 and error_group is None:
+            raise ValueError("Vidu S3 parallel VAE requires a CPU error group")
         self.group = group
+        self.error_group = error_group
+        self._error_status = torch.zeros((), dtype=torch.int32, device="cpu")
         self.vae: OmniAutoencoderKLWan = self.load_vae(teacher, student)
         self.decode_state = WanDecodeState()
 
@@ -345,24 +352,28 @@ class ViduS3VideoCodec(nn.Module):
         start = sum(widths[:rank])
         left = max(0, start - halo)
         end = min(total, start + widths[rank] + halo)
-        local = z_scaled.narrow(axis, left, end - left)
-        pixels = self.decode_local(local)
-        pixels = pixels.narrow(axis, (start - left) * 16, widths[rank] * 16).contiguous()
-        pad = (max(widths) - widths[rank]) * 16
-        padded = F.pad(pixels, (0, pad) if axis == -1 else (0, 0, 0, pad))
+        assert self.error_group is not None
         dst = dist.get_global_rank(self.group, 0)
-        parts = [torch.empty_like(padded) for _ in widths] if rank == 0 else None
+        with sync_stage_errors("Vidu S3 VAE gather allocation", self.error_group, self._error_status):
+            local = z_scaled.narrow(axis, left, end - left)
+            pixels = self.decode_local(local)
+            pixels = pixels.narrow(axis, (start - left) * 16, widths[rank] * 16).contiguous()
+            pad = (max(widths) - widths[rank]) * 16
+            padded = F.pad(pixels, (0, pad) if axis == -1 else (0, 0, 0, pad))
+            parts = [torch.empty_like(padded) for _ in widths] if rank == 0 else None
         dist.gather(padded, parts, dst=dst, group=self.group)
         frame_shape = (pixels.size(0), pixels.size(1), 1, z_scaled.size(-2) * 16, z_scaled.size(-1) * 16)
-        if parts is not None:
-            frames = torch.cat(
-                [part.narrow(axis, 0, width * 16) for part, width in zip(parts, widths, strict=True)], dim=axis
-            )
-        else:
-            frames = pixels.new_empty((frame_shape[0], frame_shape[1], 0, *frame_shape[-2:]))
         last_frame = None
-        if needs_reference:
-            last_frame = frames[:, :, -1:].contiguous() if rank == 0 else pixels.new_empty(frame_shape)
+        with sync_stage_errors("Vidu S3 VAE frame assembly", self.error_group, self._error_status):
+            if parts is not None:
+                frames = torch.cat(
+                    [part.narrow(axis, 0, width * 16) for part, width in zip(parts, widths, strict=True)], dim=axis
+                )
+            else:
+                frames = pixels.new_empty((frame_shape[0], frame_shape[1], 0, *frame_shape[-2:]))
+            if needs_reference:
+                last_frame = frames[:, :, -1:].contiguous() if rank == 0 else pixels.new_empty(frame_shape)
+        if last_frame is not None:
             dist.broadcast(last_frame, src=dst, group=self.group)
         return DecodedWindow(frames, last_frame, pixels.size(2))
 

@@ -253,7 +253,6 @@ def _packed_matmul(
             other=0,
         ).to(tl.int32)
         magnitude = (nibble & 7) * scale
-        # An integer sign keeps the predicate out of shared-memory layout conversion.
         b = (magnitude * (1 - 2 * (nibble >> 3))).to(tl.int8)
         accumulator = tl.dot(a, b, accumulator, out_dtype=tl.int32)
 
