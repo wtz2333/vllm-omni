@@ -102,7 +102,7 @@ from .conditioning import (
     load_image,
     load_video,
     pil_to_tensor,
-    probe_editing_size,
+    probe_editing_source,
 )
 from .kv_history import BODY_AUDIO, BODY_FRAMES, CACHE_FRAME_LIMITS, HEAD_AUDIO
 from .utils import (
@@ -646,7 +646,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             w, h = editing_canvas_size(side, *payload["source_size"])
             ref_sizes = [editing_canvas_size(side, *size) for size in payload["reference_sizes"]]
         if self.od_config.step_execution:
-            if num_frames is not None and num_frames > MAX_REALTIME_FRAMES:
+            if num_frames > MAX_REALTIME_FRAMES:
                 raise OmniClientError(f"Vidu S3 realtime supports at most {MAX_REALTIME_FRAMES} frames")
             if any((width // 16) * (height // 16) > self.ar_grid_tokens for width, height in [(w, h), *ref_sizes]):
                 raise OmniClientError(
@@ -663,7 +663,6 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                         size=(w, h),
                         limit=num_frames,
                         source_size=payload["source_size"],
-                        frame_budget=MAX_REALTIME_FRAMES if self.od_config.step_execution else None,
                     )
             except (*INPUT_ERRORS, ValueError) as exc:
                 raise OmniClientError(str(exc)) from exc
@@ -899,7 +898,9 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             requests=[OmniDiffusionRequest(state.prompt, state.sampling, request_id=state.request_id)]
         )
         try:
-            payload = run_on_rank_zero(group, lambda: build_payload(batch, self.task), client_error=OmniClientError)
+            payload = run_on_rank_zero(
+                group, lambda: build_payload(batch, self.task, realtime=True), client_error=OmniClientError
+            )
             rollout = self._prepare_rollout(payload, group)
         except INPUT_ERRORS as exc:
             raise OmniClientError(str(exc)) from exc
@@ -1087,7 +1088,7 @@ def validate_parallelism(od_config: OmniDiffusionConfig, variant: str) -> None:
         raise ValueError(f"Vidu S3 Mini supports ulysses_degree 1, 2 or 4, got {parallel.ulysses_degree}")
 
 
-def build_payload(request: DiffusionRequestBatch, task: str) -> dict:
+def build_payload(request: DiffusionRequestBatch, task: str, *, realtime: bool = False) -> dict:
     if len(request.prompts) != 1:
         raise OmniClientError("Vidu S3 supports one request at a time")
     prompt_obj = request.prompts[0]
@@ -1171,12 +1172,18 @@ def build_payload(request: DiffusionRequestBatch, task: str) -> dict:
             ref_sizes = [image.size for image in images]
             reference_input = {"reference_images": images}
         # num_frames above 1 edits that many leading source frames; the default edits the whole source.
-        width, height = probe_editing_size(video_path)
+        full_source = num_frames <= 1
+        full_source_limit = MAX_REALTIME_FRAMES + 1 if realtime else None
+        width, height, source_frames = probe_editing_source(video_path, full_source_limit if full_source else 1)
+        if full_source:
+            num_frames = source_frames
+        if realtime and num_frames > MAX_REALTIME_FRAMES:
+            raise OmniClientError(f"Vidu S3 realtime supports at most {MAX_REALTIME_FRAMES} frames")
         return {
             "task": "editing",
             "text": text,
             "seed": seed,
-            "num_frames": num_frames if num_frames > 1 else None,
+            "num_frames": num_frames,
             "resolution": resolution,
             "aspect": width / height,
             "video_path": str(video_path),

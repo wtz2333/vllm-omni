@@ -49,6 +49,7 @@ class _Pending:
     handles: tuple[SegmentHandle, ...]
     slots: torch.Tensor
     written_layers: set[int] = field(default_factory=set)
+    has_direct_media_writes: bool = False
 
 
 class ARDiffusionSegmentedKVState:
@@ -316,6 +317,7 @@ class ARDiffusionSegmentedKVState:
             value_pool.index_copy_(0, slots, value)
             offset = end
         pending.written_layers.add(layer_idx)
+        pending.has_direct_media_writes = True
 
     def _validate_retention(self, handles: Sequence[SegmentHandle]) -> tuple[SegmentHandle, ...]:
         retained = tuple(handles)
@@ -346,13 +348,16 @@ class ARDiffusionSegmentedKVState:
     def pending_layer_views(self) -> tuple[tuple[torch.Tensor, torch.Tensor], ...]:
         """Borrow initialized pending rows for archival before publication.
 
-        Call after staging every layer. These views exclude temporary condition
-        rows and must be copied before commit/rollback or another forward.
+        Call after writing every layer with ``stage()``. These views exclude
+        temporary condition rows and must be copied before commit/rollback
+        or another forward.
         """
         self._check_open()
         pending = self._pending
         if pending is None or len(pending.written_layers) != self.cache.num_layers:
             raise RuntimeError("Stage every pending KV layer before reading archive views")
+        if pending.has_direct_media_writes:
+            raise RuntimeError("Pending archive views require staging-backed media")
         staging = self._staging()
         if staging.owner is not self or staging.revision != self._revision:
             raise RuntimeError("Segmented staging changed before archival")

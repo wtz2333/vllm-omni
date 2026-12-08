@@ -91,6 +91,30 @@ def test_pending_archive_views_require_all_layers_and_exclude_transient_conditio
     state.close()
 
 
+def test_pending_archive_views_reject_direct_media_writes():
+    cache = make_cache()
+    state = make_state(cache).segmented("main")
+    state.prepare_layer_views(4, 0)
+    handles = state.begin_commit((2, 2))
+    stale = rows(4, 7)
+    media = rows(4, 17)
+    state.assemble(0, stale[:0], stale[:0], stale, -stale)
+    state.stage_media_parts(0, ((media[:2], -media[:2]), (media[2:], -media[2:])))
+    other_media = rows(4, 8)
+    state.assemble(1, other_media[:0], other_media[:0], other_media, -other_media)
+    state.stage(1)
+
+    with pytest.raises(RuntimeError, match="staging-backed media"):
+        state.pending_layer_views()
+
+    state.commit(retain=handles)
+    state.prepare_layer_views(1, 0)
+    for (key, value), expected in zip(state.retained_layer_views(), (media, other_media), strict=True):
+        torch.testing.assert_close(key, expected)
+        torch.testing.assert_close(value, -expected)
+    state.close()
+
+
 @pytest.mark.parametrize("failure", ["none", "copy", "missing_layer", "allocation", "peer"])
 def test_archive_replacement_is_atomic_and_uses_declared_pool(failure, monkeypatch):
     cache = make_cache()

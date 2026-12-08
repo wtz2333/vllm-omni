@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import json
+from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -29,7 +30,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
 
 def _vidu_parallel_worker(rank, rendezvous):
-    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2)
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=30))
     group = dist.group.WORLD
     try:
         values = torch.arange(25 * 4 * 3 * 2).reshape(25, 4, 3, 2)
@@ -59,15 +60,28 @@ def _vidu_parallel_worker(rank, rendezvous):
                 torch.testing.assert_close(decoded.last_frame, expected[:, :, -1:])
             else:
                 assert decoded.last_frame is None
+
+        def fail_allocation(*_args, **_kwargs):
+            raise torch.OutOfMemoryError("injected rank-local allocation failure")
+
         with pytest.MonkeyPatch.context() as patch:
             if rank == 0:
-
-                def fail_assemble(*_args, **_kwargs):
-                    raise torch.OutOfMemoryError("injected output-rank allocation failure")
-
-                patch.setattr(torch, "cat", fail_assemble)
+                patch.setattr(torch, "cat", fail_allocation)
             with pytest.raises(torch.OutOfMemoryError, match="Vidu S3 VAE frame assembly"):
                 codec.decode_chunk(z, needs_reference=True)
+
+        codec.mean = torch.zeros((), dtype=torch.float32)
+        codec.encode_tile = lambda pixels: pixels[..., ::16, ::16]
+        for target, method, stage in (
+            (codec, "encode_tile", "Vidu S3 VAE encode allocation"),
+            (torch, "cat", "Vidu S3 VAE latent assembly"),
+        ):
+            with pytest.MonkeyPatch.context() as patch:
+                if rank == 1:
+                    patch.setattr(target, method, fail_allocation)
+                with pytest.raises(torch.OutOfMemoryError, match=stage):
+                    codec.encode(expected, image=True)
+            torch.testing.assert_close(codec.encode(expected, image=True), z)
     finally:
         dist.destroy_process_group()
 

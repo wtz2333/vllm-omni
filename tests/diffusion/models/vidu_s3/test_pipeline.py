@@ -33,6 +33,7 @@ from vllm_omni.diffusion.models.vidu_s3.pipeline_vidu_s3 import (
 )
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
+from vllm_omni.diffusion.worker.utils import StepRequestState
 from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
@@ -204,10 +205,30 @@ def test_editing_default_frames_cover_the_whole_source(tmp_path):
     batch.sampling_params.num_frames = OmniDiffusionSamplingParams().num_frames
     assert batch.sampling_params.num_frames == 1  # the framework default, not a pinned value
     payload = build_payload(batch, "editing")
+    assert payload["num_frames"] == 10
     source = pipeline_vidu_s3.load_video(
         payload["video_path"], size=(32, 16), limit=payload["num_frames"], source_size=payload["source_size"]
     )
     assert source.size(2) == 10
+
+
+def test_realtime_editing_rejects_oversized_source_before_loading_frames(tmp_path, monkeypatch):
+    config = _config_for(tmp_path, "editing-mini")
+    config.step_execution = config.streaming_output = True
+    config.engine_backend = pipeline_vidu_s3.AR_ENGINE
+    pipeline = ViduS3Pipeline(od_config=config)
+    pipeline._bound_ar_kv = object()
+    batch = _batch(tmp_path, task="editing", num_frames=1)
+    state = StepRequestState(request_id="t", prompt=batch.prompts[0], sampling=batch.sampling_params)
+    monkeypatch.setattr(pipeline_vidu_s3, "MAX_REALTIME_FRAMES", 4)
+    monkeypatch.setattr(pipeline_vidu_s3, "get_world_group", lambda: SimpleNamespace(world_size=1))
+
+    def unexpected_load(*_args, **_kwargs):
+        pytest.fail("Editing source frames were loaded before checking the realtime budget")
+
+    monkeypatch.setattr(pipeline_vidu_s3, "load_video", unexpected_load)
+    with pytest.raises(OmniClientError, match="at most 4 frames"):
+        pipeline.prepare_encode(state)
 
 
 def test_editing_rejects_a_source_shorter_than_num_frames(tmp_path):
