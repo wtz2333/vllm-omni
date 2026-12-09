@@ -40,7 +40,6 @@ class ViduS3DenseRefiner(nn.Module):
 
     ALLOWED_GEMM_BACKENDS = frozenset({"int8", "bf16"})
     DEFAULT_GEMM_BACKEND = "int8"
-    _repeated_blocks = ["RefinerBlock"]
 
     def __init__(
         self,

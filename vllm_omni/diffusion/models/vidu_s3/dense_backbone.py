@@ -46,7 +46,6 @@ class ViduS3DenseBackbone(nn.Module):
 
     ALLOWED_GEMM_BACKENDS = frozenset({"int8", "bf16"})
     DEFAULT_GEMM_BACKEND = "int8"
-    _repeated_blocks = ["DenseBlock"]
     editing_graph: GraphedForward | None = None
 
     def enable_editing_graph(self) -> None:

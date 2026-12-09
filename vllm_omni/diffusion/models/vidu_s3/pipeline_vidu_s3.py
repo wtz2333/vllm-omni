@@ -61,7 +61,6 @@ from transformers import AutoConfig, AutoTokenizer
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.logger import init_logger
 
-from vllm_omni.diffusion.compile import regionally_compile
 from vllm_omni.diffusion.config import set_current_diffusion_config
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.parallel_state import get_sp_group, get_world_group
@@ -451,8 +450,8 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             if residency == "auto":
                 _, total_bytes = current_omni_platform.get_device_memory(self.device)
                 residency = "resident" if total_bytes >= 64 * 1024**3 else "cpu_offload"
-            if residency != "resident" and (self.od_config.diffusion_use_graph or not self.od_config.enforce_eager):
-                raise ValueError("Vidu S3 CUDA Graph and regional compilation require resident stages")
+            if residency != "resident" and self.od_config.diffusion_use_graph:
+                raise ValueError("Vidu S3 CUDA Graph requires resident stages")
             self.stage_residency = residency
         self.ensure_loaded()
         for weight in weights:
@@ -480,13 +479,6 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         for param in self.parameters():
             param.is_checkpoint_optional = True
         return set()
-
-    def setup_compile(self) -> None:
-        if self.stage_residency != "resident" or self.backbone is None or self.refiner is None:
-            raise ValueError("Vidu S3 regional compilation requires resident realtime stages")
-        options = {"triton.cudagraphs": False, "triton.cudagraph_trees": False}
-        for model in (self.backbone, self.refiner):
-            regionally_compile(model, dynamic=self.od_config.diffusion_compile_dynamic, options=options)
 
     def release_captured_graphs(self) -> None:
         graph = getattr(self.backbone, "editing_graph", None)
@@ -1047,18 +1039,19 @@ def validate_configuration(od_config: OmniDiffusionConfig) -> None:
         "batching (max_num_seqs > 1)": od_config.max_num_seqs != 1,
         "LoRA": od_config.lora_path is not None,
         "CFG batching": od_config.enable_cfg_batching,
-        "graph compilation": (not od_config.enforce_eager or od_config.diffusion_use_graph)
-        and (not od_config.step_execution or model_config.get("model_variant") != "editing-mini"),
+        "graph compilation": not od_config.enforce_eager
+        or (
+            od_config.diffusion_use_graph
+            and (not od_config.step_execution or model_config.get("model_variant") != "editing-mini")
+        ),
     }
     if bad := [k for k, v in unsupported.items() if v]:
         raise ValueError(f"Vidu S3 does not support: {', '.join(bad)}")
-    if od_config.diffusion_use_graph or not od_config.enforce_eager:
-        if od_config.diffusion_use_graph and not od_config.enforce_eager:
-            raise ValueError("Vidu S3 CUDA Graph and regional compilation cannot be enabled together")
+    if od_config.diffusion_use_graph:
         if od_config.parallel_config.world_size != 1:
-            raise ValueError("Vidu S3 graph or regional compilation requires one Ulysses rank")
+            raise ValueError("Vidu S3 CUDA Graph requires one Ulysses rank")
         if residency == "cpu_offload":
-            raise ValueError("Vidu S3 CUDA Graph and regional compilation require resident stages")
+            raise ValueError("Vidu S3 CUDA Graph requires resident stages")
 
 
 def resolve_model_root(model: str, revision: str | None, model_variant: str) -> Path:

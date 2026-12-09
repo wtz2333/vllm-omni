@@ -319,10 +319,10 @@ def test_pipeline_rejects_unsupported_options(od_config, attribute, value, messa
 @pytest.mark.parametrize(
     ("degree", "enforce_eager", "use_graph", "residency", "message"),
     [
-        (2, False, False, "resident", "requires one Ulysses rank"),
-        (1, False, False, "cpu_offload", "require resident stages"),
-        (1, True, True, "cpu_offload", "require resident stages"),
-        (1, False, True, "resident", "cannot be enabled together"),
+        (1, False, False, "resident", "does not support: graph compilation"),
+        (2, True, True, "resident", "requires one Ulysses rank"),
+        (1, True, True, "cpu_offload", "requires resident stages"),
+        (1, False, True, "resident", "does not support: graph compilation"),
     ],
 )
 def test_editing_rejects_unsupported_compilation_options(
@@ -338,13 +338,12 @@ def test_editing_rejects_unsupported_compilation_options(
         ViduS3Pipeline(od_config=config)
 
 
-@pytest.mark.parametrize("use_graph", [False, True])
-def test_editing_rejects_auto_offload_before_loading_weights(tmp_path, monkeypatch, use_graph):
+def test_editing_rejects_auto_offload_before_loading_weights(tmp_path, monkeypatch):
     config = _config_for(tmp_path, "editing-mini")
     config.step_execution = config.streaming_output = True
     config.engine_backend = pipeline_vidu_s3.AR_ENGINE
-    config.enforce_eager = use_graph
-    config.diffusion_use_graph = use_graph
+    config.enforce_eager = True
+    config.diffusion_use_graph = True
     pipeline = ViduS3Pipeline(od_config=config)
     monkeypatch.setattr(pipeline_vidu_s3.current_omni_platform, "get_device_memory", lambda _: (0, 32 * 1024**3))
 
@@ -352,7 +351,7 @@ def test_editing_rejects_auto_offload_before_loading_weights(tmp_path, monkeypat
         pytest.fail("weights were loaded before rejecting the requested compilation mode")
 
     monkeypatch.setattr(pipeline, "ensure_loaded", unexpected_load)
-    with pytest.raises(ValueError, match="require resident stages"):
+    with pytest.raises(ValueError, match="requires resident stages"):
         pipeline.load_weights(())
 
 
