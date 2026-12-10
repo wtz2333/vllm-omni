@@ -410,7 +410,12 @@ class StageDiffusionProc:
             response_socket.connect(response_address)
             response_connected = True
             request_socket.connect(request_address)
-            await self._run_loop(request_socket, response_socket, notify_client_dead)
+            await self._run_loop(
+                request_socket,
+                response_socket,
+                notify_client_dead,
+                use_shm=response_address.startswith("ipc://"),
+            )
         except Exception:
             # Covers connect and loop initialization failures; dispatch
             # failures have already notified the client inside _run_loop.
@@ -430,10 +435,12 @@ class StageDiffusionProc:
         request_socket: zmq.asyncio.Socket,
         response_socket: zmq.asyncio.Socket,
         notify_client_dead: Callable[[], Awaitable[None]],
+        *,
+        use_shm: bool = False,
     ) -> None:
         """Initialize and dispatch requests within the transport lifetime."""
 
-        encoder = OmniMsgpackEncoder()
+        encoder = OmniMsgpackEncoder(use_shm=use_shm)
         decoder = OmniMsgpackDecoder()
 
         tasks: dict[str, asyncio.Task] = {}

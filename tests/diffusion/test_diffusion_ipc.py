@@ -693,3 +693,41 @@ def test_d2h_uses_pinned_buffer_when_available(monkeypatch):
     restored = _tensor_from_shm(handle)
     assert restored.dtype == x.dtype
     assert torch.equal(restored, x)
+
+
+def test_ring_pooled_shm_lease_resets_flag_without_unlinking():
+    import os
+
+    data = np.arange(1024, dtype=np.uint8).reshape(32, 32)
+    header = diffusion_ipc._SHM_RING_HEADER_BYTES
+    shm = shared_memory.SharedMemory(create=True, size=header + data.nbytes)
+    try:
+        shm.buf[0] = 1
+        dst = np.ndarray(data.shape, dtype=data.dtype, buffer=shm.buf[header : header + data.nbytes])
+        np.copyto(dst, data)
+        del dst
+        handle = {
+            "name": shm.name,
+            "shape": list(data.shape),
+            "numpy_dtype": str(data.dtype),
+            "nbytes": data.nbytes,
+            "offset": header,
+            "release_flag_offset": 0,
+            "keep_shm": True,
+            "owner_pid": os.getpid(),
+            "borrow_on_unpack": True,
+            "__ndarray_shm__": True,
+        }
+        borrowed = diffusion_ipc._array_from_shm(handle)
+        assert np.array_equal(borrowed, data)
+        assert shm.buf[0] == 1
+        del borrowed
+        gc.collect()
+        assert shm.buf[0] == 0
+
+        shm.buf[0] = 1
+        diffusion_ipc._unlink_shm_handle(handle)
+        assert shm.buf[0] == 0
+    finally:
+        shm.close()
+        shm.unlink()

@@ -276,6 +276,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         self.stage_residency = cfg.get("stage_residency", "auto")
         if od_config.step_execution and self.stage_residency not in ("auto", "resident", "cpu_offload"):
             raise ValueError("Vidu S3 realtime stage_residency must be auto, resident or cpu_offload")
+        self.direct_shm_rgb = bool(cfg.get("direct_shm_rgb", self.device.type == "cuda"))
         self._offloaded_stage_bytes = 0
         self._active_session: str | None = None
         self._bound_ar_kv: ARDiffusionSegmentedKVState | None = None
@@ -876,7 +877,13 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         if frames.size(2) != expected_frames:
             raise RuntimeError(f"Vidu S3 decoded {frames.size(2)} frames; expected {expected_frames}")
         n = expected_frames if rollout.output_rank else 0
-        rgb = frames[0, :, :n].permute(1, 2, 3, 0).clamp(-1, 1).add(1).mul(127.5).round().byte().cpu().numpy()
+        rgb_dev = frames[0, :, :n].permute(1, 2, 3, 0).clamp(-1, 1).add(1).mul(127.5).round().byte()
+        if rgb_dev.device.type == "cuda" and n > 0 and self.direct_shm_rgb and get_world_group().world_size > 1:
+            from vllm_omni.diffusion.ipc import cuda_tensor_to_ndarray_shm
+
+            rgb: object = cuda_tensor_to_ndarray_shm(rgb_dev)
+        else:
+            rgb = rgb_dev.cpu().numpy()
         payload = {"video": rgb}
         metadata = {
             "video": {"fps": float(VIDEO_FPS)},
