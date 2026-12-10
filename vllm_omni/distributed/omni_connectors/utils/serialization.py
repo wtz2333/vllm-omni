@@ -16,7 +16,9 @@ from vllm.outputs import CompletionOutput, RequestOutput
 # Type markers for custom serialization
 _TENSOR_MARKER = "__tensor__"
 _NDARRAY_MARKER = "__ndarray__"
+_NDARRAY_SHM_MARKER = "__ndarray_shm__"
 _PIL_IMAGE_MARKER = "__pil_image__"
+_SHM_NDARRAY_THRESHOLD = 1_000_000  # 1 MB
 
 # Keys that identify a RequestOutput dict (for reconstruction)
 _REQUEST_OUTPUT_KEYS = frozenset({"request_id", "prompt", "prompt_token_ids", "outputs", "finished"})
@@ -42,7 +44,8 @@ class OmniMsgpackEncoder:
     TODO: Enable zero-copy support.
     """
 
-    def __init__(self):
+    def __init__(self, *, use_shm: bool = False):
+        self._use_shm = use_shm
         self.encoder = msgpack.Encoder(enc_hook=self._enc_hook)
 
     def encode(self, obj: Any) -> bytes:
@@ -107,14 +110,18 @@ class OmniMsgpackEncoder:
         }
 
     def _encode_ndarray(self, arr: np.ndarray) -> dict[str, Any]:
-        """Encode numpy.ndarray to dict."""
+        """Encode numpy.ndarray to dict (or POSIX SHM handle on local IPC)."""
         if not arr.flags.c_contiguous:
             arr = np.ascontiguousarray(arr)
+        if self._use_shm and arr.nbytes > _SHM_NDARRAY_THRESHOLD:
+            from vllm_omni.diffusion.ipc import _ndarray_to_shm
+
+            return _ndarray_to_shm(arr)
         return {
             _NDARRAY_MARKER: True,
             "dtype": arr.dtype.str,
             "shape": list(arr.shape),
-            "data": arr.tobytes(),
+            "data": memoryview(arr.view(np.uint8).ravel()),
         }
 
     def _encode_pil_image(self, img: Image.Image) -> dict[str, Any]:
@@ -207,6 +214,10 @@ class OmniMsgpackDecoder:
                 return self._decode_tensor(obj)
             if obj.get(_NDARRAY_MARKER):
                 return self._decode_ndarray(obj)
+            if obj.get(_NDARRAY_SHM_MARKER):
+                from vllm_omni.diffusion.ipc import _ndarray_from_shm
+
+                return _ndarray_from_shm(obj)
             if obj.get(_PIL_IMAGE_MARKER):
                 return self._decode_pil_image(obj)
 

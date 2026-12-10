@@ -11,6 +11,9 @@ serialised through the queue.
 
 from __future__ import annotations
 
+import atexit
+import os
+import threading
 from collections.abc import Iterator
 from typing import Any, TypeGuard
 
@@ -33,6 +36,8 @@ from vllm_omni.diffusion.media import (
 )
 
 _SHM_TENSOR_THRESHOLD = 1_000_000  # 1 MB
+_SHM_RING_HEADER_BYTES = 64
+_SHM_RING_MAX_SLOTS = 6
 DIFFUSION_RPC_RESULT_ENVELOPE = "diffusion_rpc_result"
 _DIFFUSION_MEDIA_WIRE_TYPE = "diffusion_media_v1"
 logger = init_logger(__name__)
@@ -47,19 +52,36 @@ _UNSET = object()
 
 
 class _SharedMemoryLease:
-    """Keep an unlinked shared-memory mapping alive while array views use it."""
+    """Keep an unlinked or ring-pooled shared-memory mapping alive while array views use it."""
 
-    def __init__(self, shm: Any, array: np.ndarray) -> None:
+    def __init__(self, shm: Any, array: np.ndarray, *, release_flag_offset: int | None = None) -> None:
         self.shm = shm
+        self.release_flag_offset = release_flag_offset
         self.__array_interface__ = array.__array_interface__
 
     def __del__(self) -> None:
         # No contextlib.suppress: module globals may already be gone when a
         # borrowed tensor is collected during interpreter shutdown.
         try:
+            if self.release_flag_offset is not None and self.shm.buf is not None:
+                self.shm.buf[self.release_flag_offset] = 0
+        except Exception:
+            pass
+        try:
             self.shm.close()
         except BufferError:
             pass
+
+
+def _unregister_shm_from_resource_tracker(shm: Any) -> None:
+    try:
+        from multiprocessing import resource_tracker
+
+        name = getattr(shm, "_name", None)
+        if name:
+            resource_tracker.unregister(name, "shared_memory")
+    except Exception:
+        pass
 
 
 def _new_shm_array(shape: tuple[int, ...], dtype: np.dtype) -> tuple[Any, np.ndarray, dict[str, Any]]:
@@ -101,27 +123,36 @@ def _array_to_shm(array: np.ndarray) -> dict[str, Any]:
 
 
 def _array_from_shm(handle: dict[str, Any]) -> np.ndarray:
-    """Materialize or borrow an array from shared memory and unlink its name."""
+    """Materialize or borrow an array from shared memory and release its segment."""
     from multiprocessing import shared_memory
 
+    keep_shm = bool(handle.get("keep_shm", False))
+    offset = int(handle.get("offset", 0))
+    release_flag_offset = handle.get("release_flag_offset")
     shm = shared_memory.SharedMemory(name=handle["name"])
+    if keep_shm and handle.get("owner_pid") != os.getpid():
+        _unregister_shm_from_resource_tracker(shm)
     array = np.ndarray(
         handle["shape"],
         dtype=np.dtype(handle["numpy_dtype"]),
-        buffer=shm.buf[: handle["nbytes"]],
+        buffer=shm.buf[offset : offset + handle["nbytes"]],
     )
     if handle.get("borrow_on_unpack"):
         # A base owner survives np.asarray(), slicing, and torch.from_numpy().
         # An ndarray subclass attribute does not survive np.asarray().
-        borrowed = np.asarray(_SharedMemoryLease(shm, array))
-        shm.unlink()
+        borrowed = np.asarray(_SharedMemoryLease(shm, array, release_flag_offset=release_flag_offset))
+        if not keep_shm:
+            shm.unlink()
         return borrowed
     try:
         return array.copy()
     finally:
         del array
+        if release_flag_offset is not None and shm.buf is not None:
+            shm.buf[release_flag_offset] = 0
         shm.close()
-        shm.unlink()
+        if not keep_shm:
+            shm.unlink()
 
 
 def _cuda_registered_shm_copy(tensor: torch.Tensor, d2h_stream: torch.Stream) -> dict[str, Any]:
@@ -190,7 +221,7 @@ def _cuda_registered_shm_copy(tensor: torch.Tensor, d2h_stream: torch.Stream) ->
 
 
 def _unlink_shm_handle(handle: dict[str, Any]) -> None:
-    """Best-effort removal of a shared-memory segment created during packing."""
+    """Best-effort removal or release of a shared-memory segment created during packing."""
     from multiprocessing import shared_memory
 
     name = handle.get("name")
@@ -200,13 +231,20 @@ def _unlink_shm_handle(handle: dict[str, Any]) -> None:
         shm = shared_memory.SharedMemory(name=name)
     except FileNotFoundError:
         return
+    keep_shm = bool(handle.get("keep_shm", False))
+    if keep_shm and handle.get("owner_pid") != os.getpid():
+        _unregister_shm_from_resource_tracker(shm)
+    release_flag_offset = handle.get("release_flag_offset")
     try:
+        if release_flag_offset is not None and shm.buf is not None:
+            shm.buf[release_flag_offset] = 0
         shm.close()
     finally:
-        try:
-            shm.unlink()
-        except FileNotFoundError:
-            pass
+        if not keep_shm:
+            try:
+                shm.unlink()
+            except FileNotFoundError:
+                pass
 
 
 def _unlink_shm_handles(handles: list[dict[str, Any]]) -> None:
@@ -342,9 +380,191 @@ def _ndarray_to_shm(array: np.ndarray, created: list[dict[str, Any]] | None = No
     """Copy a contiguous NumPy array into POSIX shared memory."""
     handle = _array_to_shm(array)
     handle["__ndarray_shm__"] = True
+    handle["borrow_on_unpack"] = True
     if created is not None:
         created.append(handle)
     return handle
+
+
+class _RegisteredShmSlot:
+    """One pre-faulted, CUDA-registered POSIX SHM buffer with an in-use byte."""
+
+    def __init__(self, capacity: int) -> None:
+        from multiprocessing import shared_memory
+
+        self.capacity = int(capacity)
+        self.owner_pid = os.getpid()
+        self.shm = shared_memory.SharedMemory(create=True, size=_SHM_RING_HEADER_BYTES + self.capacity)
+        self.shm.buf[0] = 0
+        self._data_array = np.ndarray(
+            (self.capacity,),
+            dtype=np.uint8,
+            buffer=self.shm.buf[_SHM_RING_HEADER_BYTES : _SHM_RING_HEADER_BYTES + self.capacity],
+        )
+        self.pointer = int(self._data_array.ctypes.data)
+        self.host_u8 = torch.from_numpy(self._data_array)
+        cudart = torch.cuda.cudart()
+        error = cudart.cudaHostRegister(self.pointer, self.capacity, 0)
+        if int(error) != 0:
+            self._close_unregistered()
+            raise RuntimeError(f"cudaHostRegister failed: {cudart.cudaGetErrorString(error)}")
+        self._registered = True
+
+    def is_free(self) -> bool:
+        return self.shm.buf is not None and self.shm.buf[0] == 0
+
+    def mark_in_use(self) -> None:
+        self.shm.buf[0] = 1
+
+    def mark_free(self) -> None:
+        if self.shm.buf is not None:
+            self.shm.buf[0] = 0
+
+    def _close_unregistered(self) -> None:
+        self.host_u8 = None
+        self._data_array = None
+        try:
+            self.shm.close()
+        except Exception:
+            pass
+        try:
+            self.shm.unlink()
+        except FileNotFoundError:
+            pass
+
+    def close(self) -> None:
+        if self._registered:
+            try:
+                cudart = torch.cuda.cudart()
+                cudart.cudaHostUnregister(self.pointer)
+            except Exception:
+                pass
+            self._registered = False
+        self._close_unregistered()
+
+
+class _RegisteredShmRing:
+    """Fixed-capacity pool of CUDA-registered POSIX SHM slots for streaming D2H."""
+
+    def __init__(self, max_slots: int = _SHM_RING_MAX_SLOTS) -> None:
+        self._max_slots = max_slots
+        self._slots: list[_RegisteredShmSlot] = []
+        self._cursor = 0
+        self._lock = threading.Lock()
+        self._owner_pid = os.getpid()
+
+    def _reset_if_forked(self) -> None:
+        pid = os.getpid()
+        if pid != self._owner_pid:
+            self._slots = []
+            self._cursor = 0
+            self._owner_pid = pid
+
+    def acquire(self, nbytes: int) -> _RegisteredShmSlot | None:
+        with self._lock:
+            self._reset_if_forked()
+            count = len(self._slots)
+            for offset in range(count):
+                idx = (self._cursor + offset) % count
+                slot = self._slots[idx]
+                if slot.is_free():
+                    if slot.capacity < nbytes:
+                        new_slot = _RegisteredShmSlot(nbytes)
+                        slot.close()
+                        self._slots[idx] = new_slot
+                        slot = new_slot
+                    slot.mark_in_use()
+                    self._cursor = (idx + 1) % len(self._slots)
+                    return slot
+            if count < self._max_slots:
+                slot = _RegisteredShmSlot(nbytes)
+                slot.mark_in_use()
+                self._slots.append(slot)
+                self._cursor = 0
+                return slot
+            return None
+
+    def close_all(self) -> None:
+        with self._lock:
+            if os.getpid() != self._owner_pid:
+                self._slots = []
+                return
+            for slot in self._slots:
+                slot.close()
+            self._slots.clear()
+
+
+_registered_shm_ring = _RegisteredShmRing()
+atexit.register(_registered_shm_ring.close_all)
+
+
+def _cuda_registered_ndarray_shm_oneshot(source: torch.Tensor, numpy_dtype: np.dtype) -> dict[str, Any]:
+    cudart = torch.cuda.cudart()
+    shm, shm_array, handle = _new_shm_array(tuple(source.shape), numpy_dtype)
+    pointer = shm_array.ctypes.data
+    host_tensor = None
+    registered = False
+    succeeded = False
+    stream = torch.cuda.current_stream(source.device)
+    try:
+        host_tensor = torch.from_numpy(shm_array)
+        error = cudart.cudaHostRegister(pointer, handle["nbytes"], 0)
+        if int(error) != 0:
+            raise RuntimeError(f"cudaHostRegister failed: {cudart.cudaGetErrorString(error)}")
+        registered = True
+        host_tensor.copy_(source, non_blocking=True)
+        stream.synchronize()
+        error = cudart.cudaHostUnregister(pointer)
+        if int(error) != 0:
+            raise RuntimeError(f"cudaHostUnregister failed: {cudart.cudaGetErrorString(error)}")
+        registered = False
+        handle["__ndarray_shm__"] = True
+        handle["borrow_on_unpack"] = True
+        succeeded = True
+        return handle
+    finally:
+        if registered:
+            try:
+                stream.synchronize()
+                cudart.cudaHostUnregister(pointer)
+                registered = False
+            except Exception:
+                logger.exception("cudaHostUnregister failed during direct ndarray SHM copy")
+        del host_tensor, shm_array
+        if not registered:
+            shm.close()
+        if not succeeded:
+            shm.unlink()
+
+
+def cuda_tensor_to_ndarray_shm(tensor: torch.Tensor) -> dict[str, Any]:
+    """Copy a contiguous CUDA tensor directly into a pre-registered POSIX SHM ring slot."""
+    source = tensor.detach().contiguous()
+    numpy_dtype = torch.empty((), dtype=source.dtype).numpy().dtype
+    nbytes = int(source.nelement() * source.element_size())
+    slot = _registered_shm_ring.acquire(nbytes) if nbytes > 0 else None
+    if slot is None:
+        return _cuda_registered_ndarray_shm_oneshot(source, numpy_dtype)
+    stream = torch.cuda.current_stream(source.device)
+    try:
+        dst = slot.host_u8[:nbytes].view(source.dtype).view(source.shape)
+        dst.copy_(source, non_blocking=True)
+        stream.synchronize()
+    except BaseException:
+        slot.mark_free()
+        raise
+    return {
+        "name": slot.shm.name,
+        "shape": list(source.shape),
+        "numpy_dtype": str(numpy_dtype),
+        "nbytes": nbytes,
+        "offset": _SHM_RING_HEADER_BYTES,
+        "release_flag_offset": 0,
+        "keep_shm": True,
+        "owner_pid": slot.owner_pid,
+        "borrow_on_unpack": True,
+        "__ndarray_shm__": True,
+    }
 
 
 def _ndarray_from_shm(handle: dict[str, Any]) -> np.ndarray:
