@@ -55,12 +55,7 @@
     try {
       sourceBuffer.appendBuffer(queue.shift());
     } catch (err) {
-      done = true;
-      setStatus("SourceBuffer error");
-      setStartButton(false, "Restart");
-      log("SourceBuffer append error: " + err.message);
-      finishStream();
-      stopCurrent(err.message);
+      stopCurrent("SourceBuffer append error: " + err.message);
     }
   }
 
@@ -207,6 +202,13 @@
   }
 
   function stopCurrent(error) {
+    if (error) {
+      done = true;
+      setStatus("Error");
+      setStartButton(false, "Restart");
+      log("ERROR: " + error);
+      finishStream();
+    }
     stopInputs(error);
     if (ws && ws.readyState === WebSocket.OPEN) {
       try { ws.send(JSON.stringify({ type: "session.stop" })); } catch (_) { }
@@ -254,7 +256,7 @@
 
     const video = el(playerId);
     if (!video) {
-      stopInputs("Video player not found.");
+      stopCurrent("Video player not found.");
       return configJson;
     }
     const source = mediaSource = new MediaSource();
@@ -276,10 +278,7 @@
           if (done) finishStream();
         });
       } catch (err) {
-        setStatus("SourceBuffer error");
-        setStartButton(false, "Restart");
-        log("SourceBuffer error: " + err.message);
-        stopCurrent(err.message);
+        stopCurrent("SourceBuffer error: " + err.message);
         return;
       }
 
@@ -305,6 +304,7 @@
           let msg;
           try {
             msg = JSON.parse(event.data);
+            if (typeof msg?.type !== "string") throw new TypeError("Missing event type");
           } catch {
             stopCurrent("The server sent an invalid control message.");
             return;
@@ -334,12 +334,7 @@
               log("Interaction rejected: " + JSON.stringify(msg));
               return;
             }
-            done = true;
-            setStatus("Error");
-            setStartButton(false, "Restart");
-            log("ERROR: " + (msg.message || JSON.stringify(msg)));
-            finishStream();
-            stopCurrent(msg.message || "Video generation failed.");
+            stopCurrent(msg.message || JSON.stringify(msg));
           } else {
             log("Control message: " + JSON.stringify(msg));
           }

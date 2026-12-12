@@ -86,7 +86,7 @@ async function fixture(t) {
           const instance = Reflect.construct(target, args);
           seen.push(instance);
           if (name === 'WebSocket') instance.addEventListener('message', e => {
-            if (typeof e.data !== 'string') return;
+            if (typeof e.data !== 'string' || !e.data.includes('"video.start"')) return;
             const msg = JSON.parse(e.data);
             if (msg.type === 'video.start') window.seenVideoStarts.push(msg.request_id);
           });
@@ -358,6 +358,20 @@ test('a rejected outstanding neutral command stops the stream only while it is s
     event_id: currentNeutral, message: 'latest release rejected' });
   await received(() => peer.messages.some(m => m.type === 'session.stop'), 'stop after the latest release was rejected');
   assert.equal(await page.locator(panel).isVisible(), false);
+});
+
+test('a malformed control message leaves the shared player ready to restart', async t => {
+  const page = await fixture(t);
+  const peer = await connect(page, configuration(false));
+  await accept(page, peer);
+  assert.ok(await page.isDisabled('#streaming-video-start'));
+  peer.ws.send('invalid JSON');
+  await page.getByRole('button', { name: 'Restart' }).waitFor();
+  assert.ok(await page.isEnabled('#streaming-video-start'));
+  assert.equal(await page.textContent('#vllm-streaming-video-status'), 'Error');
+  const next = await connect(page, configuration(false));
+  await accept(page, next);
+  assert.equal(await page.textContent('#vllm-streaming-video-status'), 'Streaming...');
 });
 
 test('scheduled prompts at the same time send distinct IDs through the browser timers', async t => {
