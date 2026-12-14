@@ -144,13 +144,6 @@ default output. LingBot Video serves both images and videos; its image requests
 must set `num_frames=1` to override shared video defaults. LingBot World retains
 video-only serving capabilities because it requires causal multi-frame blocks.
 
-For [Vidu S3 Avatar microphone sessions](../../serving/streaming_video_output_api.md#microphone-input-for-vidu-s3-avatar),
-the video WebSocket handler validates the deployment and packet size, creates
-a request-scoped local channel, and queues audio up to the requested duration.
-Rank zero consumes a half-second window per step and shares its conditioning
-with the other ranks. The handler closes the sender on stop or disconnect.
-The pipeline releases the receiver when it closes the AR-Diffusion session.
-
 An optional `--video-output-warmup` request runs through the streaming video
 handler before HTTP serving starts. The frontend owns request validation,
 draining generation and encoding, and the startup deadline. It does not expose
