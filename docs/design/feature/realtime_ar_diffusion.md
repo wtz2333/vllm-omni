@@ -257,9 +257,16 @@ Only the temporal pairs of each post-RoPE key need the signed position shift.
 Same-device values are shared read-only. Rebase from the original snapshot
 for each target to avoid accumulating rounding error.
 
-Eager donor attention gathers the visible video pages using the forward's
-host-side `visible_seq_len`. This length includes the current block and
-excludes padding. Layer inputs without a host length use `seq_lens[0]`.
+On CUDA, eager donor probes can request logsumexp (LSE) from the native
+FlashAttention path using the same block table or staged history. Donor
+attention flattens the batch and sequence dimensions for varlen FlashAttention.
+The two outputs are weighted by their softmax masses, with the donor mass
+scaled by `beta`. Triton can fuse this merge into one kernel.
+
+When the native LSE path is unavailable, eager donor attention gathers the
+visible video pages using the forward's host-side `visible_seq_len`. This
+length includes the current block and excludes padding. Layer inputs without
+a host length use `seq_lens[0]`.
 
 ## Ulysses sequence parallelism
 

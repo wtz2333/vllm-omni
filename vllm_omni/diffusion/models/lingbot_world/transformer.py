@@ -364,24 +364,40 @@ class LingBotSelfAttention(nn.Module):
             kv_capture.append((key.detach(), value.detach()))
             output = self.attn(query, key, value)
         elif donor_kv is not None and donor_weight is not None and donor_weight != 0.0:
-            from vllm_omni.experimental.ar_diffusion.kv_cache.paged_attention import gather_paged_video_kv
-            from vllm_omni.experimental.ar_diffusion.spi import attention_with_donor, validate_attention_weight
+            from vllm_omni.experimental.ar_diffusion.kv_cache.paged_attention import (
+                gather_paged_video_kv,
+                paged_write_attn_with_lse,
+            )
+            from vllm_omni.experimental.ar_diffusion.spi import (
+                attention_with_donor,
+                merge_donor_attention,
+                supports_flash_lse,
+                validate_attention_weight,
+            )
 
             validate_attention_weight(donor_weight)
             if update_cache:
                 raise ValueError("LingBot donor attention is available on denoise probes only")
-            if worldkv_layer is not None:
-                memory, layer = worldkv_layer
-                visible_key, visible_value = memory.assemble(layer, query, key, value)
-            elif isinstance(cache, ARDiffusionPagedLayerInputs):
-                visible_key, visible_value = gather_paged_video_kv(cache, key, value)
-            elif cache is not None:
-                visible_key, visible_value = self._update_cache(
-                    cache, key, value, current_start, sink_tokens=sink_tokens, update_cache=False
-                )
+            if (
+                worldkv_layer is None
+                and isinstance(cache, ARDiffusionPagedLayerInputs)
+                and supports_flash_lse(query, cache.key_pool, cache.value_pool)
+            ):
+                native = paged_write_attn_with_lse(cache, query, key, value, self.head_dim**-0.5)
+                output = merge_donor_attention(query, native, donor_kv, donor_weight)
             else:
-                raise ValueError("LingBot donor attention requires native KV")
-            output = attention_with_donor(query, visible_key, visible_value, donor_kv, donor_weight)
+                if worldkv_layer is not None:
+                    memory, layer = worldkv_layer
+                    visible_key, visible_value = memory.assemble(layer, query, key, value)
+                elif isinstance(cache, ARDiffusionPagedLayerInputs):
+                    visible_key, visible_value = gather_paged_video_kv(cache, key, value)
+                elif cache is not None:
+                    visible_key, visible_value = self._update_cache(
+                        cache, key, value, current_start, sink_tokens=sink_tokens, update_cache=False
+                    )
+                else:
+                    raise ValueError("LingBot donor attention requires native KV")
+                output = attention_with_donor(query, visible_key, visible_value, donor_kv, donor_weight)
         elif worldkv_layer is not None:
             memory, layer = worldkv_layer
             visible_key, visible_value = memory.assemble(layer, query, key, value)

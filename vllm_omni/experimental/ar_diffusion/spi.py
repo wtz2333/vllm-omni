@@ -9,6 +9,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Literal, Protocol, runtime_checkable
 
 import torch
+from vllm.triton_utils import HAS_TRITON, tl, triton
 
 from vllm_omni.experimental.ar_diffusion.streaming_decode import StreamingDecodeState
 
@@ -30,7 +31,7 @@ class ShardingMetadata:
             raise ValueError(f"AR-Diffusion sharding mismatch: expected {self}, got {other}")
 
 
-def _fused_sdpa_with_lse(
+def _aten_sdpa_with_lse(
     query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, scale: float
 ) -> tuple[torch.Tensor, torch.Tensor]:
     q, k, v = (tensor.transpose(1, 2).contiguous() for tensor in (query, key, value))
@@ -47,6 +48,47 @@ def _fused_sdpa_with_lse(
     return torch.ops.aten._scaled_dot_product_efficient_attention(
         q, k, v, attn_bias=None, compute_log_sumexp=True, dropout_p=0.0, is_causal=False, scale=scale
     )[:2]
+
+
+def supports_flash_lse(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> bool:
+    """Check the shared FlashAttention requirements for dense KV and paged pools."""
+    head_size = query.shape[-1]
+    if not (
+        query.is_cuda
+        and torch.version.hip is None
+        and query.dtype in (torch.float16, torch.bfloat16)
+        and query.dtype == key.dtype == value.dtype
+        and head_size == key.shape[-1] == value.shape[-1]
+        and head_size <= 256
+        and head_size % 8 == 0
+    ):
+        return False
+    from vllm_omni.diffusion.attention.backends.utils.fa import _vllm_flash_attn_varlen
+
+    return _vllm_flash_attn_varlen() is not None
+
+
+def _fused_sdpa_with_lse(
+    query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, scale: float
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if supports_flash_lse(query, key, value):
+        from vllm_omni.diffusion.attention.backends.utils import fa
+        from vllm_omni.experimental.ar_diffusion.kv_cache.paged_attention import _resolve_fa_version
+
+        # Flatten only B and S. vLLM accepts strided Q/K/V with unit innermost stride.
+        version = _resolve_fa_version(query.shape[-1])
+        try:
+            output, lse = fa.vllm_flash_attn_dense_with_lse(query, key, value, softmax_scale=scale, fa_version=version)
+        except torch.OutOfMemoryError:
+            raise
+        except (NotImplementedError, RuntimeError):
+            # The selected FlashAttention kernel can reject this device or shape.
+            pass
+        else:
+            return output, lse.float()
+
+    output, lse = _aten_sdpa_with_lse(query, key, value, scale)
+    return output.transpose(1, 2), lse[:, :, : query.shape[1]].float()
 
 
 def sdpa_with_lse(
@@ -79,7 +121,6 @@ def sdpa_with_lse(
         and value.numel()
     ):
         output, lse = _fused_sdpa_with_lse(query, key.to(query.dtype), value.to(query.dtype), scale)
-        output, lse = output.transpose(1, 2), lse[:, :, :query_len].float()
     else:
         output = query.new_empty((batch, query_len, heads, value.shape[-1]))
         lse = query.new_empty((batch, heads, query_len), dtype=torch.float32)
@@ -136,6 +177,54 @@ def merge_lse_components(components: Sequence[tuple[torch.Tensor, torch.Tensor, 
     return merged.to(reference.dtype)
 
 
+if HAS_TRITON:
+
+    @triton.jit
+    def _merge_row_offsets(row, seq_len, heads, output_stride, lse_stride):
+        # Output is [B, S, H, D], while LSE is [B, H, S].
+        b = row // (seq_len * heads)
+        s = (row // heads) % seq_len
+        h = row % heads
+        output_offset = b * output_stride[0] + s * output_stride[1] + h * output_stride[2]
+        lse_offset = b * lse_stride[0] + h * lse_stride[1] + s * lse_stride[2]
+        return output_offset, lse_offset
+
+    @triton.jit
+    def _merge_lse_kernel(
+        native,
+        native_lse,
+        donor,
+        donor_lse,
+        out,
+        log_beta,
+        native_stride,
+        native_lse_stride,
+        donor_stride,
+        donor_lse_stride,
+        seq_len,
+        heads: tl.constexpr,
+        dim: tl.constexpr,
+        block_d: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        n_offset, ln_offset = _merge_row_offsets(row, seq_len, heads, native_stride, native_lse_stride)
+        d_offset, ld_offset = _merge_row_offsets(row, seq_len, heads, donor_stride, donor_lse_stride)
+        ln_n = tl.load(native_lse + ln_offset).to(tl.float32)
+        ln_d = tl.load(donor_lse + ld_offset).to(tl.float32) + log_beta
+        maximum = tl.maximum(ln_n, ln_d)
+        maximum = tl.where(maximum == -float("inf"), 0.0, maximum)
+        en = tl.exp(ln_n - maximum)
+        ed = tl.exp(ln_d - maximum)
+        total = en + ed
+        inv = 1.0 / tl.where(total == 0.0, 1.0, total)
+
+        d = tl.arange(0, block_d)
+        n = tl.load(native + n_offset + d * native_stride[3], d < dim, other=0)
+        v = tl.load(donor + d_offset + d * donor_stride[3], d < dim, other=0)
+        merged = (en * inv) * n.to(tl.float32) + (ed * inv) * v.to(tl.float32)
+        tl.store(out + row * dim + d, merged, d < dim)
+
+
 def merge_lse_attention(
     o_native: torch.Tensor,
     lse_native: torch.Tensor,
@@ -146,6 +235,46 @@ def merge_lse_attention(
     """Merge disjoint attention contexts with a positive multiplier on donor softmax mass."""
     if beta == 0.0:
         return o_native
+    if (
+        HAS_TRITON
+        and o_native.is_cuda
+        and torch.version.hip is None
+        and o_native.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and o_native.dtype == o_donor.dtype
+        and o_native.device == o_donor.device == lse_native.device == lse_donor.device
+        and o_native.ndim in (3, 4)
+        and o_native.numel()
+        and o_native.shape == o_donor.shape
+        and lse_native.dtype == lse_donor.dtype == torch.float32
+        and lse_native.shape == lse_donor.shape
+    ):
+        seq_len, heads, dim = o_native.shape[-3:]
+        unbatched = o_native.ndim == 3
+        lse_shape = (seq_len, heads) if unbatched else (o_native.shape[0], heads, seq_len)
+        if lse_native.shape == lse_shape:
+            log_beta = math.log(validate_attention_weight(beta))
+            if unbatched:
+                o_native, o_donor = o_native.unsqueeze(0), o_donor.unsqueeze(0)
+                lse_native, lse_donor = lse_native.T.unsqueeze(0), lse_donor.T.unsqueeze(0)
+            out = torch.empty_like(o_native, memory_format=torch.contiguous_format)
+            _merge_lse_kernel[(out.numel() // dim,)](
+                o_native,
+                lse_native,
+                o_donor,
+                lse_donor,
+                out,
+                log_beta,
+                o_native.stride(),
+                lse_native.stride(),
+                o_donor.stride(),
+                lse_donor.stride(),
+                seq_len,
+                heads,
+                dim,
+                triton.next_power_of_2(dim),
+                num_warps=1,
+            )
+            return out[0] if unbatched else out
     return merge_lse_components(((o_native, lse_native, 1.0), (o_donor, lse_donor, beta)))
 
 
@@ -157,10 +286,21 @@ def attention_with_donor(
     beta: float,
     softmax_scale: float | None = None,
 ) -> torch.Tensor:
+    native = sdpa_with_lse(query, key.to(query.dtype), value.to(query.dtype), softmax_scale)
+    return merge_donor_attention(query, native, donor, beta, softmax_scale)
+
+
+def merge_donor_attention(
+    query: torch.Tensor,
+    native: tuple[torch.Tensor, torch.Tensor],
+    donor: tuple[torch.Tensor, torch.Tensor],
+    beta: float,
+    softmax_scale: float | None = None,
+) -> torch.Tensor:
+    """Combine the native (output, LSE) pair with attention over the donor snapshot."""
     donor_key, donor_value = (tensor.to(query) for tensor in donor)
-    native_output, native_lse = sdpa_with_lse(query, key.to(query.dtype), value.to(query.dtype), softmax_scale)
     donor_output, donor_lse = sdpa_with_lse(query, donor_key, donor_value, softmax_scale)
-    return merge_lse_attention(native_output, native_lse, donor_output, donor_lse, beta)
+    return merge_lse_attention(*native, donor_output, donor_lse, beta)
 
 
 @dataclass(frozen=True)

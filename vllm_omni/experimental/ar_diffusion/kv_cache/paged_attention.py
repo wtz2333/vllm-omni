@@ -676,10 +676,12 @@ def _reference_paged_attention(
     softmax_scale: float,
     *,
     causal: bool,
-) -> torch.Tensor:
+    return_softmax_lse: bool,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
     if causal:
         raise NotImplementedError("AR-Diffusion paged self-attention uses causal=False")
     outs: list[torch.Tensor] = []
+    lses: list[torch.Tensor] = []
     block_size = key_cache.shape[1]
     for i in range(seq_lens.shape[0]):
         q_start = int(query_start_loc[i].item())
@@ -693,9 +695,11 @@ def _reference_paged_attention(
         k = key_cache[physical_blocks, offsets]
         v = value_cache[physical_blocks, offsets]
         scores = torch.einsum("qhd,khd->hqk", q.float(), k.float()) * float(softmax_scale)
+        if return_softmax_lse:
+            lses.append(scores.logsumexp(dim=-1))
         probs = torch.softmax(scores, dim=-1).to(v.dtype)
         outs.append(torch.einsum("hqk,khd->qhd", probs, v))
-    return torch.cat(outs, dim=0)
+    return torch.cat(outs, dim=0), torch.cat(lses, dim=1) if return_softmax_lse else None
 
 
 _FA_VERSION_BY_HEAD_SIZE: dict[int, int] = {}
@@ -726,6 +730,8 @@ def _resolve_fa_version(head_size: int) -> int:
             from vllm.v1.attention.backends.fa_utils import get_flash_attn_version
 
             version = int(get_flash_attn_version(requires_alibi=False, head_size=head_size) or 2)
+        except torch.OutOfMemoryError:
+            raise
         except Exception:
             version = 2
         _FA_VERSION_BY_HEAD_SIZE[head_size] = version
@@ -796,11 +802,13 @@ def ar_diffusion_paged_attention(
     current_tokens: int = 0,
     stage_first_block: int = 0,
     npu_lengths: tuple[int, int] | None = None,
-) -> torch.Tensor:
+    return_softmax_lse: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Run non-causal paged attention over a vLLM block table.
 
     ``query`` may be ``(B, L, H, D)`` or already flattened as ``(T, H, D)``.
     ``key_cache`` / ``value_cache`` are ``(num_blocks, block_size, H, D)``.
+    Optional float32 logsumexp follows sdpa_with_lse: (B, H, L) or (T, H).
     """
     batched = query.dim() == 4
     if batched:
@@ -810,6 +818,8 @@ def ar_diffusion_paged_attention(
         query_flat = query
 
     if query_flat.device.type == "npu":
+        if return_softmax_lse:
+            raise NotImplementedError("NPU paged attention does not expose softmax LSE")
         # NPU: gather the visible blocks on device, then run the fused
         # npu_fusion_attention kernel over the packed (contiguous) window.
         # Mirrors the ROCm gather path; the reference implementation below is
@@ -861,7 +871,7 @@ def ar_diffusion_paged_attention(
         return out
 
     if not query_flat.is_cuda:
-        out = _reference_paged_attention(
+        out, lse = _reference_paged_attention(
             query_flat,
             key_cache,
             value_cache,
@@ -870,8 +880,11 @@ def ar_diffusion_paged_attention(
             seq_lens,
             softmax_scale,
             causal=causal,
+            return_softmax_lse=return_softmax_lse,
         )
     elif torch.version.hip is not None:
+        if return_softmax_lse:
+            raise NotImplementedError("ROCm paged attention does not expose softmax LSE")
         # vllm.vllm_flash_attn contains CUDA-only extensions. ROCm's AITER and
         # upstream flash-attn expose the standard cu_seqlens_k API instead of
         # vLLM's seqused_k/fa_version API. The ROCm flash-attn paged kernel also
@@ -973,7 +986,7 @@ def ar_diffusion_paged_attention(
         # (no host sync). Rows past kv_len (the tail-padding block) are never
         # read, exactly like the ROCm gather path above.
         cu_seqlens_k = torch.cat((seq_lens.new_zeros(1), seq_lens.to(torch.int32)))
-        flash_attn_varlen_func(
+        result = flash_attn_varlen_func(
             q=query_flat,
             k=k_flat,
             v=v_flat,
@@ -985,14 +998,17 @@ def ar_diffusion_paged_attention(
             softmax_scale=float(softmax_scale),
             causal=causal,
             fa_version=fa_version,
+            return_softmax_lse=return_softmax_lse,
         )
+        if return_softmax_lse:
+            out, lse = result
     else:
         from vllm.vllm_flash_attn import flash_attn_varlen_func as paged_flash_attn_varlen_func
 
         fa_version = _resolve_fa_version(query_flat.shape[-1])
 
         out = torch.empty_like(query_flat)
-        paged_flash_attn_varlen_func(
+        result = paged_flash_attn_varlen_func(
             q=query_flat,
             k=key_cache,
             v=value_cache,
@@ -1005,8 +1021,17 @@ def ar_diffusion_paged_attention(
             causal=causal,
             block_table=block_table,
             fa_version=fa_version,
+            return_softmax_lse=return_softmax_lse,
         )
+        if return_softmax_lse:
+            out, lse = result
 
+    if return_softmax_lse:
+        assert lse is not None
+        # Varlen FlashAttention returns natural-log masses in [heads, total_q].
+        if batched:
+            return out.reshape(query.shape), lse.unflatten(1, (batch, q_len)).transpose(0, 1).float()
+        return out, lse.transpose(0, 1).float()
     if batched:
         return out.reshape(query.shape)
     return out
@@ -1094,7 +1119,9 @@ def _paged_write_attn_impl(
     stage_first_block: int = 0,
     private_slots: torch.Tensor | None = None,
     npu_lengths: tuple[int, int] | None = None,
-) -> torch.Tensor:
+    *,
+    return_softmax_lse: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     _write_kv_slots(key_pool, video_slots, k_curr)
     _write_kv_slots(value_pool, video_slots, v_curr)
     if k_act is not None and v_act is not None and k_act.shape[0] > 0:
@@ -1123,7 +1150,46 @@ def _paged_write_attn_impl(
         current_tokens=int(k_curr.shape[0]),
         stage_first_block=stage_first_block,
         npu_lengths=npu_lengths,
+        return_softmax_lse=return_softmax_lse,
     )
+
+
+def paged_write_attn_with_lse(
+    inputs: ARDiffusionPagedLayerInputs,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    softmax_scale: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Eager donor probes share native slot writes and staging without changing the compiled op."""
+    if query.shape[0] != 1 or key.shape[0] != 1 or inputs.action_slots.numel():
+        raise ValueError("Eager donor attention requires singleton paged video K/V without action slots")
+    result = _paged_write_attn_impl(
+        query,
+        key[0],
+        value[0],
+        None,
+        None,
+        inputs.key_pool,
+        inputs.value_pool,
+        inputs.block_size,
+        inputs.video_slots,
+        inputs.action_slots,
+        inputs.block_table,
+        inputs.query_start_loc,
+        inputs.seq_lens,
+        inputs.max_query_len,
+        inputs.max_seq_len,
+        softmax_scale,
+        inputs.stage_key,
+        inputs.stage_value,
+        inputs.reuse_history,
+        inputs.stage_first_block,
+        inputs.private_slots,
+        return_softmax_lse=True,
+    )
+    assert isinstance(result, tuple)
+    return result
 
 
 # hasattr guard keeps registration idempotent across test re-imports that pop

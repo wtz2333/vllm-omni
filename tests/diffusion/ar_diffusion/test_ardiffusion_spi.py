@@ -116,7 +116,7 @@ def test_three_way_lse_merge_matches_weighted_attention_and_converges_to_native(
         (torch.bfloat16, 64, False, NotImplementedError("Flash kernel unavailable")),
     ],
 )
-def test_sdpa_with_lse_routes_cuda_low_precision_to_fused_aten(monkeypatch, dtype, head_size, batched, flash_error):
+def test_sdpa_with_lse_routes_rocm_low_precision_to_fused_aten(monkeypatch, dtype, head_size, batched, flash_error):
     batch = 2 if batched else 1
     query = torch.zeros(batch, 5, 3, head_size, dtype=dtype)
     key = torch.ones(batch, 7, 3, head_size, dtype=dtype)
@@ -126,6 +126,7 @@ def test_sdpa_with_lse_routes_cuda_low_precision_to_fused_aten(monkeypatch, dtyp
     flash = Mock(return_value=(expected.transpose(1, 2), lse, *[None] * 7), side_effect=flash_error)
     efficient = Mock(return_value=(expected.transpose(1, 2), F.pad(lse, (0, 27)), None, None))
     monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _: True))
+    monkeypatch.setattr(torch.version, "hip", "6.4")
     monkeypatch.setattr(torch.ops.aten, "_scaled_dot_product_flash_attention", flash)
     monkeypatch.setattr(torch.ops.aten, "_scaled_dot_product_efficient_attention", efficient)
 
