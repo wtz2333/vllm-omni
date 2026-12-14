@@ -654,6 +654,7 @@ def _sp_capture_worker(rank: int, rendezvous: str) -> None:
             for local, complete in zip(shard.layers, full.layers, strict=True):
                 for actual, expected in zip(local, complete, strict=True):
                     assert actual.shape == (1, FRAMES * TOKENS_PER_FRAME, 1, HEAD_SIZE)
+                    assert actual.is_contiguous() and actual.untyped_storage().nbytes() == actual.nbytes
                     torch.testing.assert_close(actual, expected[:, :, rank : rank + 1], atol=1e-6, rtol=1e-5)
             _assert_window_equal(kv.snapshot_window_kv("main"), before)
             for tensor, previous in zip((*kv.kv_cache._k_pools, *kv.kv_cache._v_pools), pools, strict=True):

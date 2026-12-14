@@ -228,6 +228,7 @@ class NoisyLayerContext:
             seq_lens=self.seq_lens,
             max_query_len=self.max_query_len,
             max_seq_len=self.max_seq_len,
+            visible_seq_len=self.seq_len,
         )
         return self._inputs
 

@@ -83,6 +83,8 @@ class ARDiffusionPagedLayerInputs(NamedTuple):
     # Opt-in NPU eager metadata, owned by this forward. CUDA/compiled callers
     # retain None so growing sequence lengths do not introduce Python guards.
     npu_lengths: tuple[int, int] | None = None
+    # Host copy of seq_lens[0] for eager gathers. The compiled op only consumes the tensor.
+    visible_seq_len: int | None = None
 
 
 @dataclass
@@ -592,6 +594,7 @@ class ARDiffusionPagedForwardContext:
             reuse_history=self.reuse_history,
             stage_first_block=int(self.stage_first_block),
             private_slots=self.private_slots,
+            visible_seq_len=self.kv_len,
         )
 
     def mark_committed(self) -> None:
@@ -1030,18 +1033,30 @@ def gather_paged_video_kv(
         if inputs.private_slots is not None:
             count = inputs.private_slots.numel()
             torch.index_select(pool[:-count], 0, inputs.private_slots, out=pool[-count:])
-    length = int(inputs.seq_lens[0])
+    length = inputs.visible_seq_len
+    if length is None:
+        length = int(inputs.seq_lens[0])
     size = inputs.block_size
+    blocks = (length + size - 1) // size
+    # index_select accepts the device table's int32 indices directly.
+    table = inputs.block_table[0, :blocks]
     key_pages = inputs.key_pool.unflatten(0, (-1, size))
     value_pages = inputs.value_pool.unflatten(0, (-1, size))
     if inputs.stage_key is not None and inputs.stage_key.numel() and inputs.stage_value is not None:
-        # A following native step may reuse the history staging for this chunk.
-        blocks = inputs.max_seq_len // size
-        table = inputs.block_table[0, :blocks].long()
-        staged_key, staged_value = inputs.stage_key[: inputs.max_seq_len], inputs.stage_value[: inputs.max_seq_len]
-        _stage_window(staged_key, staged_value, key_pages, value_pages, table, blocks, size, first_block=0)
+        # Only the native CUDA gather populates staging between donor probes.
+        reuse = inputs.reuse_history and key.is_cuda and torch.version.hip is None
+        staged_key, staged_value = inputs.stage_key[: blocks * size], inputs.stage_value[: blocks * size]
+        _stage_window(
+            staged_key,
+            staged_value,
+            key_pages,
+            value_pages,
+            table,
+            blocks,
+            size,
+            first_block=inputs.stage_first_block if reuse else 0,
+        )
         return staged_key[None, :length], staged_value[None, :length]
-    table = inputs.block_table[0, : -(-length // size)].long()
     return (
         key_pages.index_select(0, table).flatten(0, 1)[None, :length],
         value_pages.index_select(0, table).flatten(0, 1)[None, :length],

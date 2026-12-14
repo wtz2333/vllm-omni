@@ -169,16 +169,36 @@ class LingBotDMDBlockRunner:
             update_cache=False,
             kv_capture=captured,
         )
+
+        def snapshot_tensor(tensor: torch.Tensor) -> torch.Tensor:
+            # Capture already detached these tensors. Keep compact eager outputs,
+            # but never retain a fused QKV allocation or a replayable graph buffer.
+            if self.enforce_eager and tensor.is_contiguous() and tensor.untyped_storage().nbytes() == tensor.nbytes:
+                return tensor.to(device=target_device)
+            return copy_tensor(tensor, target_device)
+
+        # Release each fused projection as soon as its compact pair is ready.
+        for index, (key, value) in enumerate(captured):
+            captured[index] = (snapshot_tensor(key), snapshot_tensor(value))
         _, patch_height, patch_width = self.transformer.config.patch_size
         return BlockKVSnapshot(
-            layers=tuple(
-                (copy_tensor(key, target_device), copy_tensor(value, target_device)) for key, value in captured
-            ),
+            layers=tuple(captured),
             start_frame=target_start_frame,
             num_frames=latents.shape[2],
             tokens_per_frame=(latents.shape[3] // patch_height) * (latents.shape[4] // patch_width),
             sharding=self.transformer.ar_diffusion_sharding(),
             dtype=captured[0][0].dtype,
+        )
+
+    def rebase_kv_snapshot(
+        self,
+        snapshot: BlockKVSnapshot,
+        *,
+        target_start_frame: int,
+        target_device: torch.device | str | None = None,
+    ) -> BlockKVSnapshot:
+        return self.transformer.rebase_kv_snapshot(
+            snapshot, target_start_frame=target_start_frame, target_device=target_device
         )
 
     def probe_step(

@@ -1564,6 +1564,18 @@ class LingBotWorldCausalDMDPipeline(
             target_device=target_device,
         )
 
+    def rebase_kv_snapshot(
+        self,
+        snapshot: BlockKVSnapshot,
+        *,
+        target_start_frame: int,
+        target_device: torch.device | str | None = None,
+    ) -> BlockKVSnapshot:
+        """Shift a donor captured by compile_kv_snapshot without running the transformer again."""
+        return self._dmd_blocks.rebase_kv_snapshot(
+            snapshot, target_start_frame=target_start_frame, target_device=target_device
+        )
+
     def _checkpoint_sharding(self) -> ShardingMetadata:
         sharding = self.transformer.ar_diffusion_sharding()
         axis = getattr(self, "_vae_shard_split_dim", None)

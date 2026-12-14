@@ -7,7 +7,7 @@ from __future__ import annotations
 import math
 from collections.abc import Iterable, Sequence
 from contextlib import AbstractContextManager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
@@ -846,17 +846,19 @@ def _sinusoidal_embedding(dim: int, timestep: torch.Tensor) -> torch.Tensor:
     return torch.cat((phase.cos(), phase.sin()), dim=1)
 
 
-def _rope_axis(max_seq_len: int, dim: int, *, start: int = 0) -> tuple[torch.Tensor, torch.Tensor]:
+def _rope_axis(
+    max_seq_len: int, dim: int, *, start: int = 0, device: torch.device | str | None = None
+) -> tuple[torch.Tensor, torch.Tensor]:
     if dim == 0:
-        empty = torch.empty(max_seq_len, 0, dtype=torch.float32)
+        empty = torch.empty(max_seq_len, 0, dtype=torch.float32, device=device)
         return empty, empty.clone()
     if dim % 2:
         raise ValueError(f"RoPE axis dimension must be even, got {dim}.")
     frequencies = 1.0 / torch.pow(
         10000,
-        torch.arange(0, dim, 2, dtype=torch.float64) / dim,
+        torch.arange(0, dim, 2, dtype=torch.float64, device=device) / dim,
     )
-    phase = torch.outer(torch.arange(start, start + max_seq_len, dtype=torch.float64), frequencies)
+    phase = torch.outer(torch.arange(start, start + max_seq_len, dtype=torch.float64, device=device), frequencies)
     return phase.cos().float(), phase.sin().float()
 
 
@@ -1214,6 +1216,12 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
             sine.reshape(frames * height * width, -1).to(device=device, dtype=dtype),
         )
 
+    def _validate_start_frame(self, start_frame: int) -> None:
+        if not isinstance(start_frame, int) or isinstance(start_frame, bool) or start_frame < 0:
+            raise ValueError("start_frame must be a non-negative integer latent-frame offset.")
+        if start_frame % self.config.patch_size[0]:
+            raise ValueError("start_frame must align to the temporal patch size.")
+
     def _validate_inputs(
         self,
         hidden_states: torch.Tensor,
@@ -1227,8 +1235,7 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
             raise ValueError("hidden_states must be rank 5 [batch, channels, frames, height, width].")
         if hidden_states.shape[1] != self.config.in_channels:
             raise ValueError(f"hidden_states must have {self.config.in_channels} channels.")
-        if not isinstance(start_frame, int) or isinstance(start_frame, bool) or start_frame < 0:
-            raise ValueError("start_frame must be a non-negative integer latent-frame offset.")
+        self._validate_start_frame(start_frame)
         patch_frames, patch_height, patch_width = self.config.patch_size
         batch_size, _, frames, height, width = hidden_states.shape
         if frames % patch_frames or height % patch_height or width % patch_width:
@@ -1239,8 +1246,6 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
                 f"Each LingBot forward must contain exactly {self.config.num_frames_per_block} post-patch frames, "
                 f"got {post_patch_frames}."
             )
-        if start_frame % patch_frames:
-            raise ValueError("start_frame must align to the temporal patch size.")
         if encoder_hidden_states.ndim != 3:
             raise ValueError("encoder_hidden_states must be rank 3 [batch, tokens, text_dim].")
         if encoder_hidden_states.shape[0] != batch_size or encoder_hidden_states.shape[2] != self.config.text_dim:
@@ -1326,6 +1331,42 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
             tp_rank=get_tensor_model_parallel_rank(),
         )
 
+    def _validate_donor_kv(self, snapshot: BlockKVSnapshot) -> None:
+        self.ar_diffusion_sharding().validate_compatible(snapshot.sharding)
+        if len(snapshot.layers) != len(self.blocks):
+            raise ValueError("LingBot donor K/V snapshot layer count does not match the transformer")
+
+    @torch.no_grad()
+    def rebase_kv_snapshot(
+        self,
+        snapshot: BlockKVSnapshot,
+        *,
+        target_start_frame: int,
+        target_device: torch.device | str | None = None,
+    ) -> BlockKVSnapshot:
+        """Shift an isolated donor block. Same-device values are shared and must stay read-only."""
+        self._validate_start_frame(target_start_frame)
+        self._validate_start_frame(snapshot.start_frame)
+        self._validate_donor_kv(snapshot)
+        delta = (target_start_frame - snapshot.start_frame) // self.config.patch_size[0]
+        pairs: Iterable[tuple[torch.Tensor, torch.Tensor]] = snapshot.layers
+        if target_device is not None:
+            pairs = ((k.to(target_device), v.to(target_device)) for k, v in snapshot.layers)
+        if delta == 0:
+            return snapshot if target_device is None else replace(snapshot, layers=tuple(pairs))
+
+        from vllm_omni.diffusion.models.lingbot_world.kv_rebase import rebase_key
+
+        # In block-only attention a common shift cancels in QK^T. Every local
+        # head therefore needs just the same signed rotation on its temporal pairs.
+        temporal_dim = self._rope_temporal_cosine.shape[1] * 2
+        device = target_device if target_device is not None else snapshot.layers[0][0].device
+        cos, sin = _rope_axis(1, temporal_dim, start=delta, device=device)
+        rotary = self.blocks[0].self_attn.rotary_embedding
+        with torch.accelerator.device_index(cos.device.index):
+            layers = tuple((rebase_key(key, cos, sin, rotary), value) for key, value in pairs)
+        return replace(snapshot, layers=layers, start_frame=target_start_frame)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -1348,9 +1389,7 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
             donor_kv = None
             camera_modulation_cache = None
         elif donor_kv is not None and donor_weight is not None and donor_weight != 0.0:
-            self.ar_diffusion_sharding().validate_compatible(donor_kv.sharding)
-            if len(donor_kv.layers) != len(self.blocks):
-                raise ValueError("LingBot donor K/V snapshot layer count does not match the transformer")
+            self._validate_donor_kv(donor_kv)
         else:
             donor_kv = None
         if cache is None:
@@ -1426,12 +1465,17 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
         if prepared is not None and prepared[0] != signature:
             raise ValueError("CameraModulationCache must be recreated for each AR block and model")
         if prepared is None:
+            # Match the fused kernel's FP32 products during CPU donor capture.
+            # Otherwise native RoPE rounds each product before the add/subtract.
+            rope_dtype = (
+                torch.float32 if kv_capture is not None and hidden_states.device.type == "cpu" else hidden_states.dtype
+            )
             rotary_emb = self._rotary_embedding(
                 frames=patched_frames,
                 height=patched_height,
                 width=patched_width,
                 start_frame=patched_start_frame,
-                dtype=hidden_states.dtype,
+                dtype=rope_dtype,
                 device=hidden_states.device,
             )
             camera_hidden_states = self.patch_embedding_wancamctrl(camera_hidden_states)

@@ -245,6 +245,22 @@ For LingBot World v2:
 - `lingbot_world/pipeline.py` constructs conditioning, owns small non-KV session state, and
   produces one block plus the standard metadata envelope.
 
+### LingBot donor snapshots
+
+`compile_kv_snapshot` captures one isolated block without session history.
+For unchanged latents and conditioning, `rebase_kv_snapshot` can reuse that
+snapshot at a different patch-aligned latent frame on the same rank layout.
+In exact arithmetic, the common temporal rotation cancels in each
+within-block attention score. Independent low-precision forwards round Q
+and K before attention, so later layers can differ even in their values.
+Only the temporal pairs of each post-RoPE key need the signed position shift.
+Same-device values are shared read-only. Rebase from the original snapshot
+for each target to avoid accumulating rounding error.
+
+Eager donor attention gathers the visible video pages using the forward's
+host-side `visible_seq_len`. This length includes the current block and
+excludes padding. Layer inputs without a host length use `seq_lens[0]`.
+
 ## Ulysses sequence parallelism
 
 LingBot supports pure Ulysses sequence parallelism for both direct and
