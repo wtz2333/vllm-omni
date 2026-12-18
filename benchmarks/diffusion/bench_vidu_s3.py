@@ -4,11 +4,14 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import hashlib
+import io
 import json
 import math
 import statistics
 import time
+from bisect import bisect_left
 from collections.abc import Callable
 from contextlib import closing
 from dataclasses import asdict, dataclass
@@ -18,10 +21,38 @@ from urllib.parse import urlsplit
 import av
 import soundfile as sf
 
-from vllm_omni.benchmarks.realtime_video.client import git_revision
-from vllm_omni.benchmarks.realtime_video.workload import percentile
-
 FPS = 24
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Measure Vidu S3 Avatar and Editing performance.")
+    parser.add_argument("--mode", choices=("offline", "stream", "burst", "paced"), default="offline")
+    parser.add_argument("--model", default="GensPI/Vidu-S3", help="Checkpoint path or served model name.")
+    parser.add_argument(
+        "--variant", choices=("avatar-mini", "avatar-pro", "editing-mini", "editing-pro"), required=True
+    )
+    parser.add_argument("--prompt", required=True)
+    parser.add_argument("--image", type=Path, help="Avatar portrait.")
+    parser.add_argument("--audio", type=Path, help="Avatar driving audio.")
+    parser.add_argument("--video", type=Path, help="Editing source clip.")
+    parser.add_argument("--reference", type=Path, action="append", help="Editing reference (repeat for two).")
+    parser.add_argument("--resolution", type=int, choices=(384, 512), default=512, help="Backbone area preset.")
+    parser.add_argument("--frames", type=int, default=121)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--num-gpus", type=int, choices=(1, 2, 4), help="Defaults to one for Mini and four for Pro.")
+    parser.add_argument("--num-warmups", type=int, default=2)
+    parser.add_argument("--num-requests", type=int, default=5)
+    parser.add_argument("--output-dir", type=Path, required=True, help="New directory for JSON and generated videos.")
+    parser.add_argument("--dry-run", action="store_true", help="Validate inputs and print the plan without inference.")
+    parser.add_argument("--label", help="Record hardware, weight revision and deployment settings.")
+
+    offline = parser.add_argument_group("Offline generation")
+    offline.add_argument("--profile", choices=("default", "reference", "fa", "tuned", "refiner", "full"))
+    offline.add_argument("--cache", choices=("off", "on", "default"), help="Cross-request conditioning cache.")
+    stream = parser.add_argument_group("Streaming client")
+    stream.add_argument("--base-url", help="HTTP(S) or WS(S) server origin, including port.")
+    stream.add_argument("--timeout", type=float, default=600, help="Per-session deadline in seconds.")
+    return parser.parse_args(argv)
 
 
 @dataclass(frozen=True)
@@ -189,6 +220,8 @@ def validate_video(path: Path, job: Workload) -> None:
 
 
 def summarize(job: Workload, measured: list[dict]) -> dict:
+    from vllm_omni.benchmarks.realtime_video.workload import percentile
+
     times = [s["e2e_s"] for s in measured]
     duration = statistics.median(times)
     result = {
@@ -251,7 +284,146 @@ def run_offline(job: Workload, args: argparse.Namespace, options: dict) -> dict:
     return {"constructor_s": startup, **summary}
 
 
+def _prepare_input(job: Workload, mode: str) -> tuple[str, list[bytes]]:
+    from vllm_omni.benchmarks.realtime_video.client import resolve_image_reference
+
+    extra: dict = {"backbone_resolution": str(job.resolution)}
+    init: dict = {
+        "type": "session.start",
+        "model": job.model,
+        "prompt": job.prompt,
+        "width": job.width,
+        "height": job.height,
+        "num_frames": job.frames,
+        "seed": job.seed,
+        "fps": FPS,
+        "extra_params": extra,
+    }
+    packets = []
+    if mode == "stream":
+        extra.update(job.media)
+    else:
+        init["image_reference"] = {"image_url": resolve_image_reference(job.media["image_path"])}
+        extra["live_pcm"] = True
+        with sf.SoundFile(job.media["audio_path"]) as audio:
+            for _ in job.frames_per_chunk:
+                samples = audio.read(24000, dtype="int16")
+                if len(samples) != 24000:
+                    raise ValueError("Incomplete half-second audio packet")
+                packets.append(samples.astype("<i2", copy=False).tobytes())
+    return json.dumps(init), packets
+
+
+def _playback(data: bytearray, ends: list[int], arrivals: list[float], frames: int) -> dict:
+    with av.open(io.BytesIO(data)) as container:
+        packets = [p.pos + p.size for p in container.demux(video=0) if p.size]
+    if len(packets) != frames:
+        raise ValueError("Expected one H.264 packet per frame")
+    ready = [arrivals[bisect_left(ends, offset)] for offset in packets]
+    with av.open(io.BytesIO(data[: ends[bisect_left(ends, packets[0])]])) as prefix:
+        if next(prefix.decode(video=0), None) is None:
+            raise ValueError("First video fragment was not decodable")
+    earliest = max(t - i / FPS for i, t in enumerate(ready))
+    return {"ttfc_ms": 1000 * ready[0], "stall_ms": 1000 * max(0, earliest - ready[0] - 0.5)}
+
+
+async def _session(url: str, job: Workload, mode: str, header: str, packets: list[bytes]) -> tuple[bytearray, dict]:
+    from websockets.asyncio.client import connect
+
+    expected = job.frames_per_chunk
+    data = bytearray()
+    ends: list[int] = []
+    arrivals: list[float] = []
+    times: list[float] = []
+    sent: list[float] = []
+    async with connect(url, compression=None, max_size=None) as ws:
+
+        async def send_audio() -> None:
+            for i, packet in enumerate(packets):
+                if mode == "paced":
+                    await asyncio.sleep(max(0, start + 0.5 * (i + 1) - time.perf_counter()))
+                await ws.send(packet)
+                sent.append(time.perf_counter() - start)
+
+        async def receive() -> None:
+            async for message in ws:
+                if not isinstance(message, str):
+                    raise ValueError("Received binary data without metadata")
+                info = json.loads(message)
+                if info["type"] == "error":
+                    raise RuntimeError(info)
+                if info["type"] == "session.done":
+                    if info.get("stopped") or len(times) != len(expected):
+                        raise ValueError("Incomplete video session")
+                    return
+                if info["type"] != "video.chunk_metadata":
+                    continue
+                payload = await ws.recv()
+                now = time.perf_counter() - start
+                if not isinstance(payload, bytes) or len(payload) != info["byte_length"]:
+                    raise ValueError("Invalid video payload")
+                data.extend(payload)
+                ends.append(len(data))
+                arrivals.append(now)
+                if info["kind"] == "media":
+                    i = len(times)
+                    if i >= len(expected) or info["generation_chunk_index"] != i or info["num_frames"] != expected[i]:
+                        raise ValueError(f"Unexpected window at index {i}")
+                    times.append(now)
+            raise RuntimeError("Missing session.done")
+
+        start = time.perf_counter()
+        await ws.send(header)
+        sender = asyncio.create_task(send_audio())
+        receiver = asyncio.create_task(receive())
+        try:
+            await asyncio.gather(sender, receiver)
+            end = time.perf_counter() - start
+        finally:
+            sender.cancel()
+            receiver.cancel()
+            await asyncio.gather(sender, receiver, return_exceptions=True)
+
+    if any(a >= b for a, b in zip(times, times[1:])):
+        raise ValueError("Non-increasing video arrivals")
+    metrics: dict = {
+        "e2e_s": end,
+        "chunk_s": times,
+        "frames_per_chunk": expected,
+        "audio_sent_s": sent,
+        "interval_ms": [1000 * (b - a) for a, b in zip(times, times[1:])],
+        "steady_fps": sum(expected[1:]) / (times[-1] - times[0]),
+        **_playback(data, ends, arrivals, job.frames),
+    }
+    if mode == "paced":
+        lag = [(t - s) * 1000 for t, s in zip(times, sent, strict=True)]
+        metrics.update(lag_ms=lag, tail_lag_ms=lag[-1])
+        metrics["send_error_ms"] = max(abs(1000 * t - 500 * (i + 1)) for i, t in enumerate(sent))
+        if len(lag) >= 8:
+            metrics["lag_growth_ms"] = statistics.median(lag[-3:]) - statistics.median(lag[2:5])
+    return data, metrics
+
+
+def streaming_request(job: Workload, base_url: str, mode: str, timeout: float) -> Callable[[Path], dict]:
+    from vllm_omni.benchmarks.realtime_video.client import realtime_video_url
+
+    url = realtime_video_url(base_url)
+    header, packets = _prepare_input(job, mode)
+
+    async def one() -> tuple[bytearray, dict]:
+        return await asyncio.wait_for(_session(url, job, mode, header, packets), timeout)
+
+    def generate(path: Path) -> dict:
+        data, metrics = asyncio.run(one())
+        path.write_bytes(data)
+        return metrics
+
+    return generate
+
+
 def run(args: argparse.Namespace) -> None:
+    from vllm_omni.benchmarks.realtime_video.client import git_revision
+
     job, hashes = prepare(args)
     offline = args.mode == "offline"
     profile = args.profile or "default"
@@ -280,9 +452,11 @@ def run(args: argparse.Namespace) -> None:
     if offline:
         result = run_offline(job, args, options)
     else:
-        from .stream import streaming_request
-
         result = measure(job, args, streaming_request(job, args.base_url, args.mode, args.timeout))
     report.update(complete=True, summary=result)
     manifest.write_text(json.dumps(report, indent=2, allow_nan=False))
     print(json.dumps(result, indent=2))
+
+
+if __name__ == "__main__":
+    run(parse_args())

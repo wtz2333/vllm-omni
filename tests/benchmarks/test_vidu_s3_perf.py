@@ -4,6 +4,8 @@
 import argparse
 import asyncio
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -12,9 +14,8 @@ import soundfile as sf
 from PIL import Image
 from websockets.asyncio.server import ServerConnection, serve
 
-from vllm_omni.benchmarks.vidu_s3_perf import runner
+from benchmarks.diffusion import bench_vidu_s3 as runner
 from vllm_omni.diffusion.utils.media_utils import FragmentedMP4Muxer
-from vllm_omni.entrypoints.cli.benchmark.main import OmniBenchmarkSubcommand
 from vllm_omni.outputs import OmniRequestOutput
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.benchmark]
@@ -26,13 +27,8 @@ def avatar(tmp_path: Path) -> argparse.Namespace:
     wave = tmp_path / "speech.wav"
     Image.new("RGB", (90, 160)).save(image)
     sf.write(wave, np.zeros(48000, np.int16), 48000)
-    parser = argparse.ArgumentParser()
-    OmniBenchmarkSubcommand().subparser_init(parser.add_subparsers())
-    return parser.parse_args(
+    return runner.parse_args(
         [
-            "bench",
-            "vidu-s3-perf",
-            "--omni",
             "--variant",
             "avatar-mini",
             "--prompt",
@@ -74,11 +70,18 @@ def _chunks(width: int, height: int, counts: list[int], audio: bool) -> list[byt
     return chunks
 
 
+def test_standalone_help():
+    help_text = subprocess.check_output([sys.executable, runner.__file__, "--help"], text=True)
+    assert "--variant" in help_text
+    assert "--profile" in help_text
+    assert "--base-url" in help_text
+
+
 def test_avatar_preview(avatar, capsys):
     avatar.profile = "tuned"
     avatar.num_gpus = 2
     avatar.dry_run = True
-    avatar.dispatch_function(avatar)
+    runner.run(avatar)
     plan = json.loads(capsys.readouterr().out)
     assert not avatar.output_dir.exists()
     assert plan["workload"]["width"] == 576

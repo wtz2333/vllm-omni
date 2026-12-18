@@ -54,6 +54,3 @@ vllm bench startup --omni --model Qwen/Qwen2.5-Omni-7B
 ```
 
 See [vllm bench startup](./bench/startup.md) for details.
-
-Use [vllm bench vidu-s3-perf](./bench/vidu_s3_perf.md) to measure Avatar
-and Editing completion time or streaming playback.

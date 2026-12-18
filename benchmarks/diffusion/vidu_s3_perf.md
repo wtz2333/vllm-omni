@@ -1,6 +1,7 @@
 # Vidu S3 performance benchmark
 
-Use `vllm bench vidu-s3-perf --omni` to measure one configuration at a time.
+Run `python benchmarks/diffusion/bench_vidu_s3.py` from the repository root
+to measure one configuration at a time.
 For a completed edit, start with end-to-end latency. For playback, start
 with time to the first decodable fragment and the arrival pattern of the
 following windows.
@@ -8,18 +9,18 @@ following windows.
 ## Offline generation
 
 Set `MODEL` to the checkpoint directory and `ASSETS` to the directory of
-[example inputs](gh-file:recipes/GensPI/Vidu-S3-H200.md). Run from an environment
-with vLLM-Omni installed. Add `--dry-run` to check the media, derived canvas
+[example inputs](../../recipes/GensPI/Vidu-S3-H200.md). Use an environment
+with this checkout of vLLM-Omni installed. Add `--dry-run` to check the media, derived canvas
 and model options without creating an engine or writing files.
 
 ```bash
-vllm bench vidu-s3-perf --omni --model "$MODEL" --variant avatar-mini \
+python benchmarks/diffusion/bench_vidu_s3.py --model "$MODEL" --variant avatar-mini \
   --image "$ASSETS/avatar_example_image.png" --audio "$ASSETS/avatar_example_audio.wav" \
   --prompt "The presenter speaks." --frames 121 --resolution 384 --seed 42 \
   --profile tuned --num-gpus 2 --num-warmups 2 --num-requests 5 \
   --output-dir results/avatar
 
-vllm bench vidu-s3-perf --omni --model "$MODEL" --variant editing-pro \
+python benchmarks/diffusion/bench_vidu_s3.py --model "$MODEL" --variant editing-pro \
   --video "$ASSETS/editing_example_source.mp4" --frames 121 --resolution 512 \
   --reference "$ASSETS/editing_example_subject.webp" \
   --reference "$ASSETS/editing_example_background.png" \
@@ -63,7 +64,7 @@ vllm serve "$MODEL" --omni --served-model-name vidu-s3-mini \
 In another terminal, set the same `ASSETS` and run the client.
 
 ```bash
-vllm bench vidu-s3-perf --omni --mode stream --base-url http://127.0.0.1:8091 \
+python benchmarks/diffusion/bench_vidu_s3.py --mode stream --base-url http://127.0.0.1:8091 \
   --model vidu-s3-mini --variant avatar-mini --resolution 384 --frames 121 \
   --prompt "The presenter speaks." --image "$ASSETS/avatar_example_image.png" \
   --audio "$ASSETS/avatar_example_audio.wav" --output-dir results/stream
@@ -83,7 +84,7 @@ Paced sends the first packet after 500 ms and follows the audio clock.
 ```bash
 ffmpeg -n -i "$ASSETS/avatar_example_audio.wav" -ac 1 -ar 48000 -c:a pcm_s16le speech.wav
 for mode in burst paced; do
-  vllm bench vidu-s3-perf --omni --mode "$mode" --base-url http://127.0.0.1:8091 \
+  python benchmarks/diffusion/bench_vidu_s3.py --mode "$mode" --base-url http://127.0.0.1:8091 \
     --model vidu-s3-mini --variant avatar-mini --resolution 384 --frames 121 \
     --prompt "The presenter speaks." --image "$ASSETS/avatar_example_image.png" \
     --audio speech.wav --output-dir "results/$mode"

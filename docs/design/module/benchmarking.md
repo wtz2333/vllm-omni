@@ -141,7 +141,7 @@ the matrix, scoring, placement and reproduction commands.
 
 ## Vidu S3 performance
 
-The [Vidu S3 benchmark](../../cli/bench/vidu_s3_perf.md) measures completed
+The [Vidu S3 benchmark](gh-file:benchmarks/diffusion/vidu_s3_perf.md) measures completed
 offline MP4s or a single streaming endpoint. Avatar starts with a portrait
 and 12 generated frames. Editing starts with one frame and then sends up
 to four per window. The client measures decodable media arrival separately
