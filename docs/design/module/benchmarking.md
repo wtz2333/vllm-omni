@@ -139,6 +139,15 @@ hardware-specific calibration; collect mode still checks measurement validity.
 The [scenario contract](../../contributing/ci/qwen3_omni_benchmark.md) defines
 the matrix, scoring, placement and reproduction commands.
 
+## Vidu S3 performance
+
+The [Vidu S3 benchmark](../../cli/bench/vidu_s3_perf.md) measures completed
+offline MP4s or a single streaming endpoint. Avatar starts with a portrait
+and 12 generated frames. Editing starts with one frame and then sends up
+to four per window. The client measures decodable media arrival separately
+from window delivery and audio input time. A failed warmup, missing window
+or invalid output leaves the manifest incomplete.
+
 ## LingBot performance and accuracy
 
 The packaged `realtime-video` backend uses the existing `vllm bench serve
