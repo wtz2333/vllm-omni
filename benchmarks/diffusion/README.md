@@ -9,6 +9,9 @@ The main entrypoint is:
 
 - `benchmarks/diffusion/diffusion_benchmark_serving.py`
 
+For Avatar and Editing, use the [Vidu S3 performance benchmark](vidu_s3_perf.md)
+to measure offline completion time or streaming delivery.
+
 ## 1. Quick Start
 
 1. Start the server:
