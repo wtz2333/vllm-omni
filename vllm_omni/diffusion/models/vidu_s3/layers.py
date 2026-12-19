@@ -14,20 +14,21 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from .kernels.gemm import expand_w4a8_weight, int8_weight_linear, w4a8_linear
-from .utils import ascend_fast_mode, is_gpu_tensor
+from .utils import is_gpu_tensor
 
 if TYPE_CHECKING:
     from .kernels.moe_gemm import ExpertRouting
 
 
-def move_adaln_to_device(device: torch.device, timestep_embed: nn.Module, blocks: Iterable[nn.Module]) -> None:
-    """Stage the modulation weights before computing their short timestep tables."""
-    timestep_embed.to(device, non_blocking=True)
-    for block in blocks:
-        for name in ("x_adamod", "a_adamod", "c_adamod", "adaln_modulation"):
-            modulation = getattr(block, name, None)
-            if modulation is not None:
-                modulation.to(device, non_blocking=True)
+def prepare_adaln_precompute(
+    device: torch.device, timestep_embed: nn.Module, blocks: Iterable[nn.Module]
+) -> torch.device:
+    """Return the device for AdaLN precomputation, staging weights when the backend requires it."""
+    if device.type == "npu":
+        from vllm_omni.platforms.npu.models import vidu_s3
+
+        return vidu_s3.prepare_adaln_precompute(device, timestep_embed, blocks)
+    return torch.device("cpu")
 
 
 def vidu_attention(query: Tensor, key: Tensor, value: Tensor) -> Tensor:
@@ -35,7 +36,7 @@ def vidu_attention(query: Tensor, key: Tensor, value: Tensor) -> Tensor:
     if query.device.type == "npu":
         from vllm_omni.platforms.npu.models import vidu_s3
 
-        return vidu_s3.fused_attention_bnsd(query, key, value, fast=ascend_fast_mode(query.device))
+        return vidu_s3.fused_attention_bnsd(query, key, value)
     return F.scaled_dot_product_attention(query, key, value)
 
 
@@ -144,14 +145,13 @@ class GatedMLP(nn.Module):
             and projected.device.type == "cuda"
         ):
             return self.linear_fc2(projected, swiglu=True)
-        if ascend_fast_mode(projected.device):
-            from vllm_omni.platforms.npu.models.vidu_s3 import fused_swiglu
+        if projected.device.type == "npu":
+            from vllm_omni.platforms.npu.models import vidu_s3
 
-            hidden = fused_swiglu(projected).to(x.dtype)
+            hidden = vidu_s3.fused_swiglu(projected).to(x.dtype)
         elif (
             isinstance(self.linear_fc2, Int8Linear)
             and self.linear_fc2.bias is None
-            and self.linear_fc2._native_weight_scale is None
             and self.linear_fc2._fp8_weight_t is None
             and is_gpu_tensor(projected)
         ):
@@ -275,25 +275,16 @@ class Int8Linear(nn.Module):
             return out if self.bias is None else out + self.bias
         if swiglu:
             raise ValueError("swiglu=True on Int8Linear requires enable_fp8_linear()")
-        from .kernels.gemm import int8_linear
+        if x.device.type == "npu":
+            from vllm_omni.platforms.npu.models import vidu_s3
 
-        if (
-            ascend_fast_mode(x.device)
-            and x.dtype in (torch.bfloat16, torch.float32)
-            and x.numel()
-            and self.group_size in (64, 128)
-            and self.weight.shape[0] % 32 == 0
-        ):
-            from vllm_omni.platforms.npu.models.vidu_s3 import native_int8_linear
-
-            if self._native_weight_scale is None:
-                # Keep the logical checkpoint shape while storing [K, N] contiguously.
-                self.weight = self.weight.T.contiguous().T
-                self._native_weight_scale = self.weight_scale.T.contiguous().bfloat16()
-            out = native_int8_linear(x, self.weight.T, self._native_weight_scale, self.group_size)
+            out = vidu_s3.int8_linear(self, x)
         else:
-            weight = self.weight if self._native_weight_scale is None else self.weight.contiguous()
-            out = int8_linear(x, weight, self.weight_scale, use_sm90=self._use_sm90_int8, autotune=self.autotune_int8)
+            from .kernels.gemm import int8_linear
+
+            out = int8_linear(
+                x, self.weight, self.weight_scale, use_sm90=self._use_sm90_int8, autotune=self.autotune_int8
+            )
         return out if self.bias is None else out + self.bias
 
 
