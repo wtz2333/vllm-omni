@@ -18,6 +18,7 @@ Contents
 
 from __future__ import annotations
 
+import gc
 import itertools
 import json
 import math
@@ -398,12 +399,21 @@ def build_avatar_audio(
     except RuntimeError as exc:
         if audio_vae.device.type != "npu" or not out_of_memory(exc):
             raise
-        logger.warning("Vidu S3 ran out of memory encoding DAC on %s, retrying on CPU", audio_vae.device)
+        target_device = audio_vae.device
         latents = None
     if latents is None:
         cpu = torch.device("cpu")
         audio_vae.to(cpu)
         audio_vae.device = cpu
+        gc.collect()
+        if torch.accelerator.is_available():
+            torch.accelerator.empty_cache()
+        logger.warning(
+            "Vidu S3 DAC encode failed with NPU OOM (phase=encode, target_device=%s, final_device=%s); "
+            "retrying from raw audio on CPU",
+            target_device,
+            audio_vae.device,
+        )
         latents = encode_dac()
 
     speech = wav2vec(torch.cat([head, body], dim=-1)).transpose(1, 2)
