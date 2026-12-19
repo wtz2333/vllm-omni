@@ -27,13 +27,12 @@ from .layers import (
     RMSNorm,
     TimestepEmbedding,
     ViduS3BackboneBlock,
-    move_adaln_to_device,
+    prepare_adaln_precompute,
     vidu_attention,
 )
 from .utils import (
     ViduS3AvatarBackboneRequest,
     ViduS3EditingBackboneRequest,
-    ascend_fast_mode,
     gather_heads,
     gather_sequence,
     heads_to_sequence,
@@ -224,9 +223,9 @@ class ViduS3DenseBackbone(nn.Module):
                 f"vidu_blocks.{index}.{name}" for index in range(depth) for name in audio_parameters
             )
         load_weights(self, self.path, unused_checkpoint_keys=unused_checkpoint_keys)
-        precompute_device = self.device if ascend_fast_mode(self.device) else torch.device("cpu")
-        if precompute_device.type == "npu":
-            move_adaln_to_device(self.device, self.timestep_embed, (*self.vidu_blocks, self.final_layer))
+        precompute_device = prepare_adaln_precompute(
+            self.device, self.timestep_embed, (*self.vidu_blocks, self.final_layer)
+        )
         with torch.no_grad(), torch.autocast("cpu", enabled=False):
             embeddings = tuple(
                 self.timestep_embed(torch.tensor([time], dtype=self.dtype, device=precompute_device))

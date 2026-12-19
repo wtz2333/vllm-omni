@@ -7,7 +7,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -26,11 +26,12 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
-def supports_avatar_acceleration(device: torch.device) -> bool:
-    """Match the Ascend model validated with both accelerated Avatar variants."""
+def _is_910b(device: torch.device) -> bool:
+    if device.type != "npu":
+        return False
     import torch_npu
 
-    return torch_npu.npu.get_device_name(device).startswith("Ascend910B4")
+    return str(torch_npu.npu.get_device_name(device)).startswith("Ascend910B")
 
 
 @contextmanager
@@ -59,6 +60,18 @@ def refiner_rms_norm(values: Tensor) -> Tensor:
     import torch_npu
 
     return torch_npu.npu_rms_norm(values.contiguous(), values.new_ones(values.shape[-1]), epsilon=1e-6)[0]
+
+
+def prepare_adaln_precompute(
+    device: torch.device, timestep_embed: nn.Module, blocks: Iterable[nn.Module]
+) -> torch.device:
+    timestep_embed.to(device, non_blocking=True)
+    for block in blocks:
+        for name in ("x_adamod", "a_adamod", "c_adamod", "adaln_modulation"):
+            modulation = getattr(block, name, None)
+            if modulation is not None:
+                modulation.to(device, non_blocking=True)
+    return device
 
 
 def _quantize_int8(values: Tensor, scales: Tensor) -> Tensor:
@@ -137,11 +150,11 @@ def groupwise_int8_linear(
     return result.to(flat.dtype)
 
 
-def fused_attention_bnsd(query: Tensor, key: Tensor, value: Tensor, *, fast: bool = False) -> Tensor:
+def fused_attention_bnsd(query: Tensor, key: Tensor, value: Tensor) -> Tensor:
     """Run unmasked BNSD attention with the Ascend fused operator."""
     import torch_npu
 
-    if fast and query.dtype == torch.bfloat16 and max(query.shape[-2], key.shape[-2]) <= 65535:
+    if query.dtype == torch.bfloat16 and max(query.shape[-2], key.shape[-2]) <= 65535 and not is_a5(query.device):
         return torch_npu.npu_fused_infer_attention_score(
             query.contiguous(),
             key.contiguous(),
@@ -379,6 +392,30 @@ def native_int8_linear(x: Tensor, weight: Tensor, scale: Tensor, group_size: int
     flat = x.reshape(-1, x.shape[-1]).bfloat16().contiguous()
     output = torch_npu.npu_weight_quant_batchmatmul(flat, weight, scale, antiquant_group_size=group_size)
     return output.reshape(*x.shape[:-1], weight.shape[-1]).to(x.dtype)
+
+
+def int8_linear(layer: nn.Module, x: Tensor) -> Tensor:
+    """Dispatch an ``Int8Linear`` projection on Ascend."""
+    if (
+        x.dtype in (torch.bfloat16, torch.float32)
+        and x.numel()
+        and layer.group_size in (64, 128)
+        and layer.weight.shape[0] % 32 == 0
+        and (layer._native_weight_scale is not None or _is_910b(x.device))
+    ):
+        if layer._native_weight_scale is None:
+            # Keep the logical checkpoint shape while storing [K, N] contiguously.
+            layer.weight = layer.weight.T.contiguous().T
+            layer._native_weight_scale = layer.weight_scale.T.contiguous().bfloat16()
+        return native_int8_linear(x, layer.weight.T, layer._native_weight_scale, layer.group_size)
+    weight = layer.weight if layer._native_weight_scale is None else layer.weight.contiguous()
+    k = x.shape[-1]
+    n, groups = layer.weight_scale.shape
+    flat = x.reshape(-1, k).contiguous()
+    if not flat.shape[0]:
+        return torch.empty((*x.shape[:-1], n), device=x.device, dtype=x.dtype)
+    output = groupwise_int8_linear(flat, weight.view(n, groups, k // groups), layer.weight_scale, min_amax=1.0e-6)
+    return output.reshape(*x.shape[:-1], n)
 
 
 def load_native_w4_cache(model: nn.Module, checkpoint: Path, *, tp_rank: int, tp_size: int) -> None:
