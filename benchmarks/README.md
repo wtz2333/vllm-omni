@@ -25,6 +25,11 @@ Online-serving benchmark for diffusion image/video models, sending requests to t
 - **Datasets**: `vbench`, `trace`, `random`
 - **Key metrics**: request throughput, latency percentiles, optional SLO attainment
 
+### [Vidu S3](diffusion/vidu_s3_perf.md) — Avatar and Editing
+
+`python benchmarks/diffusion/bench_vidu_s3.py` measures serial offline generation and
+streaming delivery from a running Omni server.
+
 ### [GLM-Image](glm_image/README.md) — Text-to-Image and Image-to-Image
 
 Benchmarks for GLM-Image performance across HuggingFace baseline, vLLM-Omni offline inference, and vLLM-Omni online serving.
