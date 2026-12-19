@@ -31,12 +31,11 @@ from .layers import (
     TimestepEmbedding,
     ViduS3BackboneBlock,
     W4A8Linear,
-    move_adaln_to_device,
+    prepare_adaln_precompute,
 )
 from .utils import (
     ViduS3AvatarBackboneRequest,
     ViduS3EditingBackboneRequest,
-    ascend_fast_mode,
     gather_heads,
     gather_sequence,
     heads_to_sequence,
@@ -169,14 +168,14 @@ class ViduS3MoEBackbone(nn.Module):
             self.final_layer = FinalLayer(hidden, config["video_channels"])
         tp_rank = dist.get_rank(tp_group) if tp_group is not None else 0
         load_weights(self, self.path, tp_rank=tp_rank, tp_size=tp_size)
-        if ascend_fast_mode(self.device):
-            from vllm_omni.platforms.npu.models.vidu_s3 import load_native_w4_cache
+        if self.device.type == "npu":
+            from vllm_omni.platforms.npu.models import vidu_s3
 
-            load_native_w4_cache(self, self.path, tp_rank=tp_rank, tp_size=tp_size)
+            vidu_s3.load_native_w4_cache(self, self.path, tp_rank=tp_rank, tp_size=tp_size)
 
-        precompute_device = self.device if ascend_fast_mode(self.device) else torch.device("cpu")
-        if precompute_device.type == "npu":
-            move_adaln_to_device(self.device, self.timestep_embed, (*self.vidu_blocks, self.final_layer))
+        precompute_device = prepare_adaln_precompute(
+            self.device, self.timestep_embed, (*self.vidu_blocks, self.final_layer)
+        )
         with torch.no_grad(), torch.autocast("cpu", enabled=False):
             times = torch.tensor(self.timesteps, dtype=torch.float32, device="cpu")
             self.timestep_indices = {time: index for index, time in enumerate(times.tolist())}

@@ -23,11 +23,10 @@ from .kernels.rope import (
     temporal_rotary,
     video_rotary,
 )
-from .layers import GatedMLP, Int8Linear, RMSNorm, TimestepEmbedding, move_adaln_to_device, vidu_attention
+from .layers import GatedMLP, Int8Linear, RMSNorm, TimestepEmbedding, prepare_adaln_precompute, vidu_attention
 from .utils import (
     ViduS3AvatarRefinerRequest,
     ViduS3EditingRefinerRequest,
-    ascend_fast_mode,
     gather_heads,
     gather_sequence,
     heads_to_sequence,
@@ -163,9 +162,9 @@ class ViduS3DenseRefiner(nn.Module):
             self.final_layer = FinalLayer(hidden, channels)
             self.upscaler = LatentUpscaler(channels, config["upscaler_channels"], config["upscaler_blocks"]).float()
         load_weights(self, self.path)
-        precompute_device = self.device if ascend_fast_mode(self.device) else torch.device("cpu")
-        if precompute_device.type == "npu":
-            move_adaln_to_device(self.device, self.timestep_embed, (*self.vidu_blocks, self.final_layer))
+        precompute_device = prepare_adaln_precompute(
+            self.device, self.timestep_embed, (*self.vidu_blocks, self.final_layer)
+        )
         with torch.no_grad(), torch.autocast("cpu", enabled=False):
             embeddings = tuple(
                 self.timestep_embed(torch.tensor([time], dtype=self.dtype, device=precompute_device))
@@ -219,6 +218,8 @@ class ViduS3DenseRefiner(nn.Module):
         video = video.to(self.device, torch.float32)
         window = video if first else torch.cat((previous, video), dim=2)
         first_new = start + int(avatar and first)
+        # Keep official CUDA device RNG parity while using CPU RNG on NPU so
+        # Ascend chip families (e.g. 910B vs A5) stay deterministic across chips.
         noise_device = torch.device("cpu") if self.device.type == "npu" else self.device
         with torch.autocast(self.device.type, enabled=False):
             state = self.upscaler(window)
@@ -398,10 +399,10 @@ def refiner_affine(x, scale, residual=None, *, selector=None):
             )
         return out
     values = x.float()
-    if ascend_fast_mode(x.device):
-        from vllm_omni.platforms.npu.models.vidu_s3 import refiner_rms_norm
+    if x.device.type == "npu":
+        from vllm_omni.platforms.npu.models import vidu_s3
 
-        normalized = refiner_rms_norm(values)
+        normalized = vidu_s3.refiner_rms_norm(values)
     else:
         normalized = values * torch.rsqrt(values.square().mean(-1, keepdim=True) + 1e-6)
     delta = (normalized * (scale if selector is None else scale[selector])).to(x.dtype)
