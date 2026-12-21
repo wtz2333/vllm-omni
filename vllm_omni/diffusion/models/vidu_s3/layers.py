@@ -6,12 +6,15 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from typing import TYPE_CHECKING
 
 import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
+
+from vllm_omni.diffusion.attention.layer import Attention
+from vllm_omni.platforms import current_omni_platform
 
 from .kernels.gemm import expand_w4a8_weight, int8_weight_linear, w4a8_linear
 from .utils import is_gpu_tensor, is_nvidia_cuda_device
@@ -20,15 +23,63 @@ if TYPE_CHECKING:
     from .kernels.moe_gemm import ExpertRouting
 
 
-def prepare_adaln_precompute(
-    device: torch.device, timestep_embed: nn.Module, blocks: Iterable[nn.Module]
+def precompute_adaln(
+    device: torch.device,
+    timestep_embed: nn.Module,
+    blocks: Iterable[nn.Module],
+    timesteps: Sequence[float],
+    *,
+    dtype: torch.dtype = torch.bfloat16,
 ) -> torch.device:
-    """Return the device for AdaLN precomputation, staging weights when the backend requires it."""
+    """Precompute per-timestep AdaLN buffers on the backend's preferred device."""
+    block_list = tuple(blocks)
     if device.type == "npu":
         from vllm_omni.platforms.npu.models import vidu_s3
 
-        return vidu_s3.prepare_adaln_precompute(device, timestep_embed, blocks)
-    return torch.device("cpu")
+        precompute_device = vidu_s3.prepare_adaln_precompute(device, timestep_embed, block_list)
+    else:
+        precompute_device = torch.device("cpu")
+    with torch.no_grad(), torch.autocast("cpu", enabled=False):
+        embeddings = tuple(
+            timestep_embed(torch.tensor([time], dtype=dtype, device=precompute_device)) for time in timesteps
+        )
+        for block in block_list:
+            block.precompute_adaln(embeddings)
+    return precompute_device
+
+
+def build_vidu_attention(num_heads: int, head_dim: int, *, role: str) -> Attention | None:
+    """Construct the shared diffusion Attention layer, or ``None`` on Ascend NPU."""
+    if current_omni_platform.is_npu():
+        return None
+    return Attention(
+        num_heads,
+        head_dim,
+        causal=False,
+        softmax_scale=head_dim**-0.5,
+        role=role,
+        role_category="self",
+        skip_sequence_parallel=True,
+    )
+
+
+def enable_fp8_linear(model: nn.Module) -> None:
+    """Convert every quantized ``Int8Linear`` layer in *model* to per-channel W8A8 FP8."""
+    for module in model.modules():
+        if isinstance(module, Int8Linear):
+            module.enable_fp8_linear()
+
+
+def enable_sm90_int8(model: nn.Module, device: torch.device) -> bool:
+    """Prepare the SM90 TMA+WGMMA INT8 extension and enable it on ``Int8Linear`` layers."""
+    from .kernels.int8_sm90 import prepare_sm90_module
+
+    if prepare_sm90_module(device) is None:
+        return False
+    for module in model.modules():
+        if isinstance(module, Int8Linear):
+            module.enable_sm90_int8()
+    return True
 
 
 def vidu_attention(query: Tensor, key: Tensor, value: Tensor) -> Tensor:
@@ -215,6 +266,32 @@ class RMSNorm(nn.Module):
     def forward(self, x: Tensor) -> Tensor:
         weight = self.weight.float() if self.weight is not None else None
         return F.rms_norm(x.float(), (x.shape[-1],), weight, eps=1e-6).to(x.dtype)
+
+
+class FinalLayer(nn.Module):
+    def __init__(
+        self,
+        hidden: int,
+        video_channels: int,
+        *,
+        dtype: torch.dtype = torch.bfloat16,
+        norm: nn.Module | None = None,
+    ):
+        super().__init__()
+        self.adaln_modulation = nn.Sequential(nn.SiLU(), nn.Linear(hidden, hidden, dtype=dtype))
+        self.linear = nn.Linear(hidden, video_channels, dtype=dtype)
+        self.norm = RMSNorm(hidden, affine=False) if norm is None else norm
+
+    def precompute_adaln(self, embeddings: tuple[Tensor, ...]) -> None:
+        self.register_buffer(
+            "scale",
+            torch.cat([1 + self.adaln_modulation(time) for time in embeddings]),
+            persistent=False,
+        )
+        self.adaln_modulation = None
+
+    def forward(self, video: Tensor, step: int) -> Tensor:
+        return self.linear(self.norm(video) * self.scale[step])
 
 
 class Int8Linear(nn.Module):
