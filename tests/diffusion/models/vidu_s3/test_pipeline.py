@@ -3660,3 +3660,46 @@ def test_enable_vae_fast_path_rejects_non_bool(tmp_path, monkeypatch, bad_value)
                 model_config={"model_variant": "editing-mini", "enable_vae_fast_path": bad_value},
             )
         )
+
+
+def test_vidu_s3_npu_runtime_settings_configured_on_load(avatar_audio_pipeline, monkeypatch):
+    import sys
+    from types import ModuleType
+
+    from vllm_omni.platforms.npu.models import vidu_s3 as npu_vidu_s3
+
+    jit_calls: list[bool] = []
+    config = SimpleNamespace(allow_internal_format=True)
+    jit_false = False
+    fake_torch_npu = ModuleType("torch_npu")
+    fake_torch_npu.npu = SimpleNamespace(
+        config=config,
+        is_jit_compile_false=lambda: jit_false,
+        set_compile_mode=lambda *, jit_compile: jit_calls.append(jit_compile),
+    )
+    monkeypatch.setitem(sys.modules, "torch_npu", fake_torch_npu)
+
+    npu_vidu_s3.configure_runtime_settings()
+    assert config.allow_internal_format is False
+    assert jit_calls == [False]
+
+    jit_false = True
+    jit_calls.clear()
+    npu_vidu_s3.configure_runtime_settings()
+    assert jit_calls == []
+
+    configured: list[str] = []
+    monkeypatch.setattr(npu_vidu_s3, "configure_runtime_settings", lambda: configured.append("called"))
+
+    pipeline, _ = avatar_audio_pipeline
+    pipeline.device = torch.device("cpu")
+    monkeypatch.setattr(pipeline_vidu_s3, "current_omni_platform", _FakePlatform(cuda=True))
+    pipeline.ensure_loaded()
+    assert configured == []
+
+    pipeline.loaded = False
+    pipeline.device = pipeline.text_encoder_device = _DeviceDouble("npu", 0)
+    monkeypatch.setattr(pipeline_vidu_s3, "current_omni_platform", _FakePlatform(npu=True))
+    pipeline.ensure_loaded()
+    pipeline.ensure_loaded()
+    assert configured == ["called"]
