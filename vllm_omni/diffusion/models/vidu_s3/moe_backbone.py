@@ -32,6 +32,7 @@ from .layers import (
     ViduS3BackboneBlock,
     W4A8Linear,
     prepare_adaln_precompute,
+    vidu_attention,
 )
 from .utils import (
     ViduS3AvatarBackboneRequest,
@@ -1039,8 +1040,7 @@ class MoEAttention(nn.Module):
     def attend(self, q: Tensor, k: Tensor, v: Tensor) -> Tensor:
         """Attention over ``[batch, tokens, heads, head_dim]``."""
         if q.device.type == "npu" or self._attention is None:
-            out = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2))
-            return out.transpose(1, 2)
+            return vidu_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)).transpose(1, 2)
         return self._attention(q, k, v)
 
     def avatar(

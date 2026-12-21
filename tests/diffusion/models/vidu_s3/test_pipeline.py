@@ -981,7 +981,7 @@ def _vote(
     return pipeline.agree_on_residency(group), votes
 
 
-@pytest.mark.parametrize("device_type", ["cuda", "musa"])
+@pytest.mark.parametrize("device_type", ["cuda", "musa", "npu"])
 @pytest.mark.parametrize(("world_size", "peers_fit", "resident"), [(1, 0, True), (4, 1, True), (4, 0, False)])
 def test_residency_default_needs_room_on_every_rank(
     od_config, monkeypatch, world_size, peers_fit, resident, device_type
@@ -1014,12 +1014,12 @@ def test_a_rank_that_cannot_measure_its_room_still_votes(od_config, monkeypatch,
     assert votes == [(0, torch.distributed.ReduceOp.MIN)]
 
 
-def test_residency_default_skips_the_collective_off_cuda(od_config, monkeypatch):
+def test_residency_default_skips_the_collective_off_accelerators(od_config, monkeypatch):
     pipeline = ViduS3Pipeline(od_config=od_config)
     pipeline.device = torch.device("cpu")
 
     def unexpected(*args, **kwargs):
-        raise AssertionError("no collective off CUDA")
+        raise AssertionError("no collective off accelerators")
 
     monkeypatch.setattr(pipeline_vidu_s3, "models_fit_resident", unexpected)
     assert pipeline.agree_on_residency(SimpleNamespace(world_size=4, all_reduce=unexpected)) is False
@@ -1047,7 +1047,15 @@ def test_default_residency_is_agreed_on_the_first_request(od_config, monkeypatch
 
 @pytest.mark.parametrize(
     ("device", "free", "fits"),
-    [("cuda", 25, True), ("cuda", 24, False), ("musa", 25, True), ("musa", 24, False), ("cpu", 25, False)],
+    [
+        ("cuda", 25, True),
+        ("cuda", 24, False),
+        ("musa", 25, True),
+        ("musa", 24, False),
+        ("npu", 25, True),
+        ("npu", 24, False),
+        ("cpu", 25, False),
+    ],
 )
 def test_models_fit_resident_compares_free_memory_with_the_weights(tmp_path, monkeypatch, device, free, fits):
     sizes = {"backbone": 5, "refiner": 7}
@@ -1417,6 +1425,41 @@ def test_vidu_s3_npu_skips_attention_wrapper_and_rejects_custom_attention_config
     assert dense._attention is None
     assert refiner._attention is None
     assert moe._attention is None
+
+    import sys
+
+    from vllm_omni.diffusion.models.vidu_s3 import dense_backbone, dense_refiner, layers, moe_backbone
+
+    seen: list[str] = []
+    for mod in (dense_backbone, dense_refiner, moe_backbone):
+        monkeypatch.setattr(mod, "vidu_attention", lambda q, k, v: (seen.append("vidu_attention"), q)[1])
+    x = torch.zeros(1, 2, 4, 16)
+    dense.attend(x, x, x)
+    refiner.attend(x.transpose(1, 2), x.transpose(1, 2), x.transpose(1, 2))
+    moe.attend(x, x, x)
+    assert seen == ["vidu_attention", "vidu_attention", "vidu_attention"]
+
+    fa_calls: list[dict] = []
+    expected = torch.ones_like(x, dtype=torch.bfloat16)
+    fake_torch_npu = SimpleNamespace(
+        npu_fusion_attention=lambda q, k, v, heads, layout, **kw: (
+            fa_calls.append({"heads": heads, "layout": layout, **kw}),
+            expected,
+        )[1:],
+        npu_fused_infer_attention_score=lambda *a, **kw: pytest.fail("should use npu_fusion_attention"),
+    )
+    monkeypatch.setitem(sys.modules, "torch_npu", fake_torch_npu)
+    fake_q = SimpleNamespace(device=_DeviceDouble("npu", 0), shape=(1, 2, 4, 16), contiguous=lambda: expected)
+    assert layers.vidu_attention(fake_q, fake_q, fake_q) is expected
+    assert fa_calls == [
+        {
+            "heads": 2,
+            "layout": "BNSD",
+            "scale": pytest.approx(16**-0.5),
+            "pre_tockens": 2147483647,
+            "next_tockens": 2147483647,
+        }
+    ]
 
     root = _make_model_index(tmp_path, variants=("avatar-mini",))
     with pytest.raises(ValueError, match="Ascend NPU"):
