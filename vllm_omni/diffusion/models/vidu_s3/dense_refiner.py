@@ -13,7 +13,6 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 from vllm.triton_utils import tl, triton
 
-from vllm_omni.diffusion.attention.layer import Attention
 from vllm_omni.diffusion.cuda_graph import GraphedForward
 from vllm_omni.platforms import current_omni_platform
 
@@ -23,7 +22,15 @@ from .kernels.rope import (
     temporal_rotary,
     video_rotary,
 )
-from .layers import GatedMLP, Int8Linear, RMSNorm, TimestepEmbedding, prepare_adaln_precompute, vidu_attention
+from .layers import (
+    GatedMLP,
+    Int8Linear,
+    RMSNorm,
+    TimestepEmbedding,
+    build_vidu_attention,
+    precompute_adaln,
+    vidu_attention,
+)
 from .utils import (
     ViduS3AvatarRefinerRequest,
     ViduS3EditingRefinerRequest,
@@ -61,28 +68,11 @@ class ViduS3DenseRefiner(nn.Module):
             name="vidu-s3-refiner",
         )
 
-    def enable_fp8_linear(self) -> None:
-        """Convert every quantized ``Int8Linear`` layer in the refiner to per-channel W8A8 FP8."""
-        for module in self.modules():
-            if isinstance(module, Int8Linear):
-                module.enable_fp8_linear()
-
     def enable_int8_autotune(self) -> None:
         """Opt this Pro refiner into tuning without changing Mini's shared layer defaults."""
         for module in self.modules():
             if isinstance(module, Int8Linear):
                 module.autotune_int8 = True
-
-    def enable_sm90_int8(self) -> bool:
-        """Prepare the SM90 TMA+WGMMA INT8 extension and enable it on refiner ``Int8Linear`` layers."""
-        from .kernels.int8_sm90 import prepare_sm90_module
-
-        if prepare_sm90_module(self.device) is None:
-            return False
-        for module in self.modules():
-            if isinstance(module, Int8Linear):
-                module.enable_sm90_int8()
-        return True
 
     def __init__(
         self,
@@ -162,17 +152,9 @@ class ViduS3DenseRefiner(nn.Module):
             self.final_layer = FinalLayer(hidden, channels)
             self.upscaler = LatentUpscaler(channels, config["upscaler_channels"], config["upscaler_blocks"]).float()
         load_weights(self, self.path)
-        precompute_device = prepare_adaln_precompute(
-            self.device, self.timestep_embed, (*self.vidu_blocks, self.final_layer)
+        precompute_device = precompute_adaln(
+            self.device, self.timestep_embed, (*self.vidu_blocks, self.final_layer), (0.0, 0.5), dtype=self.dtype
         )
-        with torch.no_grad(), torch.autocast("cpu", enabled=False):
-            embeddings = tuple(
-                self.timestep_embed(torch.tensor([time], dtype=self.dtype, device=precompute_device))
-                for time in (0.0, 0.5)
-            )
-            for block in self.vidu_blocks:
-                block.precompute_adaln(embeddings)
-            self.final_layer.precompute_adaln(embeddings)
         self.timestep_embed = None
         self.to(self.device, non_blocking=precompute_device.type == "npu").eval().requires_grad_(False)
         self.reset()
@@ -425,19 +407,7 @@ class RefinerAttention(nn.Module):
         cp_size = dist.get_world_size(cp_group) if cp_group is not None else 1
         self.local_heads = heads // cp_size
         self.head_start = self.local_heads * (dist.get_rank(cp_group) if cp_group is not None else 0)
-        self._attention = (
-            None
-            if current_omni_platform.is_npu()
-            else Attention(
-                self.local_heads,
-                self.head_dim,
-                causal=False,
-                softmax_scale=self.head_dim**-0.5,
-                role="vidu_s3.refiner",
-                role_category="self",
-                skip_sequence_parallel=True,
-            )
-        )
+        self._attention = build_vidu_attention(self.local_heads, self.head_dim, role="vidu_s3.refiner")
         linear = Int8Linear if quantized else nn.Linear
         self.x_qkv = linear(hidden, 3 * hidden, bias=False, dtype=torch.bfloat16)
         self.x_proj = linear(hidden, hidden, bias=False, dtype=torch.bfloat16)
@@ -608,7 +578,6 @@ class FinalLayer(nn.Module):
         super().__init__()
         self.linear = nn.Linear(hidden, video_channels, dtype=torch.bfloat16)
         self.adaln_modulation = nn.Sequential(nn.SiLU(), nn.Linear(hidden, hidden, dtype=torch.bfloat16))
-        self.norm = RMSNorm(hidden, affine=False, dtype=torch.bfloat16)
 
     def precompute_adaln(self, embeddings: tuple[Tensor, ...]) -> None:
         self.register_buffer(

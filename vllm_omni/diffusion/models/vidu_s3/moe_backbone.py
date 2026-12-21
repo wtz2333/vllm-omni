@@ -15,7 +15,6 @@ import torch.distributed as dist
 from torch import Tensor, nn
 from torch.nn import functional as F
 
-from vllm_omni.diffusion.attention.layer import Attention
 from vllm_omni.experimental.ar_diffusion.kv_cache.segmented import ARDiffusionSegmentedKVState
 from vllm_omni.platforms import current_omni_platform
 
@@ -27,11 +26,13 @@ from .kv_history import BODY_FRAMES, CACHE_FRAME_LIMITS, ViduS3PagedHistory
 from .layers import (
     AdaLN,
     CaptionEmbedding,
+    FinalLayer,
     GroupedW4A8Linear,
     TimestepEmbedding,
     ViduS3BackboneBlock,
     W4A8Linear,
-    prepare_adaln_precompute,
+    build_vidu_attention,
+    precompute_adaln,
     vidu_attention,
 )
 from .utils import (
@@ -166,7 +167,7 @@ class ViduS3MoEBackbone(nn.Module):
                 )
                 for i in range(depth)
             )
-            self.final_layer = FinalLayer(hidden, config["video_channels"])
+            self.final_layer = FinalLayer(hidden, config["video_channels"], norm=RMSNorm(hidden, affine=False))
         tp_rank = dist.get_rank(tp_group) if tp_group is not None else 0
         load_weights(self, self.path, tp_rank=tp_rank, tp_size=tp_size)
         if self.device.type == "npu":
@@ -174,18 +175,11 @@ class ViduS3MoEBackbone(nn.Module):
 
             vidu_s3.load_native_w4_cache(self, self.path, tp_rank=tp_rank, tp_size=tp_size)
 
-        precompute_device = prepare_adaln_precompute(
-            self.device, self.timestep_embed, (*self.vidu_blocks, self.final_layer)
+        times = torch.tensor(self.timesteps, dtype=torch.float32, device="cpu").tolist()
+        self.timestep_indices = {time: index for index, time in enumerate(times)}
+        precompute_device = precompute_adaln(
+            self.device, self.timestep_embed, (*self.vidu_blocks, self.final_layer), times, dtype=self.dtype
         )
-        with torch.no_grad(), torch.autocast("cpu", enabled=False):
-            times = torch.tensor(self.timesteps, dtype=torch.float32, device="cpu")
-            self.timestep_indices = {time: index for index, time in enumerate(times.tolist())}
-            embeddings = tuple(
-                self.timestep_embed(time.reshape(1).to(device=precompute_device, dtype=self.dtype)) for time in times
-            )
-            for block in self.vidu_blocks:
-                block.precompute_adaln(embeddings)
-            self.final_layer.precompute_adaln(embeddings)
         self.timestep_embed = None
         self.to(self.device, non_blocking=precompute_device.type == "npu").eval().requires_grad_(False)
         if backend == "w4a8" and current_omni_platform.is_cuda():
@@ -987,19 +981,7 @@ class MoEAttention(nn.Module):
         size = dist.get_world_size(tp_group) if tp_group is not None else 1
         self.heads, self.head_dim = heads // size, hidden // heads
         self.head_start = self.heads * (dist.get_rank(tp_group) if tp_group is not None else 0)
-        self._attention = (
-            None
-            if current_omni_platform.is_npu()
-            else Attention(
-                self.heads,
-                self.head_dim,
-                causal=False,
-                softmax_scale=self.head_dim**-0.5,
-                role="vidu_s3.backbone",
-                role_category="self",
-                skip_sequence_parallel=True,
-            )
-        )
+        self._attention = build_vidu_attention(self.heads, self.head_dim, role="vidu_s3.backbone")
         linear = W4A8Linear if quantized else nn.Linear
         self.x_qkv = linear(hidden, 3 * hidden // size, bias=False, dtype=torch.bfloat16)
         self.x_proj = linear(hidden, hidden, bias=False, dtype=torch.bfloat16)
@@ -1434,22 +1416,3 @@ class MoEBlock(ViduS3BackboneBlock):
             video = video + self.norm(x_out) * xmg
             source = source + self.norm(s_out) * smg
         return video, source, current
-
-
-class FinalLayer(nn.Module):
-    def __init__(self, hidden: int, video_channels: int):
-        super().__init__()
-        self.norm = RMSNorm(hidden, affine=False)
-        self.adaln_modulation = nn.Sequential(nn.SiLU(), nn.Linear(hidden, hidden, dtype=torch.bfloat16))
-        self.linear = nn.Linear(hidden, video_channels, dtype=torch.bfloat16)
-
-    def precompute_adaln(self, times: tuple[Tensor, ...]) -> None:
-        self.register_buffer(
-            "scale",
-            torch.cat([1 + self.adaln_modulation(time) for time in times]),
-            persistent=False,
-        )
-        self.adaln_modulation = None
-
-    def forward(self, x: Tensor, step: int) -> Tensor:
-        return self.linear(self.norm(x) * self.scale[step])
