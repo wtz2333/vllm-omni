@@ -3703,3 +3703,94 @@ def test_vidu_s3_npu_runtime_settings_configured_on_load(avatar_audio_pipeline, 
     pipeline.ensure_loaded()
     pipeline.ensure_loaded()
     assert configured == ["called"]
+
+
+def test_dac_audio_vae_loads_legacy_and_parametrized_weight_norm(tmp_path):
+    import warnings
+
+    from safetensors.torch import save_file
+
+    from vllm_omni.diffusion.models.vidu_s3.conditioning import DacAudioVAE, DACEncoderWrapper
+
+    enc_cfg = {"in_channels": 2, "latent_dim": 8, "d_model": 4, "strides": [2]}
+    wrapper = DACEncoderWrapper(**enc_cfg)
+    raw = {f"encoder.{k}": v.detach().clone() for k, v in wrapper.state_dict().items()}
+
+    # Build a mixed legacy checkpoint matching real Vidu S3 weights:
+    # block.0 keeps parametrizations.weight.original0/1 while block.1+ use weight_g/weight_v.
+    legacy = {}
+    for key, tensor in raw.items():
+        if key.startswith("encoder.encoder.block.0."):
+            legacy[key] = tensor
+        elif key.endswith(".parametrizations.weight.original0"):
+            legacy[f"{key.removesuffix('.parametrizations.weight.original0')}.weight_g"] = tensor
+        elif key.endswith(".parametrizations.weight.original1"):
+            legacy[f"{key.removesuffix('.parametrizations.weight.original1')}.weight_v"] = tensor
+        else:
+            legacy[key] = tensor
+
+    cfg = {"sample_rate": 48000, "downsampling_ratio": 2, "io_channels": 2, "latent_dim": 4, "encoder": enc_cfg}
+    audio = torch.randn(1, 2, 32)
+    outputs = []
+    for name, weights in (("parametrized", raw), ("legacy", legacy)):
+        ckpt = tmp_path / name
+        ckpt.mkdir()
+        (ckpt / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+        save_file(weights, str(ckpt / "model.safetensors"))
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", FutureWarning)
+            dac = DacAudioVAE(str(ckpt), device="cpu")
+        assert [w for w in caught if "weight_norm" in str(w.message)] == []
+        outputs.append(dac.encode(audio))
+    torch.testing.assert_close(outputs[0], outputs[1], atol=0.0, rtol=0.0)
+
+
+def test_swiglu_int8_linear_npu_preserves_intermediate_dtype(monkeypatch):
+    from vllm_omni.diffusion.models.vidu_s3.kernels import gemm
+    from vllm_omni.platforms.npu.models import vidu_s3 as npu_vidu_s3
+
+    seen: list[tuple[torch.dtype, torch.dtype]] = []
+
+    class _FakeNpuTensor:
+        def __init__(self, tensor: torch.Tensor):
+            self._t = tensor
+            self.device = _DeviceDouble("npu", 0)
+            self.dtype = tensor.dtype
+            self.shape = tensor.shape
+
+        def float(self):
+            return _FakeNpuTensor(self._t.float())
+
+    monkeypatch.setattr(gemm, "_validate_int8_linear_inputs", lambda *a: (64, 1))
+    monkeypatch.setattr(npu_vidu_s3, "fused_swiglu", lambda x: x._t[..., :64].clone())
+    monkeypatch.setattr(
+        gemm,
+        "int8_linear",
+        lambda hidden, w, ws: (seen.append((hidden.dtype, w.dtype)), torch.zeros(2, 64, dtype=hidden.dtype))[1],
+    )
+
+    gate_up = _FakeNpuTensor(torch.zeros(2, 128, dtype=torch.bfloat16))
+    weight = torch.zeros(64, 64, dtype=torch.int8)
+    scale = torch.ones(64, 1, dtype=torch.float32)
+
+    out_cast = gemm.swiglu_int8_linear(gate_up, weight, scale, cast_intermediate=True)
+    out_fp32 = gemm.swiglu_int8_linear(gate_up, weight, scale, cast_intermediate=False)
+    assert out_cast.dtype == torch.bfloat16 and out_fp32.dtype == torch.bfloat16
+    assert seen == [(torch.bfloat16, torch.int8), (torch.float32, torch.int8)]
+
+
+def test_load_video_pyav_flushes_full_and_remainder_batches(tmp_path, monkeypatch):
+    from vllm_omni.diffusion.models.vidu_s3 import conditioning
+
+    monkeypatch.setattr(conditioning.shutil, "which", lambda name: None)
+    monkeypatch.setattr(conditioning, "VIDEO_BATCH", 2)
+    raw = [SimpleNamespace(to_ndarray=lambda format, v=v: np.full((4, 4, 3), v, dtype=np.uint8)) for v in (0, 127, 255)]
+    monkeypatch.setattr(conditioning, "_iter_pyav_24fps_frames", lambda path, limit: iter(raw[:limit]))
+
+    video = conditioning.load_video(tmp_path / "dummy.mp4", size=(2, 2), limit=3, source_size=(4, 4))
+    assert video.shape == (1, 3, 3, 2, 2)
+    assert float(video[0, 0, 0].mean()) == pytest.approx(-1.0)
+    assert float(video[0, 0, 2].mean()) == pytest.approx(1.0)
+
+    rgb = pipeline_vidu_s3.frames_to_host_rgb(torch.tensor([-1.0, 0.0, 1.0]).view(1, 3, 1, 1).expand(3, 3, 1, 1))
+    assert rgb[:, 0, 0, 0].tolist() == [0, 128, 255]

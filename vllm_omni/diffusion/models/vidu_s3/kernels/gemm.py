@@ -539,11 +539,10 @@ def swiglu_int8_linear(
     n, groups = _validate_int8_linear_inputs(gate_up, k, weight, weight_scale)
     out_dtype = output_dtype or gate_up.dtype
     if gate_up.device.type == "npu":
-        gate, up = gate_up.chunk(2, dim=-1)
-        hidden = torch.nn.functional.silu(gate.float()) * up.float()
-        if cast_intermediate and gate_up.dtype != torch.float32:
-            hidden = hidden.to(gate_up.dtype)
-        return int8_linear(hidden.to(out_dtype), weight, weight_scale, use_sm90=use_sm90)
+        from vllm_omni.platforms.npu.models import vidu_s3
+
+        hidden = vidu_s3.fused_swiglu(gate_up if cast_intermediate else gate_up.float())
+        return int8_linear(hidden, weight, weight_scale).to(out_dtype)
     flat = gate_up.reshape(-1, two_k).contiguous()
     m = flat.shape[0]
     output = torch.empty((m, n), device=gate_up.device, dtype=out_dtype)

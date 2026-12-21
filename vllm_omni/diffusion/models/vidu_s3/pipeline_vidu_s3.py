@@ -1112,7 +1112,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 frames = self._refine_window(rollout, lr, index, last=index + 1 == len(windows))
                 if encoder is not None and encode_error is None and frames.size(2):
                     try:
-                        encoder.push(rgb24_frames(frames).cpu().numpy())
+                        encoder.push(frames_to_host_rgb(frames[0]))
                     except Exception as error:
                         encode_error = error
         finally:
@@ -1784,8 +1784,3 @@ class ConditioningCache:
         while len(entries) > self.capacity:
             entries.popitem(last=False)
         return value
-
-
-def rgb24_frames(video: torch.Tensor) -> torch.Tensor:
-    """Convert ``[1, 3, F, H, W]`` float32 ``[-1, 1]`` video to ``[F, H, W, 3]`` uint8 on its device."""
-    return video[0].permute(1, 2, 3, 0).clamp(-1.0, 1.0).mul(127.5).add(127.5).byte().contiguous()
