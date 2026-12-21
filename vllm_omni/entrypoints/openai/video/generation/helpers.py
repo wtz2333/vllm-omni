@@ -45,6 +45,7 @@ from vllm.logger import init_logger
 from vllm.multimodal.image import open_image
 from vllm.v1.engine.exceptions import EngineDeadError, EngineGenerateError
 
+from vllm_omni.diffusion.model_metadata import get_diffusion_model_metadata
 from vllm_omni.diffusion.models.interface import ReferenceVideoDecodeSpec
 from vllm_omni.entrypoints.openai.app_state import Omnivideo
 from vllm_omni.entrypoints.openai.errors import InvalidInputReferenceError
@@ -1319,10 +1320,11 @@ async def _parse_video_form(
         or getattr(getattr(handler, "_engine_client", None), "stage_configs", None)
     )
     for stage in stage_configs or ():
-        if _stage_diffusion_model_class_name(stage) == "ViduS3Pipeline":
+        error = get_diffusion_model_metadata(_stage_diffusion_model_class_name(stage)).http_video_generation_error
+        if error is not None:
             raise HTTPException(
                 status_code=HTTPStatus.BAD_REQUEST.value,
-                detail="Vidu S3 does not support HTTP /v1/videos; use /v1/realtime/video or offline Omni.",
+                detail=error,
             )
 
     metadata = handler._resolve_diffusion_metadata()[1] if isinstance(handler, OmniOpenAIServingVideo) else ()

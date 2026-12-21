@@ -54,6 +54,8 @@ class DiffusionModelMetadata:
     uses_model_fps_for_video_duration: bool = False
     native_transformer_config_path: str | None = None
     image_only_references: bool = False
+    # Optional error returned when the pipeline does not serve HTTP /v1/videos.
+    http_video_generation_error: str | None = None
 
     def default_attention_backend(self, capability_major: int | None) -> str | None:
         """This model's default attention backend for a CUDA ``capability_major``, or platform-wide for ``None``."""
@@ -85,6 +87,9 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
     "ViduS3Pipeline": DiffusionModelMetadata(
         final_output_type="video",
         default_attention_backends=((None, "TORCH_SDPA"),),
+        http_video_generation_error=(
+            "Vidu S3 does not support HTTP /v1/videos; use /v1/realtime/video or offline Omni."
+        ),
     ),
     "StableAudioPipeline": DiffusionModelMetadata(final_output_type="audio", supports_audio_generation=True),
     "StableAudio3Pipeline": DiffusionModelMetadata(final_output_type="audio", supports_audio_generation=True),
