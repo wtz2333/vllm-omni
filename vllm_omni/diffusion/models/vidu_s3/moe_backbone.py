@@ -223,7 +223,7 @@ class ViduS3MoEBackbone(nn.Module):
         bounds the dense products and ``expert_tokens`` the tokens routed to
         the experts; larger shapes still tune on first use.
         """
-        if self.device.type != "cuda":
+        if self.device.type != "cuda" or not current_omni_platform.is_cuda():
             return
         dense: dict[tuple[int, int], W4A8Linear] = {}
         grouped: dict[tuple[int, int, int], GroupedW4A8Linear] = {}

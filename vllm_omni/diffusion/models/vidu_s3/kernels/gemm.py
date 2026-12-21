@@ -12,7 +12,7 @@ from vllm.triton_utils import tldevice as libdevice
 
 from vllm_omni.platforms import current_omni_platform
 
-from ..utils import is_gpu_tensor
+from ..utils import is_accelerator_device, is_nvidia_cuda_device
 
 
 @triton.jit
@@ -474,7 +474,7 @@ def _int8_matmul(quantized, scales, weight, weight_scale, output, *, autotune: b
 
 
 def _validate_int8_linear_inputs(x: Tensor, k: int, weight: Tensor, weight_scale: Tensor) -> tuple[int, int]:
-    if (x.device.type != "npu" and not is_gpu_tensor(x)) or x.dtype not in (
+    if not is_accelerator_device(x.device) or x.dtype not in (
         torch.float16,
         torch.bfloat16,
         torch.float32,
@@ -629,12 +629,7 @@ def fp8_linear(x: Tensor, weight_t: Tensor, weight_scale_t: Tensor, *, swiglu: b
     """
     from vllm import _custom_ops as ops
 
-    if (
-        x.device.type != "cuda"
-        or torch.version.cuda is None
-        or getattr(torch.version, "hip", None) is not None
-        or x.dtype not in (torch.float16, torch.bfloat16)
-    ):
+    if not is_nvidia_cuda_device(x.device) or x.dtype not in (torch.float16, torch.bfloat16):
         raise ValueError("FP8 linear requires NVIDIA CUDA FP16 or BF16 activations")
     if weight_t.ndim != 2 or weight_t.stride(0) != 1 or weight_scale_t.ndim != 2:
         raise ValueError("FP8 linear requires a 2D column-major weight_t and 2D weight_scale_t")
@@ -1032,7 +1027,7 @@ def w4a8_linear(
     apply_gelu: bool = False,
 ) -> Tensor:
     """Optionally apply GELU before inverse smoothing and rowwise A8 quantization."""
-    if (x.device.type != "npu" and not is_gpu_tensor(x)) or x.dtype not in (
+    if not is_accelerator_device(x.device) or x.dtype not in (
         torch.float16,
         torch.bfloat16,
         torch.float32,
