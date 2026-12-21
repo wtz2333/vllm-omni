@@ -230,12 +230,12 @@ class ViduS3MoEBackbone(nn.Module):
         top_k = 1
         for module in self.modules():
             # x_qkv and x_proj hold an INT8 weight for cuBLAS and are not tuned.
-            if isinstance(module, W4A8Linear) and module.weight.dtype == torch.uint8:
+            if isinstance(module, W4A8Linear) and module.weight_format == "packed_w4a8":
                 dense.setdefault((module.weight.shape[0], module.in_features), module)
             elif isinstance(module, MoE):
                 top_k = max(top_k, module.router.top_k)
                 for linear in (module.experts.linear_fc1, module.experts.linear_fc2):
-                    if linear.weight.dtype != torch.uint8:
+                    if linear.weight_format != "packed_w4a8":
                         continue
                     experts, out_features, _ = linear.weight.shape
                     grouped.setdefault((experts, out_features, linear.in_features), linear)

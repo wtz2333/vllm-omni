@@ -302,5 +302,63 @@ def test_ascend_g16_cache_loads_column_sharded_tp4_x_qkv(tmp_path, monkeypatch):
     }
     (cache / "manifest.json").write_text(json.dumps(manifest))
     load_native_w4_cache(attention, index, tp_rank=2, tp_size=4)
+    assert attention.x_qkv.weight_format == "ascend_g16"
     assert attention.x_qkv.weight.dtype == torch.int32
     assert torch.equal(attention.x_qkv.weight, packed[2:3])
+
+
+def test_w4a8_linear_dispatches_on_explicit_weight_format(monkeypatch):
+    from vllm_omni.diffusion.models.vidu_s3 import layers
+    from vllm_omni.diffusion.models.vidu_s3.kernels import moe_gemm
+    from vllm_omni.platforms.npu.models import vidu_s3 as npu_vidu_s3
+
+    called: list[str] = []
+    for mod, attr, tag in (
+        (layers, "w4a8_linear", "w4a8"),
+        (layers, "int8_weight_linear", "int8"),
+        (npu_vidu_s3, "native_g16_linear", "g16"),
+        (moe_gemm, "grouped_w4a8_linear", "gw4a8"),
+        (moe_gemm, "grouped_int8_weight_linear", "gint8"),
+        (npu_vidu_s3, "native_g16_moe", "gg16"),
+    ):
+        monkeypatch.setattr(mod, attr, lambda x, *a, _t=tag, **kw: (called.append(_t), x[:, :16])[1])
+
+    x, routing = torch.zeros(2, 128), object()
+    specs = (
+        (
+            lambda: layers.W4A8Linear(128, 16),
+            lambda m: m.forward_gelu(x),
+            torch.zeros(1, 128, 2, dtype=torch.int32),
+        ),
+        (
+            lambda: layers.GroupedW4A8Linear(2, 128, 16),
+            lambda m: m(x, routing),
+            torch.zeros(2, 128, 2, dtype=torch.int32),
+        ),
+    )
+    for make, run, g16 in specs:
+        layer = make()
+        assert layer.weight_format == "packed_w4a8"
+        run(layer)
+        with pytest.raises(ValueError, match="3D int32"):
+            layer.use_ascend_g16_weight(g16.to(torch.int8))
+        with pytest.raises(ValueError, match="3D int32"):
+            layer.use_ascend_g16_weight(g16[0])
+        layer.use_int8_weight()
+        assert layer.weight_format == "int8"
+        run(layer)
+        with pytest.raises(RuntimeError):
+            layer.use_int8_weight()
+        with pytest.raises(RuntimeError):
+            layer.use_ascend_g16_weight(g16)
+
+        layer_g16 = make()
+        layer_g16.use_ascend_g16_weight(g16)
+        assert layer_g16.weight_format == "ascend_g16"
+        run(layer_g16)
+        with pytest.raises(RuntimeError):
+            layer_g16.use_int8_weight()
+        with pytest.raises(RuntimeError):
+            layer_g16.use_ascend_g16_weight(g16)
+
+    assert called == ["w4a8", "int8", "g16", "gw4a8", "gint8", "gg16"]

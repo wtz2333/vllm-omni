@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterable
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import torch
 from torch import Tensor, nn
@@ -288,6 +288,9 @@ class Int8Linear(nn.Module):
         return out if self.bias is None else out + self.bias
 
 
+W4A8WeightFormat = Literal["packed_w4a8", "int8", "ascend_g16"]
+
+
 class W4A8Linear(nn.Module):
     """Sign-magnitude W4, G16 integer scales, per-channel scale and input smoothing.
 
@@ -313,18 +316,37 @@ class W4A8Linear(nn.Module):
         self.register_buffer("channel_scale", torch.empty(out_features, dtype=torch.float32))
         self.register_buffer("inv_smooth", torch.empty(padded, dtype=torch.float32))
         self.bias = nn.Parameter(torch.empty(out_features, dtype=dtype)) if bias else None
+        self._weight_format: W4A8WeightFormat = "packed_w4a8"
+
+    @property
+    def weight_format(self) -> W4A8WeightFormat:
+        return self._weight_format
 
     def use_int8_weight(self) -> None:
         """Hold the weight expanded to INT8 for a cuBLAS product: same bits, twice the bytes."""
+        if self._weight_format != "packed_w4a8":
+            raise RuntimeError(f"Cannot expand W4A8 weights from format {self._weight_format!r}")
         self.weight = expand_w4a8_weight(self.weight, self.group_scale)
         self.group_scale = None
+        self._weight_format = "int8"
+
+    def use_ascend_g16_weight(self, weight: Tensor) -> None:
+        """Store a prepacked Ascend G16 cache tensor for native grouped-matmul execution."""
+        if self._weight_format != "packed_w4a8":
+            raise RuntimeError(f"Cannot load Ascend G16 weights from format {self._weight_format!r}")
+        if weight.dtype != torch.int32 or weight.ndim != 3:
+            raise ValueError(
+                f"Ascend G16 weight must be a 3D int32 tensor, got dtype={weight.dtype} shape={tuple(weight.shape)}"
+            )
+        self.weight = weight
+        self._weight_format = "ascend_g16"
 
     def forward(self, x: Tensor) -> Tensor:
         if x.shape[-1] != self.in_features:
             raise ValueError(f"Expected {self.in_features} input channels, got {x.shape[-1]}")
-        if self.weight.dtype == torch.int8:
+        if self._weight_format == "int8":
             out = int8_weight_linear(x, self.weight, self.channel_scale, self.inv_smooth)
-        elif self.weight.dtype == torch.int32:
+        elif self._weight_format == "ascend_g16":
             from vllm_omni.platforms.npu.models.vidu_s3 import native_g16_linear
 
             out_channels = self.group_scale.shape[-2]
@@ -343,7 +365,7 @@ class W4A8Linear(nn.Module):
         if x.shape[-1] != self.in_features:
             raise ValueError(f"Expected {self.in_features} input channels, got {x.shape[-1]}")
         # A 16K-wide reduction with GELU was slower than separate kernels on A100.
-        if self.weight.dtype != torch.uint8 or not x.is_cuda or self.in_features > 8192:
+        if self._weight_format != "packed_w4a8" or not x.is_cuda or self.in_features > 8192:
             return self.forward(F.gelu(x))
         out = w4a8_linear(x, self.weight, self.group_scale, self.channel_scale, self.inv_smooth, apply_gelu=True)
         return out if self.bias is None else out + self.bias
@@ -365,6 +387,11 @@ class GroupedW4A8Linear(nn.Module):
         )
         self.register_buffer("channel_scale", torch.empty(num_experts, out_features, dtype=torch.float32))
         self.register_buffer("inv_smooth", torch.empty(num_experts, padded, dtype=torch.float32))
+        self._weight_format: W4A8WeightFormat = "packed_w4a8"
+
+    @property
+    def weight_format(self) -> W4A8WeightFormat:
+        return self._weight_format
 
     def use_int8_weight(self, experts_per_slice: int = 16) -> None:
         """Hold the expert weights expanded to INT8: same bits, about twice the bytes, no decoding per product.
@@ -372,6 +399,8 @@ class GroupedW4A8Linear(nn.Module):
         The expansion goes through INT32 temporaries, so it runs a few experts
         at a time to keep the transient memory small.
         """
+        if self._weight_format != "packed_w4a8":
+            raise RuntimeError(f"Cannot expand grouped W4A8 weights from format {self._weight_format!r}")
         experts, out_features, half = self.weight.shape
         expanded = torch.empty((experts, out_features, 2 * half), device=self.weight.device, dtype=torch.int8)
         for start in range(0, experts, experts_per_slice):
@@ -381,13 +410,25 @@ class GroupedW4A8Linear(nn.Module):
             expanded[start:stop] = expand_w4a8_weight(weight, group_scale).view(stop - start, out_features, -1)
         self.weight = expanded
         self.group_scale = None
+        self._weight_format = "int8"
+
+    def use_ascend_g16_weight(self, weight: Tensor) -> None:
+        """Store a prepacked Ascend G16 cache tensor for native grouped-matmul execution."""
+        if self._weight_format != "packed_w4a8":
+            raise RuntimeError(f"Cannot load Ascend G16 weights from format {self._weight_format!r}")
+        if weight.dtype != torch.int32 or weight.ndim != 3:
+            raise ValueError(
+                f"Ascend G16 weight must be a 3D int32 tensor, got dtype={weight.dtype} shape={tuple(weight.shape)}"
+            )
+        self.weight = weight
+        self._weight_format = "ascend_g16"
 
     def forward(self, x: Tensor, routing: ExpertRouting, *, gather: bool = False) -> Tensor:
         from .kernels.moe_gemm import grouped_int8_weight_linear, grouped_w4a8_linear
 
         if x.shape[-1] != self.in_features:
             raise ValueError(f"Expected {self.in_features} input channels, got {x.shape[-1]}")
-        if self.weight.dtype == torch.int8:
+        if self._weight_format == "int8":
             return grouped_int8_weight_linear(
                 x,
                 self.weight,
@@ -396,7 +437,7 @@ class GroupedW4A8Linear(nn.Module):
                 routing,
                 gather=gather,
             )
-        if self.weight.dtype == torch.int32:
+        if self._weight_format == "ascend_g16":
             from vllm_omni.platforms.npu.models.vidu_s3 import native_g16_moe
 
             return native_g16_moe(

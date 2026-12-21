@@ -443,7 +443,7 @@ def load_native_w4_cache(model: nn.Module, checkpoint: Path, *, tp_rank: int, tp
         stored = torch.from_file(str(path), shared=False, size=count, dtype=torch.int32).view(packed_shape)
         if original != expected:
             stored = stored[tp_rank]
-        module.weight = stored.unsqueeze(0) if stored.ndim == 2 else stored
+        module.use_ascend_g16_weight(stored.unsqueeze(0) if stored.ndim == 2 else stored)
     if tp_rank == 0:
         logger.info("Loaded Vidu Pro Ascend G16 cache", extra={"cache_dir": str(root)})
 
