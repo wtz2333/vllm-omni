@@ -231,6 +231,7 @@ def test_warm_up_gemm_tiles_visits_packed_shapes_once(monkeypatch):
     model.add_module("moe", moe)
     platform = SimpleNamespace(is_cuda=lambda: True, get_device_capability=lambda index: (9, 0))
     monkeypatch.setattr(gemm, "current_omni_platform", platform)
+    monkeypatch.setattr(moe_backbone, "current_omni_platform", platform)
     tensors = SimpleNamespace(
         uint8=torch.uint8,
         int32=torch.int32,

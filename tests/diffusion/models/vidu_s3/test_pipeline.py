@@ -2397,6 +2397,85 @@ def test_vidu_s3_fp8_linear_and_sm90_int8_config_validation(tmp_path, monkeypatc
     with pytest.raises(ValueError, match="sm90_int8_kernel must be a boolean"):
         ViduS3Pipeline(od_config=bad_sm90_config)
 
+    with pytest.raises(ValueError, match="SM90"):
+        ViduS3Pipeline(
+            od_config=OmniDiffusionConfig(
+                model=str(root),
+                dtype=torch.bfloat16,
+                enforce_eager=True,
+                model_config={"model_variant": "avatar-mini", "sm90_int8_kernel": True},
+            )
+        )
+
+    from vllm_omni.diffusion.models.vidu_s3.kernels import int8_sm90
+
+    monkeypatch.setattr(int8_sm90, "sm90_int8_supported", lambda device: True)
+    monkeypatch.setattr(int8_sm90, "fp8_linear_supported", lambda device: True)
+    with pytest.raises(ValueError, match="INT8 stage"):
+        ViduS3Pipeline(
+            od_config=OmniDiffusionConfig(
+                model=str(root),
+                dtype=torch.bfloat16,
+                enforce_eager=True,
+                model_config={
+                    "model_variant": "avatar-mini",
+                    "backbone_precision": "bf16",
+                    "refiner_precision": "bf16",
+                    "sm90_int8_kernel": True,
+                },
+            )
+        )
+    with pytest.raises(ValueError, match="INT8 stage"):
+        ViduS3Pipeline(
+            od_config=OmniDiffusionConfig(
+                model=str(root),
+                dtype=torch.bfloat16,
+                enforce_eager=True,
+                model_config={
+                    "model_variant": "avatar-mini",
+                    "fp8_linear": "all",
+                    "sm90_int8_kernel": True,
+                },
+            )
+        )
+    sm90_pipe = ViduS3Pipeline(
+        od_config=OmniDiffusionConfig(
+            model=str(root),
+            dtype=torch.bfloat16,
+            enforce_eager=True,
+            model_config={"model_variant": "avatar-mini", "fp8_linear": "refiner", "sm90_int8_kernel": True},
+        )
+    )
+    assert sm90_pipe.sm90_int8_kernel is True
+
+    with pytest.raises(ValueError, match="stage_residency"):
+        ViduS3Pipeline(
+            od_config=OmniDiffusionConfig(
+                model=str(root),
+                dtype=torch.bfloat16,
+                enforce_eager=True,
+                model_config={"model_variant": "avatar-mini", "stage_residency": "typo"},
+            )
+        )
+
+    from vllm_omni.diffusion.models.vidu_s3 import utils as vidu_utils
+
+    assert vidu_utils.is_accelerator_device(_DeviceDouble("cuda", 0)) is True
+    assert vidu_utils.is_accelerator_device(_DeviceDouble("musa", 0)) is True
+    assert vidu_utils.is_accelerator_device(_DeviceDouble("npu", 0)) is True
+    assert vidu_utils.is_accelerator_device(torch.device("cpu")) is False
+
+    monkeypatch.setattr(vidu_utils.torch, "version", SimpleNamespace(cuda="12.4", hip=None))
+    monkeypatch.setattr(vidu_utils, "current_omni_platform", _FakePlatform(cuda=True))
+    assert vidu_utils.is_nvidia_cuda_device(_DeviceDouble("cuda", 0)) is True
+    assert vidu_utils.is_nvidia_cuda_device(_DeviceDouble("npu", 0)) is False
+    assert vidu_utils.is_nvidia_cuda_device(_DeviceDouble("musa", 0)) is False
+    monkeypatch.setattr(vidu_utils, "current_omni_platform", _FakePlatform(rocm=True))
+    assert vidu_utils.is_nvidia_cuda_device(_DeviceDouble("cuda", 0)) is False
+    monkeypatch.setattr(vidu_utils.torch, "version", SimpleNamespace(cuda=None, hip="6.2"))
+    monkeypatch.setattr(vidu_utils, "current_omni_platform", _FakePlatform(cuda=True))
+    assert vidu_utils.is_nvidia_cuda_device(_DeviceDouble("cuda", 0)) is False
+
     default_pipe = ViduS3Pipeline(
         od_config=OmniDiffusionConfig(
             model=str(root),
