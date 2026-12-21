@@ -592,12 +592,11 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
 
         The ranks run their collectives together, so one rank that reloads each
         stage sets the pace for all of them: residency is all or none. Only
-        GPU devices are measured; every rank shares the device type, so on
-        any other device all of them answer False without a collective. A rank
-        that cannot measure its room votes False, so every rank still reaches
-        the reduction.
+        accelerator devices are measured; every rank shares the device type, so
+        on CPU all of them answer False without a collective. A rank that cannot
+        measure its room votes False, so every rank still reaches the reduction.
         """
-        if not is_gpu_device(self.device):
+        if self.device.type != "npu" and not is_gpu_device(self.device):
             return False
         try:
             extra_working_bytes = (AVATAR_GRAPH_POOL_BYTES if self.avatar_cuda_graph else 0) + (
@@ -1347,7 +1346,7 @@ def models_fit_resident(
     card is already taken. ``RESIDENT_WORKING_BYTES`` stands for the activations,
     KV windows and allocator slack a request needs beside the weights.
     """
-    if not is_gpu_device(device):
+    if device.type != "npu" and not is_gpu_device(device):
         return False
     weights = wan_vae.stat().st_size
     for directory in (checkpoint.backbone, checkpoint.refiner):

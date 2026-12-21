@@ -143,21 +143,13 @@ def groupwise_int8_linear(
 
 
 def fused_attention_bnsd(query: Tensor, key: Tensor, value: Tensor) -> Tensor:
-    """Run unmasked BNSD attention with the Ascend fused operator."""
-    import torch_npu
+    """Run unmasked BNSD attention with the Ascend fused operator.
 
-    if query.dtype == torch.bfloat16 and max(query.shape[-2], key.shape[-2]) <= 65535 and not is_a5(query.device):
-        return torch_npu.npu_fused_infer_attention_score(
-            query.contiguous(),
-            key.contiguous(),
-            value.contiguous(),
-            num_heads=query.shape[1],
-            num_key_value_heads=key.shape[1],
-            input_layout="BNSD",
-            scale=query.shape[-1] ** -0.5,
-            pre_tokens=65535,
-            next_tokens=65535,
-        )[0]
+    All Ascend families (910B2, 910B4, A5) share ``npu_fusion_attention``: it is
+    bit-exact with PyTorch SDPA, avoids the 65535 sequence-length cap of FIA,
+    and avoids chip-specific branching.
+    """
+    import torch_npu
 
     return torch_npu.npu_fusion_attention(
         query.contiguous(),
