@@ -66,6 +66,21 @@ def is_gpu_device(device: torch.device) -> bool:
     return device.type in _GPU_DEVICE_TYPES
 
 
+def is_accelerator_device(device: torch.device) -> bool:
+    """Return True for supported accelerator devices (CUDA/ROCm, MUSA, and Ascend NPU)."""
+    return device.type == "npu" or is_gpu_device(device)
+
+
+def is_nvidia_cuda_device(device: torch.device) -> bool:
+    """Return True when *device* is an NVIDIA CUDA GPU (excluding ROCm)."""
+    return (
+        device.type == "cuda"
+        and (current_omni_platform is None or current_omni_platform.is_cuda())
+        and torch.version.cuda is not None
+        and getattr(torch.version, "hip", None) is None
+    )
+
+
 def same_device(left: torch.device, right: torch.device) -> bool:
     """Return True when *left* and *right* refer to the same runtime device."""
     if left.type != right.type:

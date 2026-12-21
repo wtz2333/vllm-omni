@@ -2381,6 +2381,43 @@ def test_vidu_s3_fp8_linear_and_sm90_int8_config_validation(tmp_path, monkeypatc
     with pytest.raises(ValueError, match="sm90_int8_kernel must be a boolean"):
         ViduS3Pipeline(od_config=bad_sm90_config)
 
+    from vllm_omni.diffusion.models.vidu_s3 import utils as vidu_utils
+    from vllm_omni.diffusion.models.vidu_s3.kernels import int8_sm90
+
+    def _build(**mc):
+        return ViduS3Pipeline(
+            od_config=OmniDiffusionConfig(
+                model=str(root),
+                dtype=torch.bfloat16,
+                enforce_eager=True,
+                model_config={"model_variant": "avatar-mini", **mc},
+            )
+        )
+
+    with pytest.raises(ValueError, match="SM90"):
+        _build(sm90_int8_kernel=True)
+    monkeypatch.setattr(int8_sm90, "sm90_int8_supported", lambda device: True)
+    monkeypatch.setattr(int8_sm90, "fp8_linear_supported", lambda device: True)
+    with pytest.raises(ValueError, match="INT8 stage"):
+        _build(backbone_precision="bf16", refiner_precision="bf16", sm90_int8_kernel=True)
+    with pytest.raises(ValueError, match="INT8 stage"):
+        _build(fp8_linear="all", sm90_int8_kernel=True)
+    assert _build(fp8_linear="refiner", sm90_int8_kernel=True).sm90_int8_kernel is True
+    with pytest.raises(ValueError, match="stage_residency"):
+        _build(stage_residency="typo")
+
+    devices = (_DeviceDouble("cuda", 0), _DeviceDouble("musa", 0), _DeviceDouble("npu", 0), torch.device("cpu"))
+    assert [vidu_utils.is_accelerator_device(d) for d in devices] == [True, True, True, False]
+    monkeypatch.setattr(vidu_utils.torch, "version", SimpleNamespace(cuda="12.4", hip=None))
+    monkeypatch.setattr(vidu_utils, "current_omni_platform", _FakePlatform(cuda=True))
+    assert vidu_utils.is_nvidia_cuda_device(_DeviceDouble("cuda", 0)) is True
+    assert not vidu_utils.is_nvidia_cuda_device(_DeviceDouble("npu", 0))
+    monkeypatch.setattr(vidu_utils, "current_omni_platform", _FakePlatform(rocm=True))
+    assert not vidu_utils.is_nvidia_cuda_device(_DeviceDouble("cuda", 0))
+    monkeypatch.setattr(vidu_utils.torch, "version", SimpleNamespace(cuda=None, hip="6.2"))
+    monkeypatch.setattr(vidu_utils, "current_omni_platform", _FakePlatform(cuda=True))
+    assert not vidu_utils.is_nvidia_cuda_device(_DeviceDouble("cuda", 0))
+
     default_pipe = ViduS3Pipeline(
         od_config=OmniDiffusionConfig(
             model=str(root),

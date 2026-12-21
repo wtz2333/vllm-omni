@@ -30,8 +30,8 @@ from .utils import (
     gather_heads,
     gather_sequence,
     heads_to_sequence,
+    is_accelerator_device,
     is_gpu_collective_backend,
-    is_gpu_device,
     is_gpu_tensor,
     resolve_gpu_device,
     sequence_counts,
@@ -105,7 +105,7 @@ class ViduS3DenseRefiner(nn.Module):
         if dtype != torch.bfloat16 and not (isinstance(dtype, str) and dtype.lower() == "bf16"):
             raise ValueError("Refiner requires BF16 activations")
         self.device = resolve_gpu_device(device)
-        if self.device.type != "npu" and not is_gpu_device(self.device):
+        if not is_accelerator_device(self.device):
             raise ValueError("Refiner requires a GPU or Ascend NPU device")
         self.task, self.gemm_backend, self.dtype = task, gemm_backend, torch.bfloat16
         self.cp_group = cp_group

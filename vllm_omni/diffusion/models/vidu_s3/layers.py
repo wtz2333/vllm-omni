@@ -14,7 +14,7 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from .kernels.gemm import expand_w4a8_weight, int8_weight_linear, w4a8_linear
-from .utils import is_gpu_tensor
+from .utils import is_gpu_tensor, is_nvidia_cuda_device
 
 if TYPE_CHECKING:
     from .kernels.moe_gemm import ExpertRouting
@@ -142,7 +142,7 @@ class GatedMLP(nn.Module):
             self.tp_group is None
             and isinstance(self.linear_fc2, Int8Linear)
             and self.linear_fc2._fp8_weight_t is not None
-            and projected.device.type == "cuda"
+            and is_nvidia_cuda_device(projected.device)
         ):
             return self.linear_fc2(projected, swiglu=True)
         if projected.device.type == "npu":

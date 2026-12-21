@@ -113,6 +113,7 @@ from .utils import (
     ViduS3AvatarRefinerRequest,
     ViduS3EditingBackboneRequest,
     ViduS3EditingRefinerRequest,
+    is_accelerator_device,
     is_gpu_device,
     out_of_memory,
     parse_prompt_timeline,
@@ -379,8 +380,8 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         if od_config.step_execution and (type(self.ar_grid_tokens) is not int or self.ar_grid_tokens <= 0):
             raise ValueError("ar_diffusion_max_grid_tokens must be a positive integer")
         self.stage_residency = cfg.get("stage_residency", "auto")
-        if od_config.step_execution and self.stage_residency not in ("auto", "resident", "cpu_offload"):
-            raise ValueError("Vidu S3 realtime stage_residency must be auto, resident or cpu_offload")
+        if self.stage_residency not in ("auto", "resident", "cpu_offload"):
+            raise ValueError("Vidu S3 stage_residency must be auto, resident or cpu_offload")
         self.avatar_cuda_graph = cfg.get("avatar_cuda_graph", False)
         if type(self.avatar_cuda_graph) is not bool:
             raise ValueError("model_config.avatar_cuda_graph must be a boolean")
@@ -418,6 +419,15 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         sm90_int8_kernel = cfg.get("sm90_int8_kernel", False)
         if not isinstance(sm90_int8_kernel, bool):
             raise ValueError("sm90_int8_kernel must be a boolean")
+        if sm90_int8_kernel:
+            from .kernels.int8_sm90 import sm90_int8_supported
+
+            if not sm90_int8_supported(self.device):
+                raise ValueError("Vidu S3 sm90_int8_kernel requires an NVIDIA SM90 CUDA GPU")
+            backbone_uses_int8 = self.checkpoint.backbone_precision == "int8" and self.fp8_linear != "all"
+            refiner_uses_int8 = self.checkpoint.refiner_precision == "int8" and self.fp8_linear == "off"
+            if not (backbone_uses_int8 or refiner_uses_int8):
+                raise ValueError("Vidu S3 sm90_int8_kernel=True requires an INT8 stage not overridden by fp8_linear")
         self.sm90_int8_kernel = sm90_int8_kernel
         enable_vae_fast_path = cfg.get(
             "enable_vae_fast_path",
@@ -592,7 +602,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         on CPU all of them answer False without a collective. A rank that cannot
         measure its room votes False, so every rank still reaches the reduction.
         """
-        if self.device.type != "npu" and not is_gpu_device(self.device):
+        if not is_accelerator_device(self.device):
             return False
         try:
             extra_working_bytes = (AVATAR_GRAPH_POOL_BYTES if self.avatar_cuda_graph else 0) + (
@@ -1350,7 +1360,7 @@ def models_fit_resident(
     card is already taken. ``RESIDENT_WORKING_BYTES`` stands for the activations,
     KV windows and allocator slack a request needs beside the weights.
     """
-    if device.type != "npu" and not is_gpu_device(device):
+    if not is_accelerator_device(device):
         return False
     weights = wan_vae.stat().st_size
     for directory in (checkpoint.backbone, checkpoint.refiner):

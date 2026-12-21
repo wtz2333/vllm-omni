@@ -17,23 +17,21 @@ import torch
 from filelock import FileLock
 from vllm.logger import init_logger
 
+from ..utils import is_nvidia_cuda_device
+
 logger = init_logger(__name__)
 
 _SM90_MODULE: Any = None
 
 
-def _is_nvidia_cuda(device: torch.device) -> bool:
-    return device.type == "cuda" and torch.version.cuda is not None and getattr(torch.version, "hip", None) is None
-
-
 def sm90_int8_supported(device: torch.device) -> bool:
     """Return True when the device is an NVIDIA SM90 CUDA GPU."""
-    return _is_nvidia_cuda(device) and torch.cuda.get_device_capability(device) == (9, 0)
+    return is_nvidia_cuda_device(device) and torch.cuda.get_device_capability(device) == (9, 0)
 
 
 def fp8_linear_supported(device: torch.device) -> bool:
     """Return True when the device is an NVIDIA CUDA GPU with SM89+ FP8 tensor-core support."""
-    return _is_nvidia_cuda(device) and torch.cuda.get_device_capability(device) >= (8, 9)
+    return is_nvidia_cuda_device(device) and torch.cuda.get_device_capability(device) >= (8, 9)
 
 
 def _find_cutlass_include() -> tuple[str | None, str]:
