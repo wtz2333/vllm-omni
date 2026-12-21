@@ -218,6 +218,8 @@ class ViduS3DenseRefiner(nn.Module):
         video = video.to(self.device, torch.float32)
         window = video if first else torch.cat((previous, video), dim=2)
         first_new = start + int(avatar and first)
+        # Keep official CUDA device RNG parity while using CPU RNG on NPU so
+        # Ascend chip families (e.g. 910B vs A5) stay deterministic across chips.
         noise_device = torch.device("cpu") if self.device.type == "npu" else self.device
         with torch.autocast(self.device.type, enabled=False):
             state = self.upscaler(window)

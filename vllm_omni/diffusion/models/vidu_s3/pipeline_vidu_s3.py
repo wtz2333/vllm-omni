@@ -567,6 +567,10 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         """
         if self.loaded:
             return
+        if self.device.type == "npu" and current_omni_platform.is_npu():
+            from vllm_omni.platforms.npu.models.vidu_s3 import configure_runtime_settings
+
+            configure_runtime_settings()
         self.checkpoint.validate()  # check shard files now that we need them
         conditioning_rank = get_world_group().rank_in_group == 0
 
@@ -850,14 +854,6 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
     # ── forward ──────────────────────────────────────────────────────────────
 
     def forward(self, request: DiffusionRequestBatch) -> DiffusionOutput:
-        if self.device.type == "npu":
-            from vllm_omni.platforms.npu.models.vidu_s3 import fast_runtime_settings
-
-            with fast_runtime_settings():
-                return self._forward(request)
-        return self._forward(request)
-
-    def _forward(self, request: DiffusionRequestBatch) -> DiffusionOutput:
         self.ensure_loaded()
         if request.is_dummy_run():
             return DiffusionOutput(output=None)

@@ -8,7 +8,6 @@ import hashlib
 import json
 import math
 from collections.abc import Iterable, Iterator
-from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -34,20 +33,13 @@ def _is_910b(device: torch.device) -> bool:
     return str(torch_npu.npu.get_device_name(device)).startswith("Ascend910B")
 
 
-@contextmanager
-def fast_runtime_settings() -> Iterator[None]:
-    """Use ACLNN kernels for this request and restore the TorchNPU process settings."""
+def configure_runtime_settings() -> None:
+    """Disable TorchNPU internal formats and JIT compilation for Vidu S3 workers."""
     import torch_npu
 
-    with ExitStack() as restore:
-        # TorchNPU exposes the internal-format flag via a write-only property.
-        if torch_npu._C._npu_getOption("ALLOW_INTERNAL_FORMAT") != b"disable":
-            restore.callback(setattr, torch.npu.config, "allow_internal_format", True)
-            torch.npu.config.allow_internal_format = False
-        if not torch.npu.is_jit_compile_false():
-            restore.callback(torch.npu.set_compile_mode, jit_compile=True)
-            torch.npu.set_compile_mode(jit_compile=False)
-        yield
+    torch_npu.npu.config.allow_internal_format = False
+    if not torch_npu.npu.is_jit_compile_false():
+        torch_npu.npu.set_compile_mode(jit_compile=False)
 
 
 def fused_swiglu(projected: Tensor) -> Tensor:
