@@ -740,8 +740,11 @@ def test_vidu_int8_tile_keeps_small_groups_on_musa_fallback():
 
 def test_editing_probe_and_load_video_fallback_to_pyav_without_ffmpeg(tmp_path, monkeypatch):
     pytest.importorskip("av")
+    from vllm_omni.diffusion.models.vidu_s3 import conditioning
     from vllm_omni.diffusion.models.vidu_s3.conditioning import load_video, probe_editing_source
     from vllm_omni.diffusion.utils.media_utils import mux_video_audio_bytes
+
+    monkeypatch.setattr(conditioning, "VIDEO_BATCH", 4)
 
     video_path = tmp_path / "synthetic_24fps.mp4"
     raw_frames = np.zeros((10, 360, 640, 3), dtype=np.uint8)
@@ -3635,3 +3638,63 @@ def test_vidu_s3_npu_runtime_settings_configured_on_load(avatar_audio_pipeline, 
     pipeline.ensure_loaded()
     pipeline.ensure_loaded()
     assert configured == ["called"]
+
+
+def test_dac_audio_vae_loads_legacy_and_parametrized_weight_norm(tmp_path):
+    import warnings
+
+    from safetensors.torch import save_file
+
+    from vllm_omni.diffusion.models.vidu_s3.conditioning import DacAudioVAE, DACEncoderWrapper
+
+    enc_cfg = {"in_channels": 2, "latent_dim": 8, "d_model": 4, "strides": [2]}
+    raw = {f"encoder.{k}": v.detach().clone() for k, v in DACEncoderWrapper(**enc_cfg).state_dict().items()}
+    legacy = {
+        (
+            k
+            if k.startswith("encoder.encoder.block.0.")
+            else k.replace(".parametrizations.weight.original0", ".weight_g").replace(
+                ".parametrizations.weight.original1", ".weight_v"
+            )
+        ): v
+        for k, v in raw.items()
+    }
+    cfg = {"sample_rate": 48000, "downsampling_ratio": 2, "io_channels": 2, "latent_dim": 4, "encoder": enc_cfg}
+    audio = torch.randn(1, 2, 32)
+    outputs = []
+    for name, weights in (("parametrized", raw), ("legacy", legacy)):
+        ckpt = tmp_path / name
+        ckpt.mkdir()
+        (ckpt / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+        save_file(weights, str(ckpt / "model.safetensors"))
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", FutureWarning)
+            dac = DacAudioVAE(str(ckpt), device="cpu")
+        assert not [w for w in caught if "weight_norm" in str(w.message)]
+        outputs.append(dac.encode(audio))
+    torch.testing.assert_close(outputs[0], outputs[1], atol=0.0, rtol=0.0)
+
+
+def test_swiglu_int8_linear_npu_preserves_intermediate_dtype(monkeypatch):
+    from vllm_omni.diffusion.models.vidu_s3.kernels import gemm
+    from vllm_omni.platforms.npu.models import vidu_s3 as npu_vidu_s3
+
+    seen: list[torch.dtype] = []
+
+    def fake_npu(t: torch.Tensor):
+        return SimpleNamespace(
+            _t=t, device=_DeviceDouble("npu", 0), dtype=t.dtype, shape=t.shape, float=lambda: fake_npu(t.float())
+        )
+
+    monkeypatch.setattr(gemm, "_validate_int8_linear_inputs", lambda *a: (64, 1))
+    monkeypatch.setattr(npu_vidu_s3, "fused_swiglu", lambda x: x._t[..., :64].clone())
+    monkeypatch.setattr(
+        gemm,
+        "int8_linear",
+        lambda hidden, w, ws: (seen.append(hidden.dtype), torch.zeros(2, 64, dtype=hidden.dtype))[1],
+    )
+    gate_up = fake_npu(torch.zeros(2, 128, dtype=torch.bfloat16))
+    weight, scale = torch.zeros(64, 64, dtype=torch.int8), torch.ones(64, 1, dtype=torch.float32)
+    assert gemm.swiglu_int8_linear(gate_up, weight, scale, cast_intermediate=True).dtype == torch.bfloat16
+    assert gemm.swiglu_int8_linear(gate_up, weight, scale, cast_intermediate=False).dtype == torch.bfloat16
+    assert seen == [torch.bfloat16, torch.float32]
