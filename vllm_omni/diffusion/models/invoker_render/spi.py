@@ -33,6 +33,14 @@ def latent_to_frame_index(latent_index: int) -> int:
     return clip * 17 + (0 if offset == 0 else 1 + 4 * (offset - 1))
 
 
+def validate_decode_cursor(decoder: DecodeState | DecodeStateSnapshot, delivered: int, committed_stop: int) -> None:
+    """A pending unpaired latent belongs to the checkpoint, not to the displayed frame range."""
+    if decoder.finished or decoder.position + int(decoder.pending is not None) != committed_stop:
+        raise ValueError("Invoker decoder is not at the non-terminal commit boundary")
+    if latent_to_frame_index(decoder.position) != delivered:
+        raise ValueError("Invoker delivered frames disagree with the decoder cursor")
+
+
 def _clone_tensor(tensor: torch.Tensor, device: torch.device | str | None) -> torch.Tensor:
     dst = tensor.device if device is None else torch.device(device)
     return tensor.detach().to(device=dst).clone().contiguous()

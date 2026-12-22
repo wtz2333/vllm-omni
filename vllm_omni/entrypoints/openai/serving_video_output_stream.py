@@ -15,6 +15,9 @@ Protocol:
         }
         {"type": "session.playback", "position_seconds": 1.25}  # opt-in playback feedback
         {"type": "session.stop"}
+        {"type": "session.pause", "drain": true, "ack_timeout_s": 30}
+        {"type": "client.present_ack", "last_frame_index": 114, "rgba_sha256": "..."}
+        {"type": "session.reconnect", "world_id": "...", "session_token": "..."}
         {"type": "session.ping"}  # optional; refreshes stall clock
 
     Server -> Client:
@@ -30,8 +33,11 @@ Protocol:
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import math
+import re
+import secrets
 import time
 import uuid
 from collections.abc import AsyncGenerator, Iterator
@@ -39,7 +45,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import aclosing, suppress
 from http import HTTPStatus
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Protocol, cast
 
 import anyio
 import numpy as np
@@ -90,11 +96,114 @@ _MAX_INTERACTION_HISTORY_SIZE = 4096
 _MAX_CONTROL_RESPONSE_QUEUE_SIZE = 64
 
 
+class PauseBackend(Protocol):
+    """Application-owned staging and publication, separate from transport teardown."""
+
+    def restore_boundary(self, world_id: str) -> dict[str, int]: ...
+
+    async def stage(self, world_id: str, request_id: str, boundary: dict[str, Any]) -> Any: ...
+
+    async def publish(self, ticket: Any, receipt: dict[str, Any]) -> None: ...
+
+    async def discard(self, ticket: Any) -> None: ...
+
+
+def _muxed_frames(data: bytes) -> int:
+    import av
+
+    with av.open(io.BytesIO(data), format="mp4") as container:
+        return sum(packet.size > 0 for packet in container.demux(video=0))
+
+
+class _PauseSession:
+    """All cursors are exclusive. Replays include the initialization segment for a fresh decoder."""
+
+    def __init__(self, backend: PauseBackend, world: str, request_id: str):
+        self.backend = backend
+        self.world = world
+        self.request_id = request_id
+        self.token = secrets.token_urlsafe(32)
+        self.requested = asyncio.Event()
+        self.wake = asyncio.Event()
+        self.disconnected = False
+        self.timeout = 30.0
+        self.pending = False
+        self.attached = True
+        self.ticket: Any = None
+        self.fragments: list[tuple[dict[str, Any], bytes]] = []
+        self.boundary: dict[str, Any] = {}
+        self.offset = self.committed = self.submitted = self.flushed = self.presented = 0
+        self.digest: str | None = None
+
+    def cursors(self) -> dict[str, Any]:
+        return dict(
+            model_commit_cursor=self.committed,
+            encoder_submitted_cursor=self.submitted,
+            encoder_flushed_cursor=self.flushed,
+            client_presented_cursor=self.presented,
+            accepted_control_cursor=self.boundary.get("accepted_control_cursor", 0),
+        )
+
+    async def record(self, metadata: dict[str, Any], chunk: bytes) -> None:
+        if metadata["kind"] == "media":
+            start = metadata["source_frame_start"]
+            if start != self.submitted or metadata["source_frame_count"] != metadata["num_frames"]:
+                raise ValueError("Discontinuous model frame range")
+            self.submitted += metadata["num_frames"]
+            if metadata.get("model_commit_cursor") != self.submitted:
+                raise ValueError("Missing clean commit or mismatched decoder cursor")
+            self.committed = self.submitted
+            self.boundary = metadata.copy()
+        self.fragments.append((metadata, chunk))
+        if chunk:
+            data = b"".join(part for _, part in self.fragments)
+            flushed = self.offset + await asyncio.to_thread(_muxed_frames, data)
+            if not self.flushed <= flushed <= self.submitted:
+                raise ValueError("Invalid M4S frame count")
+            self.flushed = flushed
+        metadata.update(self.cursors())
+
+    def acknowledge(self, msg: dict[str, Any]) -> None:
+        index, digest = msg.get("last_frame_index"), msg.get("rgba_sha256")
+        if (
+            type(index) is not int
+            or not self.offset <= index < self.flushed
+            or index + 1 < self.presented
+            or not isinstance(digest, str)
+            or not re.fullmatch("[0-9a-f]{64}", digest)
+            or (index + 1 == self.presented and self.digest != digest)
+        ):
+            raise ValueError("Invalid presentation receipt")
+        self.presented, self.digest = index + 1, digest
+        if self.pending and self.presented == self.committed:
+            self.wake.set()
+
+    def disconnect(self) -> None:
+        self.disconnected = True
+        self.requested.set()
+        self.wake.set()
+
+    def drained(self) -> dict[str, Any]:
+        if self.ticket is None or self.flushed != self.committed or self.flushed == self.offset:
+            raise RuntimeError("Incomplete checkpoint or encoder drain")
+        self.pending = True
+        if self.presented == self.committed and self.digest is not None:
+            self.wake.set()
+        return dict(
+            type="pause_drained_pending_ack",
+            world_id=self.world,
+            request_id=self.request_id,
+            worker_resident=True,
+            **self.cursors(),
+        )
+
+
 class _SessionProgress:
     """Tracks last server-side progress for stall-timeout enforcement."""
 
     def __init__(self) -> None:
         self._last_at = time.monotonic()
+        self.pause: _PauseSession | None = None
 
     def touch(self) -> None:
         self._last_at = time.monotonic()
@@ -114,6 +223,7 @@ class OmniStreamingVideoOutputHandler:
         stall_timeout: float = _DEFAULT_STALL_TIMEOUT,
         start_timeout: float = _DEFAULT_START_TIMEOUT,
         proxy_spec: ProxyStreamSpec | None = None,
+        pause_backend: PauseBackend | None = None,
     ) -> None:
         self._engine_client = engine_client
         self._model_name = model_name
@@ -121,6 +231,13 @@ class OmniStreamingVideoOutputHandler:
         self._stall_timeout = stall_timeout
         self._start_timeout = start_timeout
         self._proxy_spec = proxy_spec
+        self._pause_backend = pause_backend
+        self._pending: dict[tuple[str, str], _PauseSession] = {}
+        self._active: dict[str, _PauseSession] = {}
+
+    def is_draining(self, world_id: str) -> bool:
+        session = self._active.get(world_id)
+        return bool(session and session.requested.is_set()) or any(key[0] == world_id for key in self._pending)
 
     async def warmup(self, request_path: str, *, timeout: float = 180.0) -> None:
         """Drain a configured generation and its encoder before HTTP admission.
@@ -170,6 +287,72 @@ class OmniStreamingVideoOutputHandler:
                     await self._abort_request(request_id)
         logger.info("Streaming video startup warmup completed in %.2f seconds", time.monotonic() - started)
 
+    async def _finish_pause(
+        self,
+        websocket: WebSocket,
+        pause: _PauseSession,
+        send_lock: asyncio.Lock,
+        stop: asyncio.Event,
+        *,
+        replay: bool = False,
+        first_chunk: int = 0,
+    ) -> None:
+        key = pause.world, pause.token
+        drained = pause.drained()
+        self._pending[key] = pause
+        try:
+            if pause.disconnected:
+                return
+            if replay:
+                await websocket.send_json(
+                    dict(
+                        type="video.resume",
+                        request_id=pause.request_id,
+                        world_id=pause.world,
+                        worker_resident=True,
+                        first_chunk=first_chunk,
+                        **pause.cursors(),
+                    )
+                )
+                for metadata, chunk in pause.fragments[first_chunk:]:
+                    await websocket.send_json({**metadata, "replay": True})
+                    await websocket.send_bytes(chunk)
+            await self._send_json(websocket, drained, send_lock)
+            try:
+                async with asyncio.timeout(pause.timeout):
+                    if not replay:
+                        await pause.wake.wait()
+                    while not pause.wake.is_set():
+                        msg = json.loads(await websocket.receive_text())
+                        if not isinstance(msg, dict):
+                            raise ValueError("Expected a presentation receipt")
+                        if msg.get("type") == "session.stop":
+                            stop.set()
+                            break
+                        if msg.get("type") != "client.present_ack":
+                            raise ValueError("Expected client.present_ack")
+                        pause.acknowledge(msg)
+            except asyncio.TimeoutError:
+                await self._send_json(websocket, {**pause.drained(), "ack_timeout": True}, send_lock)
+                return
+            if stop.is_set():
+                await pause.backend.discard(pause.ticket)
+                del self._pending[key]
+                await self._send_json(websocket, {"type": "session.done", "stopped": True}, send_lock)
+            elif not pause.disconnected and pause.presented == pause.committed and pause.digest:
+                receipt = dict(**pause.cursors(), rgba_sha256=pause.digest, worker_resident=True)
+                await pause.backend.publish(pause.ticket, receipt)
+                del self._pending[key]
+                await self._send_json(
+                    websocket,
+                    dict(type="session.done", paused=True, stopped=False, request_id=pause.request_id, **receipt),
+                    send_lock,
+                )
+        except (WebSocketDisconnect, ConnectionError):
+            pause.disconnect()
+        finally:
+            pause.attached = False
+
     async def handle_session(self, websocket: WebSocket) -> None:
         if "vllm.video.timeline.v1" in getattr(websocket, "scope", {}).get("subprotocols", ()):
             await websocket.accept(subprotocol="vllm.video.timeline.v1")
@@ -205,6 +388,7 @@ class OmniStreamingVideoOutputHandler:
         # Single-slot stamp shared with the control loop: when session.stop was
         # received, so session.done can report the cancellation response latency.
         stop_received_at: list[float] = []
+        pause = None
 
         try:
             start = await self._receive_start(websocket)
@@ -241,6 +425,28 @@ class OmniStreamingVideoOutputHandler:
 
             request_id = f"video_stream-{uuid.uuid4().hex}"
             progress = _SessionProgress()
+            if self._pause_backend is not None and proxy is not None:
+                extra = dict(request.extra_params or {})
+                world = extra.get("world_id", request_id)
+                if not isinstance(world, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", world):
+                    raise ValueError("Invalid world_id")
+                if self.is_draining(world):
+                    raise ValueError("World has a pending drain. Use session.reconnect")
+                if world in self._active:
+                    raise ValueError("World already has an active session")
+                pause = progress.pause = _PauseSession(self._pause_backend, world, request_id)
+                self._active[world] = pause
+                if type(extra.get("restore", False)) is not bool:
+                    raise ValueError("restore must be boolean")
+                if extra.get("restore"):
+                    saved = self._pause_backend.restore_boundary(world)
+                    for key in ("generation", "commit_epoch"):
+                        if extra.setdefault(key, saved[key]) != saved[key]:
+                            raise ValueError("Stale restore boundary")
+                    pause.offset = pause.presented = saved["client_presented_cursor"]
+                    pause.committed = pause.submitted = pause.flushed = pause.offset
+                    pause.boundary = saved
+                request.extra_params = dict(extra, world_id=world, stream_request_id=request_id)
             await asyncio.wait_for(
                 self._send_json(
                     websocket,
@@ -249,6 +455,7 @@ class OmniStreamingVideoOutputHandler:
                         "request_id": request_id,
                         "format": output_format,
                         "config": request.model_dump(exclude_none=True),
+                        **({"world_id": pause.world, "session_token": pause.token, **pause.cursors()} if pause else {}),
                         **({"proxy": proxy.start_metadata()} if proxy is not None else {}),
                     },
                     send_lock,
@@ -258,7 +465,9 @@ class OmniStreamingVideoOutputHandler:
             progress.touch()
 
             response_task = asyncio.create_task(
-                self._control_response_loop(websocket, response_queue, send_lock, stop_event, request_id, idle_timeout)
+                self._control_response_loop(
+                    websocket, response_queue, send_lock, stop_event, request_id, idle_timeout, pause=pause
+                )
             )
             interaction_delivery_task = asyncio.create_task(
                 self._interaction_delivery_loop(
@@ -300,19 +509,39 @@ class OmniStreamingVideoOutputHandler:
                         stopped = True
                         break
 
+                    metadata["transport_chunk_index"] = chunks_sent
+                    if pause is not None:
+                        await pause.record(metadata, chunk)
+
                     async def send_chunk() -> None:
                         async with send_lock:
-                            metadata["transport_chunk_index"] = chunks_sent
                             await websocket.send_json(metadata)
                             await websocket.send_bytes(chunk)
 
-                    await asyncio.wait_for(send_chunk(), timeout=idle_timeout)
+                    if pause is None or not pause.disconnected:
+                        try:
+                            await asyncio.wait_for(
+                                send_chunk(), timeout=idle_timeout or (self._stall_timeout if pause else None)
+                            )
+                        except (WebSocketDisconnect, OSError, asyncio.TimeoutError):
+                            if pause is None:
+                                raise
+                            pause.disconnect()
                     chunks_sent += 1
                     progress.touch()
                     if proxy is not None and "source_frames_consumed" in metadata:
-                        if proxy.sequence.consume(metadata["source_frames_consumed"]):
+                        if proxy.sequence.consume(metadata["source_frames_consumed"]) and not (
+                            pause and pause.requested.is_set()
+                        ):
                             response_queue.put_nowait(proxy.credit_message())
 
+            if pause is not None and pause.ticket is not None:
+                generation_done = True
+                if stop_event.is_set():
+                    await pause.backend.discard(pause.ticket)
+                else:
+                    await self._finish_pause(websocket, pause, send_lock, stop_event)
+                    return
             if not stop_event.is_set():
 
                 async def drain_controls() -> None:
@@ -344,6 +573,7 @@ class OmniStreamingVideoOutputHandler:
                         "request_id": request_id,
                         "chunks": chunks_sent,
                         "stopped": stopped or stop_event.is_set(),
+                        **(pause.cursors() if pause else {}),
                         **({"stop_latency_s": time.monotonic() - stop_received_at[0]} if stop_received_at else {}),
                     },
                     send_lock,
@@ -401,6 +631,10 @@ class OmniStreamingVideoOutputHandler:
                     await asyncio.gather(response_task, return_exceptions=True)
                 if request_id is not None and not generation_done:
                     await self._abort_request(request_id)
+                if pause is not None:
+                    self._active.pop(pause.world, None)
+                    if not generation_done and pause.ticket is not None:
+                        await pause.backend.discard(pause.ticket)
 
     async def _handle_timeline(self, websocket: WebSocket, request: VideoGenerationRequest) -> None:
         from vllm_omni.diffusion.models.hy_nomas.processing_hy_nomas import normalize_request
@@ -508,6 +742,21 @@ class OmniStreamingVideoOutputHandler:
             await self._send_error(websocket, "session.start must be a JSON object")
             return None
 
+        if msg.get("type") == "session.reconnect":
+            key = (msg.get("world_id"), msg.get("session_token"))
+            pause = self._pending.get(key) if all(isinstance(x, str) for x in key) else None
+            if pause is None or pause.attached:
+                await self._send_error(websocket, "No detached pending pause for this world and token")
+                return None
+            first = msg.get("first_chunk", 0)
+            if type(first) is not int or not 0 <= first <= len(pause.fragments):
+                await self._send_error(websocket, "Invalid replay cursor")
+                return None
+            pause.attached = True
+            pause.disconnected = False
+            pause.wake.clear()
+            await self._finish_pause(websocket, pause, asyncio.Lock(), asyncio.Event(), replay=True, first_chunk=first)
+            return None
         if msg.get("type") != "session.start":
             await self._send_error(websocket, f"Expected session.start, got: {msg.get('type')}")
             return None
@@ -518,6 +767,8 @@ class OmniStreamingVideoOutputHandler:
             await self._send_error(websocket, str(e))
             return None
 
+        if "world_id" in msg:
+            msg["extra_params"] = dict(msg.get("extra_params") or {}, world_id=msg.pop("world_id"))
         request_data = self._coerce_request_data(msg)
         try:
             request = VideoGenerationRequest(**request_data)
@@ -564,6 +815,7 @@ class OmniStreamingVideoOutputHandler:
         stop_event: asyncio.Event,
         request_id: str,
         timeout: float | None,
+        pause: _PauseSession | None = None,
     ) -> None:
         try:
             while True:
@@ -572,9 +824,16 @@ class OmniStreamingVideoOutputHandler:
                     await asyncio.wait_for(self._send_json(websocket, payload, send_lock), timeout=timeout)
                 finally:
                     response_queue.task_done()
+        except (WebSocketDisconnect, OSError, asyncio.TimeoutError):
+            if pause is not None:
+                pause.disconnect()
+                return
+            stop_event.set()
+            await self._abort_request(request_id)
         except Exception:
             stop_event.set()
             await self._abort_request(request_id)
+            raise
 
     @staticmethod
     async def _send_json(websocket: WebSocket, payload: dict[str, Any], send_lock: asyncio.Lock | None) -> None:
@@ -601,7 +860,8 @@ class OmniStreamingVideoOutputHandler:
     ) -> None:
         try:
             while not stop_event.is_set():
-                if progress.stalled_for(self._stall_timeout):
+                pause = progress.pause
+                if progress.stalled_for(self._stall_timeout) and not (pause and pause.requested.is_set()):
                     stop_event.set()
                     await self._abort_request(request_id)
                     await self._send_error(
@@ -621,6 +881,9 @@ class OmniStreamingVideoOutputHandler:
                 except asyncio.TimeoutError:
                     continue
                 except WebSocketDisconnect:
+                    if pause is not None and proxy is not None and proxy.bootstrap_ready.is_set():
+                        pause.disconnect()
+                        return
                     stop_event.set()
                     await self._abort_request(request_id)
                     return
@@ -652,12 +915,44 @@ class OmniStreamingVideoOutputHandler:
                 if msg_type == "session.stop":
                     if not stop_received_at:
                         stop_received_at.append(time.monotonic())
+                    if pause is not None:
+                        stop_event.set()
+                        pause.wake.set()
                     await self._abort_request(request_id)
                     stop_event.set()
                     return
+                if msg_type == "session.pause":
+                    timeout = msg.get("ack_timeout_s", 30)
+                    if (
+                        pause is None
+                        or proxy is None
+                        or not proxy.bootstrap_ready.is_set()
+                        or proxy.sequence.ended
+                        or msg.get("drain") is not True
+                        or type(timeout) not in (int, float)
+                        or not 0 < timeout < math.inf
+                    ):
+                        response_queue.put_nowait({"type": "error", "message": "Invalid or unsupported drain pause"})
+                        continue
+                    if not pause.requested.is_set():
+                        pause.timeout = timeout
+                        pause.requested.set()
+                        progress.touch()
+                    continue
+                if msg_type == "client.present_ack" and pause is not None:
+                    try:
+                        pause.acknowledge(msg)
+                    except ValueError as exc:
+                        response_queue.put_nowait({"type": "error", "message": str(exc)})
+                    continue
                 if msg_type == "session.ping":
                     progress.touch()
                     response_queue.put_nowait({"type": "session.pong"})
+                    continue
+                if pause is not None and pause.requested.is_set():
+                    if msg_type == "session.proxy.append":
+                        await asyncio.wait_for(websocket.receive_bytes(), timeout=self._start_timeout)
+                    response_queue.put_nowait({"type": "error", "message": "Session is draining"})
                     continue
                 if msg_type == "session.proxy.append" and proxy is not None:
                     try:
@@ -731,6 +1026,12 @@ class OmniStreamingVideoOutputHandler:
                     websocket, f"Unknown message type: {msg_type}", send_lock=send_lock, response_queue=response_queue
                 )
 
+        except (WebSocketDisconnect, OSError, asyncio.TimeoutError):
+            if progress.pause is not None and progress.pause.requested.is_set():
+                progress.pause.disconnect()
+                return
+            stop_event.set()
+            await self._abort_request(request_id)
         except asyncio.QueueFull:
             if not stop_event.is_set():
                 stop_event.set()
@@ -1068,6 +1369,39 @@ class OmniStreamingVideoOutputHandler:
 
         progress.touch()
 
+    async def _until_pause(self, outputs, pause: _PauseSession, proxy: ProxyIngress):
+        # A live engine may already be blocked waiting for another proxy packet.
+        # Only cancel that wait after every accepted packet has committed and been staged.
+        async with aclosing(outputs):
+            while True:
+                next_output = asyncio.create_task(anext(outputs))
+                requested = asyncio.create_task(pause.requested.wait())
+                try:
+                    await asyncio.wait({next_output, requested}, return_when=asyncio.FIRST_COMPLETED)
+                    if (
+                        pause.boundary.get("pause_boundary")
+                        and proxy.sequence.consumed == proxy.sequence.accepted
+                        and not proxy.sequence.ended
+                        and pause.requested.is_set()
+                        and not next_output.done()
+                    ):
+                        pause.ticket = await pause.backend.stage(pause.world, pause.request_id, pause.boundary)
+                        if pause.ticket is None:
+                            raise RuntimeError("Checkpoint staging returned no ticket")
+                        return
+                    try:
+                        if pause.requested.is_set():
+                            result = await asyncio.wait_for(next_output, self._stall_timeout)
+                        else:
+                            result = await next_output
+                    except StopAsyncIteration:
+                        return
+                finally:
+                    requested.cancel()
+                    next_output.cancel()
+                    await asyncio.gather(requested, next_output, return_exceptions=True)
+                yield result
+
     async def _stream_video_bytes(
         self,
         request: VideoGenerationRequest,
@@ -1111,7 +1445,10 @@ class OmniStreamingVideoOutputHandler:
                 raise
 
         try:
-            async for result in self._iter_generation_outputs(prompt, gen_params, request_id, progress):
+            outputs = self._iter_generation_outputs(prompt, gen_params, request_id, progress)
+            if progress.pause is not None and proxy is not None:
+                outputs = self._until_pause(outputs, progress.pause, proxy)
+            async for result in outputs:
                 if result.error:
                     raise RuntimeError(str(result.error))
                 if proxy is not None:
@@ -1444,6 +1781,10 @@ class OmniStreamingVideoOutputHandler:
                     "source_frame_start",
                     "source_frame_count",
                     "source_frames_consumed",
+                    "accepted_control_cursor",
+                    "model_commit_cursor",
+                    "commit_epoch",
+                    "pause_boundary",
                 )
                 if key in stream_metadata
             },

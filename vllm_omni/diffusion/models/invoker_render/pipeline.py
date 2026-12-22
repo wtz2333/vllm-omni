@@ -63,6 +63,7 @@ from .spi import (
     restore_tae_state,
     snapshot_decode_state,
     snapshot_tae_state,
+    validate_decode_cursor,
 )
 from .tae import TAEProxyEncoder, TAEStreamState
 
@@ -478,6 +479,10 @@ class InvokerRenderPipeline(nn.Module, InteractionMixin):
             raise RuntimeError("Cannot export session state while a deferred history commit is pending")
         if session.decoder.finished:
             raise RuntimeError("Cannot export session state at an EOS boundary")
+        last = session.causal.last_committed_window
+        if last is None or last.eos or session.causal.planner.ended:
+            raise RuntimeError("Expected a clean non-terminal commit before export")
+        validate_decode_cursor(session.decoder, session.delivered, last.stop)
         decoder_snapshot = snapshot_decode_state(session.decoder, target_device=target_device)
         tae_snapshot = (
             None if session.tae_state is None else snapshot_tae_state(session.tae_state, target_device=target_device)
@@ -510,6 +515,7 @@ class InvokerRenderPipeline(nn.Module, InteractionMixin):
             raise RuntimeError("Cannot restore session state while a deferred history commit is pending")
         if state_blob.decoder_state is None:
             raise ValueError("Pipeline restore_session_state requires decoder_state in SessionStateBlob")
+        validate_decode_cursor(state_blob.decoder_state, state_blob.delivered_frames, state_blob.last_window.stop)
         source_tp = state_blob.tp_world_size, state_blob.tp_rank, state_blob.decoder_tp
         target_tp = self.tp_world_size, self.tp_rank, self.decoder_tp
         if source_tp != target_tp:
@@ -549,6 +555,26 @@ class InvokerRenderPipeline(nn.Module, InteractionMixin):
     ) -> int:
         if session.pending_history_commit is not None:
             raise RuntimeError("Cannot rebuild session state while a deferred history commit is pending")
+        decoded_stop = planner_position - planner_position % 2
+        warmup_pos = tuple(int(p) for p in decoder_warmup_positions)
+        if (
+            last_window.eos
+            or last_window.stop != planner_position
+            or delivered_frames != latent_to_frame_index(decoded_stop)
+            or (decoded_stop != planner_position and decoded_stop not in clean_latents)
+        ):
+            raise ValueError("Invalid compact decoder boundary")
+        if (
+            len(warmup_pos) % 2
+            or warmup_pos != tuple(range(decoded_stop - len(warmup_pos), decoded_stop))
+            or any(pos not in clean_latents for pos in warmup_pos)
+        ):
+            raise ValueError("Decoder warmup must end at the saved paired cursor")
+        # prepare() installs the bootstrap window's history on the first continuation.
+        # Keep the clean latents for that step without materializing duplicate KV here.
+        bootstrap = last_window.start == 0
+        if bootstrap and any(p not in clean_latents or p not in proxy_latents for p in range(planner_position)):
+            raise ValueError("Incomplete bootstrap history")
         rebuilt_segments = session.causal.rebuild_from_compact_state(
             self._cache(),
             seed=seed,
@@ -560,15 +586,17 @@ class InvokerRenderPipeline(nn.Module, InteractionMixin):
             commit_epoch=commit_epoch,
             last_window=last_window,
             proxy_latents=proxy_latents,
-            clean_latents=clean_latents,
+            clean_latents={0: clean_latents[0]} if bootstrap else clean_latents,
             proxy_prefill_start=proxy_prefill_start,
             max_batch_positions=max_batch_positions,
         )
+        if bootstrap:
+            for pos in range(1, planner_position):
+                session.causal.frames[pos].clean = clean_latents[pos].to(
+                    device=self.device, dtype=session.causal.image.dtype, copy=True
+                )
         session.decoder = self.decoder.start()
-        warmup_pos = tuple(int(p) for p in decoder_warmup_positions)
         if warmup_pos:
-            if len(warmup_pos) % 2 != 0:
-                raise ValueError("decoder_warmup_positions must have an even count for paired decoder warmup")
             session.decoder.position = warmup_pos[0]
             warmup_stack = torch.cat(
                 [
@@ -579,7 +607,10 @@ class InvokerRenderPipeline(nn.Module, InteractionMixin):
             )
             self.decoder.decode_to_device(session.decoder, warmup_stack, eos=False)
         else:
-            session.decoder.position = int(planner_position)
+            session.decoder.position = decoded_stop
+        if decoded_stop != planner_position:
+            pending = clean_latents[decoded_stop].to(device=self.device)
+            session.decoder.pending = pending.transpose(0, 1)[None].float().clone()
         session.tae_state = None
         session.proxy_prefix = None
         session.delivered = int(delivered_frames)
@@ -742,6 +773,7 @@ class InvokerRenderPipeline(nn.Module, InteractionMixin):
         source_start = session.delivered
         defer_commit = (
             queue.paired_packets
+            and not (state.sampling.extra_args or {}).get("stream_request_id")
             and window.start >= 10
             and not window.eos
             and state.sampling.streaming_buffer_seconds is None
@@ -794,6 +826,10 @@ class InvokerRenderPipeline(nn.Module, InteractionMixin):
                         "source_frame_start": source_start,
                         "source_frame_count": len(video),
                         "source_frames_consumed": queue.sequence.consumed,
+                        "accepted_control_cursor": session.restored_source_frames + queue.sequence.consumed,
+                        "model_commit_cursor": source_start if defer_commit else session.delivered,
+                        "commit_epoch": session.causal.committed_epoch,
+                        "pause_boundary": not (window.eos or defer_commit or session.windows or queue.pending),
                     },
                 },
             },
