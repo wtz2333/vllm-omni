@@ -304,6 +304,62 @@ def test_lingbot_like_single_branch_session_reuse_reset_and_close():
     assert pipeline.closes == ["s1"]
 
 
+@pytest.mark.parametrize("failure", [None, "model", "model_retry", "cross"])
+def test_repeated_close_preserves_reused_session_after_release(monkeypatch, failure):
+    pipeline = CapablePipeline(lingbot_like_spec())
+    runner = make_runner(pipeline)
+    cache = runner.kv_cache
+    assert cache is not None
+    old = commit_one_frame(runner, "s1", "main")
+    key = old.adapter("main").request_id
+    text = torch.ones(1, 8, 4, 64)
+    old.populate_cross_attention("main", "text", [(text, text)] * old.num_layers)
+    release = cache.release_cross_attention
+
+    def fail_close(session_id):
+        if session_id == "s1":
+            raise RuntimeError("close failed")
+        release(session_id)
+
+    if failure is None:
+        runner.close_session("s1")
+    else:
+        with monkeypatch.context() as patcher:
+            if failure == "cross":
+                patcher.setattr(cache, "release_cross_attention", fail_close)
+            else:
+                patcher.setattr(pipeline, "close_ar_diffusion_session", fail_close)
+            with pytest.raises(RuntimeError, match="close failed"):
+                runner.close_session("s1")
+        assert old.release_errors == ("RuntimeError: close failed",)
+        if failure == "model_retry":
+            old.release_history("s1")
+            runner.close_session("s1")
+    assert "s1" not in runner._sessions and key not in cache._adapters
+    assert not any(cache.manager.get_block_ids(key))
+    assert ("s1" in cache._cross_sessions) == (failure == "cross")
+
+    new = commit_one_frame(runner, "s1", "main")
+    assert new is not old
+    adapter = new.adapter("main")
+    pages = tuple(tuple(group) for group in cache.manager.get_block_ids(key))
+    assert any(pages)
+    expected = 2 * text
+    new.populate_cross_attention("main", "text", [(expected, expected)] * new.num_layers)
+    receipt = old.release_errors
+    old.close()
+    old.close()
+    assert old.release_errors == receipt
+    assert runner._sessions["s1"] is new
+    assert cache._adapters[key] is adapter
+    assert tuple(tuple(group) for group in cache.manager.get_block_ids(key)) == pages
+    assert new.is_cross_attention_populated("main", "text")
+    for layer in new.get_cross_attention_kv("main", "text"):
+        assert torch.equal(layer["k"], expected)
+        assert torch.equal(layer["v"], expected)
+    runner.close_session("s1")
+
+
 def test_lingbot_like_interleaved_sessions_keep_independent_kv_partitions():
     runner = make_runner(CapablePipeline(lingbot_like_spec(capacity=2)))
     kv = runner.kv_cache

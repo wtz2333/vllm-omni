@@ -393,6 +393,8 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
             self.release_noisy_kv(session_id)
         except Exception as exc:  # noqa: BLE001 - preserve all lifecycle cleanup attempts
             errors.append(exc)
+        if state is not None:
+            state.release_errors = tuple(f"{type(exc).__name__}: {exc}" for exc in errors)
         logger.debug("AR-Diffusion released session=%s reason=%s", session_id, reason)
         if errors:
             if suppress_errors:
