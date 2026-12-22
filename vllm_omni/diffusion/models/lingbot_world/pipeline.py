@@ -1662,6 +1662,8 @@ class LingBotWorldCausalDMDPipeline(
         *,
         step_state: StepRequestState | None = None,
         kv_state: ARDiffusionKVState | None = None,
+        active_prompt: str | None = None,
+        active_prompt_embeds: torch.Tensor | None = None,
     ) -> None:
         kv = self._checkpoint_kv(kv_state)
         session_id = kv.session_id
@@ -1672,6 +1674,10 @@ class LingBotWorldCausalDMDPipeline(
         if saved is not None and saved.pending_encoder_cache is not None:
             raise RuntimeError("Cannot restore LingBot session state while a chunk is in progress")
         generator = None
+        if (active_prompt is None) != (active_prompt_embeds is None) or (
+            active_prompt is not None and step_state is None
+        ):
+            raise ValueError("Restoring a step prompt requires both text and embeddings")
         if step_state is not None:
             if step_state.request_id != session_id or (
                 step_state.total_chunks is not None and blob.chunk_index >= step_state.total_chunks
@@ -1679,8 +1685,18 @@ class LingBotWorldCausalDMDPipeline(
                 raise ValueError("LingBot checkpoint must match an open step request with remaining chunks")
             inputs: _LingBotRequestInputs = step_state.extra["inputs"]
             generator = inputs.generator
-            if blob.text_key != (inputs.prompt, inputs.max_sequence_length, str(self.transformer.dtype)):
+            text = inputs.prompt if active_prompt is None else active_prompt
+            if (
+                not isinstance(text, str)
+                or not text.strip()
+                or not isinstance(blob.text_key, tuple)
+                or len(blob.text_key) != 3
+                or type(blob.text_key[1]) is not int
+                or blob.text_key != (text, inputs.max_sequence_length, str(self.transformer.dtype))
+            ):
                 raise ValueError("LingBot checkpoint text key does not match the step request")
+            if active_prompt_embeds is not None:
+                self._validate_step_prompt(step_state, text, active_prompt_embeds)
         rng_state = copy_tensor(blob.rng_state, "cpu")
         if rng_state.dtype != torch.uint8 or rng_state.ndim != 1:
             raise ValueError("LingBot checkpoint RNG state must be a byte vector")
@@ -1712,12 +1728,15 @@ class LingBotWorldCausalDMDPipeline(
             self._streaming_decode_states[session_id] = decoder
         if step_state is not None:
             assert generator is not None
+            if active_prompt_embeds is not None:
+                self.bind_step_prompt(step_state, text, active_prompt_embeds)
             generator.set_state(rng_state)
             step_state.chunk_index = blob.chunk_index
             step_state.step_index = step_state.step_in_chunk = 0
             step_state.latents = None
             step_state.extra["camera_tail"] = saved.camera_tail
             step_state.extra["camera_pitch"] = saved.camera_pitch
+            step_state.extra.pop("ar_cross_attention", None)
             step_state.extra.pop("ar_diffusion_block_hooks", None)
 
     def _replay_checkpoint_kv(
@@ -1840,6 +1859,32 @@ class LingBotWorldCausalDMDPipeline(
         session_state.text_cache_key = text_key
         session_state.text_cache_dirty = False
         return caches
+
+    def encode_prompt_update(self, prompt: str, *, max_sequence_length: int) -> torch.Tensor:
+        text = " ".join(prompt.split())
+        if not text:
+            raise ValueError("A prompt update requires non-empty text")
+        tokens = self.tokenizer([text], padding=False, truncation=False, add_special_tokens=True)
+        if len(tokens.input_ids[0]) > max_sequence_length:
+            raise ValueError(f"Prompt exceeds the encoder limit of {max_sequence_length} tokens")
+        return self.encode_prompt(text, max_sequence_length=max_sequence_length, dtype=self.transformer.dtype)
+
+    def _validate_step_prompt(self, state: StepRequestState, text: str, embeds: torch.Tensor) -> None:
+        current = state.prompt_embeds
+        if (
+            not text.strip()
+            or current is None
+            or not isinstance(embeds, torch.Tensor)
+            or embeds.shape != current.shape
+            or embeds.dtype != self.transformer.dtype
+            or embeds.device != current.device
+        ):
+            raise ValueError("Invalid LingBot step prompt or embedding geometry")
+
+    def bind_step_prompt(self, state: StepRequestState, text: str, embeds: torch.Tensor) -> None:
+        self._validate_step_prompt(state, text, embeds)
+        state.extra["inputs"] = replace(state.extra["inputs"], prompt=" ".join(text.split()))
+        state.prompt_embeds = embeds
 
     def encode_prompt(
         self,
@@ -2396,12 +2441,14 @@ class LingBotWorldCausalDMDPipeline(
             "camera_trajectory_cache": camera_trajectory_cache,
             "camera_embedding_cache": camera_embedding_cache,
         }
-        self._ar_text_caches(
+        session_state = _LingBotARSessionState()
+        self._session_text_caches(
             prompt_embeds,
-            invalidate=False,
-            condition_revision=(inputs.prompt, int(inputs.max_sequence_length), str(prompt_embeds.dtype)),
+            prompt=inputs.prompt,
+            max_sequence_length=inputs.max_sequence_length,
+            session_state=session_state,
         )
-        self._ar_sessions[state.request_id] = _LingBotARSessionState()
+        self._ar_sessions[state.request_id] = session_state
         return state
 
     def _prepare_next_chunk(self, state: StepRequestState) -> None:
@@ -2524,10 +2571,11 @@ class LingBotWorldCausalDMDPipeline(
         extra["camera_tail"] = camera_tail
         extra["start_frame"] = start_frame
         prompt_embeds = cast(torch.Tensor, state.prompt_embeds)
-        extra["ar_cross_attention"] = self._ar_text_caches(
+        extra["ar_cross_attention"] = self._session_text_caches(
             prompt_embeds,
-            invalidate=False,
-            condition_revision=(inputs.prompt, int(inputs.max_sequence_length), str(prompt_embeds.dtype)),
+            prompt=inputs.prompt,
+            max_sequence_length=inputs.max_sequence_length,
+            session_state=session_state,
         )
         state.latents = randn_tensor(
             (

@@ -194,6 +194,7 @@ class ConditioningKVScope:
         self._identities: dict[tuple[str, str], ConditioningKVIdentity] = {}
         self._ready_events: dict[tuple[str, str], torch.Event] = {}
         self._closed = False
+        self._released = False
 
     def _ensure_open(self) -> None:
         if self._closed:
@@ -337,9 +338,15 @@ class ConditioningKVScope:
 
     def close(self) -> None:
         with self._lock:
-            if self._closed:
+            if self._released:
                 return
+            # Revoke borrowers even if releasing this incarnation needs a retry.
             self._closed = True
             self._identities.clear()
             self._ready_events.clear()
             self.kv_cache.release_cross_attention(self._storage_session_id)
+            if any(
+                self.kv_cache.is_cross_attention_populated(self._storage_session_id, *key) for key in self._generations
+            ):
+                raise RuntimeError("Conditioning storage retained cross-attention KV")
+            self._released = True

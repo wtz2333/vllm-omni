@@ -73,6 +73,10 @@ class ARDiffusionKVState(KVBackend[PagedKVTask, list[ARDiffusionPagedLayerContex
         self._paged_pending: dict[str, ARDiffusionPagedForwardContext | None] = dict.fromkeys(expected)
         self._paged_tasks: dict[str, PagedKVTask] = {}
         self._closed = False
+        self._released = False
+        self._pending_cross: object | None = None
+        # Historical runner receipt, including model and noisy KV failures.
+        self.release_errors: tuple[str, ...] | None = None
         self._segments: dict[str, ARDiffusionSegmentedKVState] = {}
         self._worldkv_memories: dict[str, WorldKV] = {}
         self.conditioning_kv = ConditioningKVScope(kv_cache, session_id, num_layers)
@@ -450,8 +454,11 @@ class ARDiffusionKVState(KVBackend[PagedKVTask, list[ARDiffusionPagedLayerContex
 
     def close(self) -> None:
         """Release all self- and cross-attention storage owned by this session."""
-        if self._closed:
+        if self._released:
             return
+        if not self._closed:
+            self._closed = True
+            self._pending_cross = self.kv_cache._cross_sessions.get(self.session_id)
         for memory in self._worldkv_memories.values():
             memory.close()
         self._worldkv_memories.clear()
@@ -459,18 +466,34 @@ class ARDiffusionKVState(KVBackend[PagedKVTask, list[ARDiffusionPagedLayerContex
             segments.close()
         self._segments.clear()
         errors: list[Exception] = []
+        replaced = False
         for adapter in self.adapters.values():
+            current = self.kv_cache._adapters.get(adapter.request_id)
+            if current is not adapter:
+                replaced |= current is not None
+                continue
             try:
                 self.kv_cache.release_history(adapter)
             except Exception as exc:  # noqa: BLE001 - release all owned storage even on failure
                 errors.append(exc)
-        self.kv_cache.release_cross_attention(self.session_id)
-        self.conditioning_kv.close()
+        # A reused ID can point to a different adapter or a different text allocation.
+        if replaced or self.kv_cache._cross_sessions.get(self.session_id) is not self._pending_cross:
+            self._pending_cross = None
+        if self._pending_cross is not None:
+            try:
+                self.kv_cache.release_cross_attention(self.session_id)
+                self._pending_cross = None
+            except Exception as exc:  # noqa: BLE001 - still close the independent scope
+                errors.append(exc)
+        try:
+            self.conditioning_kv.close()
+        except Exception as exc:  # noqa: BLE001 - preserve the first cleanup failure
+            errors.append(exc)
         self._paged_pending = dict.fromkeys(self.adapters)
         self._paged_tasks.clear()
-        self._closed = True
         if errors:
             raise errors[0]
+        self._released = True
 
     def reset(self, *, keep_cross_attention: Collection[str] = ()) -> None:
         """Release resident blocks and reopen this session with fresh adapters.
@@ -503,6 +526,7 @@ class ARDiffusionKVState(KVBackend[PagedKVTask, list[ARDiffusionPagedLayerContex
         self._paged_pending = dict.fromkeys(self.adapters)
         self._paged_tasks.clear()
         self._closed = False
+        self._released = False
         if not keep_cross_attention:
             self.conditioning_kv = ConditioningKVScope(self.kv_cache, self.session_id, self.num_layers)
         _log.info(
