@@ -33,10 +33,10 @@ Protocol:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import io
 import json
 import math
-import re
 import secrets
 import time
 import uuid
@@ -44,11 +44,13 @@ from collections.abc import AsyncGenerator, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import aclosing, suppress
 from http import HTTPStatus
+from itertools import accumulate
 from pathlib import Path
 from typing import Any, Protocol, cast
 
 import anyio
 import numpy as np
+import regex as re
 import torch
 from fastapi import HTTPException, WebSocket, WebSocketDisconnect
 from PIL import Image
@@ -101,6 +103,12 @@ class PauseBackend(Protocol):
 
     def restore_boundary(self, world_id: str) -> dict[str, int]: ...
 
+    async def start_controls(self, world: str) -> None: ...
+
+    async def validate_controls(self, world: str, cursor: int, *, frame_start: int, frame_sha256: str) -> None: ...
+
+    async def commit_controls(self, world: str, cursor: int, *, frame_start: int, frame_sha256: str) -> None: ...
+
     async def stage(self, world_id: str, request_id: str, boundary: dict[str, Any]) -> Any: ...
 
     async def publish(self, ticket: Any, receipt: dict[str, Any]) -> None: ...
@@ -108,11 +116,15 @@ class PauseBackend(Protocol):
     async def discard(self, ticket: Any) -> None: ...
 
 
-def _muxed_frames(data: bytes) -> int:
+def _rgba_digests(data: bytes, skip: int) -> list[str]:
     import av
 
     with av.open(io.BytesIO(data), format="mp4") as container:
-        return sum(packet.size > 0 for packet in container.demux(video=0))
+        return [
+            hashlib.sha256(frame.to_ndarray(format="rgba").tobytes()).hexdigest()
+            for i, frame in enumerate(container.decode(video=0))
+            if i >= skip
+        ]
 
 
 class _PauseSession:
@@ -133,7 +145,21 @@ class _PauseSession:
         self.fragments: list[tuple[dict[str, Any], bytes]] = []
         self.boundary: dict[str, Any] = {}
         self.offset = self.committed = self.submitted = self.flushed = self.presented = 0
+        self.control_offset = 0
         self.digest: str | None = None
+        self.sent = 0
+        self.rgba: dict[int, str] = {}
+
+    def needs_proxy_input(self, proxy: ProxyIngress) -> bool:
+        packets = proxy.spec.continuation_packet_frames
+        if not packets:
+            return False
+        # Transport packets restart at bootstrap on reconnect, but the encoder
+        # continues at the saved control cursor. A partial packet can produce
+        # StepWait without any output to update the consumption credit.
+        bootstrap = proxy.spec.bootstrap_packets * proxy.spec.packet_frames
+        phase = (self.control_offset + proxy.sequence.accepted - bootstrap) % sum(packets)
+        return phase not in accumulate(packets, initial=0)
 
     def cursors(self) -> dict[str, Any]:
         return dict(
@@ -157,9 +183,11 @@ class _PauseSession:
         self.fragments.append((metadata, chunk))
         if chunk:
             data = b"".join(part for _, part in self.fragments)
-            flushed = self.offset + await asyncio.to_thread(_muxed_frames, data)
+            digests = await asyncio.to_thread(_rgba_digests, data, self.flushed - self.offset)
+            flushed = self.flushed + len(digests)
             if not self.flushed <= flushed <= self.submitted:
                 raise ValueError("Invalid M4S frame count")
+            self.rgba.update(enumerate(digests, self.flushed))
             self.flushed = flushed
         metadata.update(self.cursors())
 
@@ -167,7 +195,10 @@ class _PauseSession:
         index, digest = msg.get("last_frame_index"), msg.get("rgba_sha256")
         if (
             type(index) is not int
-            or not self.offset <= index < self.flushed
+            or msg.get("world_id", self.world) != self.world
+            or msg.get("session_token", self.token) != self.token
+            or not self.offset <= index < self.sent
+            or self.rgba.get(index) != digest
             or index + 1 < self.presented
             or not isinstance(digest, str)
             or not re.fullmatch("[0-9a-f]{64}", digest)
@@ -317,6 +348,7 @@ class OmniStreamingVideoOutputHandler:
                 for metadata, chunk in pause.fragments[first_chunk:]:
                     await websocket.send_json({**metadata, "replay": True})
                     await websocket.send_bytes(chunk)
+                    pause.sent = metadata["encoder_flushed_cursor"]
             await self._send_json(websocket, drained, send_lock)
             try:
                 async with asyncio.timeout(pause.timeout):
@@ -340,7 +372,14 @@ class OmniStreamingVideoOutputHandler:
                 del self._pending[key]
                 await self._send_json(websocket, {"type": "session.done", "stopped": True}, send_lock)
             elif not pause.disconnected and pause.presented == pause.committed and pause.digest:
-                receipt = dict(**pause.cursors(), rgba_sha256=pause.digest, worker_resident=True)
+                receipt = dict(
+                    **pause.cursors(),
+                    rgba_sha256=pause.digest,
+                    last_frame_index=pause.presented - 1,
+                    world_id=pause.world,
+                    session_sha256=hashlib.sha256(pause.token.encode()).hexdigest(),
+                    worker_resident=True,
+                )
                 await pause.backend.publish(pause.ticket, receipt)
                 del self._pending[key]
                 await self._send_json(
@@ -444,8 +483,11 @@ class OmniStreamingVideoOutputHandler:
                         if extra.setdefault(key, saved[key]) != saved[key]:
                             raise ValueError("Stale restore boundary")
                     pause.offset = pause.presented = saved["client_presented_cursor"]
+                    pause.control_offset = saved["accepted_control_cursor"]
                     pause.committed = pause.submitted = pause.flushed = pause.offset
                     pause.boundary = saved
+                else:
+                    await self._pause_backend.start_controls(world)
                 request.extra_params = dict(extra, world_id=world, stream_request_id=request_id)
             await asyncio.wait_for(
                 self._send_json(
@@ -517,6 +559,8 @@ class OmniStreamingVideoOutputHandler:
                         async with send_lock:
                             await websocket.send_json(metadata)
                             await websocket.send_bytes(chunk)
+                            if pause is not None:
+                                pause.sent = pause.flushed
 
                     if pause is None or not pause.disconnected:
                         try:
@@ -749,9 +793,14 @@ class OmniStreamingVideoOutputHandler:
                 await self._send_error(websocket, "No detached pending pause for this world and token")
                 return None
             first = msg.get("first_chunk", 0)
-            if type(first) is not int or not 0 <= first <= len(pause.fragments):
+            if (
+                type(first) is not int
+                or not 0 <= first <= len(pause.fragments)
+                or (first and pause.fragments[first - 1][0]["encoder_flushed_cursor"] > pause.presented)
+            ):
                 await self._send_error(websocket, "Invalid replay cursor")
                 return None
+            pause.sent = pause.presented
             pause.attached = True
             pause.disconnected = False
             pause.wake.clear()
@@ -935,6 +984,14 @@ class OmniStreamingVideoOutputHandler:
                         response_queue.put_nowait({"type": "error", "message": "Invalid or unsupported drain pause"})
                         continue
                     if not pause.requested.is_set():
+                        if pause.needs_proxy_input(proxy):
+                            response_queue.put_nowait(
+                                {
+                                    "type": "error",
+                                    "message": "Append more proxy frames before pausing a partial paired packet",
+                                }
+                            )
+                            continue
                         pause.timeout = timeout
                         pause.requested.set()
                         progress.touch()
@@ -957,6 +1014,18 @@ class OmniStreamingVideoOutputHandler:
                 if msg_type == "session.proxy.append" and proxy is not None:
                     try:
                         rgb = await asyncio.wait_for(websocket.receive_bytes(), timeout=self._start_timeout)
+                        if pause is not None:
+                            if type(msg.get("frame_start")) is not int or msg["frame_start"] != proxy.sequence.accepted:
+                                raise ValueError("Proxy packet is out of sequence")
+                            if type(msg.get("num_frames")) is not int:
+                                raise ValueError("Invalid proxy frame count")
+                            # Bind validation and commit to the same global interval before ingress advances.
+                            first = pause.control_offset + msg["frame_start"]
+                            end = first + msg["num_frames"]
+                            digest = hashlib.sha256(rgb).hexdigest()
+                            await pause.backend.validate_controls(
+                                pause.world, end, frame_start=first, frame_sha256=digest
+                            )
                         packet = proxy.receive(msg, rgb)
                     except (ValueError, OverflowError) as exc:
                         await self._send_error(websocket, str(exc), send_lock=send_lock, response_queue=response_queue)
@@ -965,6 +1034,8 @@ class OmniStreamingVideoOutputHandler:
                         stop_event.set()
                         await self._abort_request(request_id)
                         return
+                    if pause is not None:
+                        await pause.backend.commit_controls(pause.world, end, frame_start=first, frame_sha256=digest)
                     if packet is not None:
                         interaction_queue.put_nowait(proxy.interaction_prompt(packet))
                     response_queue.put_nowait(proxy.credit_message())
@@ -1379,13 +1450,26 @@ class OmniStreamingVideoOutputHandler:
                 try:
                     await asyncio.wait({next_output, requested}, return_when=asyncio.FIRST_COMPLETED)
                     if (
+                        pause.requested.is_set()
+                        and pause.boundary.get("proxy_packet_incomplete")
+                        and proxy.sequence.consumed == proxy.sequence.accepted
+                        and not next_output.done()
+                    ):
+                        raise ValueError("Cannot pause inside a paired proxy packet")
+                    if (
                         pause.boundary.get("pause_boundary")
                         and proxy.sequence.consumed == proxy.sequence.accepted
                         and not proxy.sequence.ended
                         and pause.requested.is_set()
                         and not next_output.done()
                     ):
-                        pause.ticket = await pause.backend.stage(pause.world, pause.request_id, pause.boundary)
+                        # The trailer adds the final digest after workers have staged the epoch.
+                        boundary = dict(
+                            pause.boundary,
+                            rgba_by_frame=pause.rgba,
+                            session_sha256=hashlib.sha256(pause.token.encode()).hexdigest(),
+                        )
+                        pause.ticket = await pause.backend.stage(pause.world, pause.request_id, boundary)
                         if pause.ticket is None:
                             raise RuntimeError("Checkpoint staging returned no ticket")
                         return
@@ -1784,6 +1868,7 @@ class OmniStreamingVideoOutputHandler:
                     "accepted_control_cursor",
                     "model_commit_cursor",
                     "commit_epoch",
+                    "proxy_packet_incomplete",
                     "pause_boundary",
                 )
                 if key in stream_metadata
