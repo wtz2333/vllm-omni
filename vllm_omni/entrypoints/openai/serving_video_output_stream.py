@@ -369,6 +369,7 @@ class OmniStreamingVideoOutputHandler:
                 return
             if stop.is_set():
                 await pause.backend.discard(pause.ticket)
+                await self._abort_request(pause.request_id)
                 del self._pending[key]
                 await self._send_json(websocket, {"type": "session.done", "stopped": True}, send_lock)
             elif not pause.disconnected and pause.presented == pause.committed and pause.digest:
