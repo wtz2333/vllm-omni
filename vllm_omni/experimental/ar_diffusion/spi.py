@@ -4,7 +4,8 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from ctypes import c_float
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal, Protocol, runtime_checkable
 
@@ -147,11 +148,108 @@ def validate_attention_weight(beta: float) -> float:
     return float(beta)
 
 
-def merge_lse_components(components: Sequence[tuple[torch.Tensor, torch.Tensor, float]]) -> torch.Tensor:
+ShareCallback = Callable[[dict[str, Any]], None]
+
+
+def _validate_share_cap(cap: float | None, temperature: float) -> None:
+    if cap is not None and (isinstance(cap, bool) or not 0.0 < cap < 1.0):
+        raise ValueError("max_donor_share must lie strictly between zero and one")
+    # Both merge paths divide in FP32. Round on the host before dispatch.
+    temperature_fp32 = c_float(temperature).value
+    if isinstance(temperature, bool) or not math.isfinite(temperature_fp32) or temperature_fp32 <= 0.0:
+        raise ValueError("share_cap_temperature must be finite and positive in float32")
+
+
+def _cap_logit(cap: float) -> float:
+    return math.log(cap) - math.log1p(-cap)
+
+
+@torch.no_grad()
+def _report_shares(
+    callback: ShareCallback,
+    share: torch.Tensor,
+    native: torch.Tensor,
+    donor: torch.Tensor,
+    ln: torch.Tensor,
+    ld: torch.Tensor,
+    cap: float | None,
+) -> None:
+    # Only enabled for diagnostic runs. Use actual merge coefficients, before output rounding.
+    if not share.numel():
+        return
+    bare = torch.sigmoid(ld.masked_fill(ln.isneginf(), 0) - ln.masked_fill(ln.isneginf(), 0))
+    bare = torch.where(ln.isneginf(), (~ld.isneginf()).float(), bare)
+    quantiles = share.quantile(share.new_tensor([0.5, 0.9, 0.99, 1.0])).tolist()
+    change = torch.linalg.vector_norm(donor.float() - native.float(), dim=-1)
+    callback(
+        dict(
+            query_head_count=share.numel(),
+            empty_native_count=int((ln.isneginf() & ~ld.isneginf()).sum()),
+            both_empty_count=int((ln.isneginf() & ld.isneginf()).sum()),
+            share_a_quantiles=dict(zip(("p50", "p90", "p99", "max"), quantiles, strict=True)),
+            share_a_mean=float(share.mean()),
+            share_a_above_cap_rate=None if cap is None else float((share > cap).float().mean()),
+            share_a_above_050_rate=float((share > 0.5).float().mean()),
+            uncapped_share_a_above_cap_rate=None if cap is None else float((bare > cap).float().mean()),
+            uncapped_share_a_above_050_rate=float((bare > 0.5).float().mean()),
+            mean_update_norm_a_diff=float(torch.where(share == 0, 0.0, share * change).mean()),
+        )
+    )
+
+
+def merge_lse_components(
+    components: Sequence[tuple[torch.Tensor, torch.Tensor, float]],
+    *,
+    max_donor_share: float | None = None,
+    share_cap_temperature: float = 0.5,
+    share_callback: ShareCallback | None = None,
+) -> torch.Tensor:
     """Merge partial SDPA outputs using their logsumexp and softmax mass multipliers."""
     if not components:
         raise ValueError("At least one attention component is required")
+    _validate_share_cap(max_donor_share, share_cap_temperature)
     reference = components[0][0]
+    if len(components) >= 2 and (max_donor_share is not None or share_callback is not None):
+        # The first component is native. All remaining components share a single cap.
+        donors = [(o, lse, validate_attention_weight(w)) for o, lse, w in components[1:] if w != 0]
+        weight = validate_attention_weight(components[0][2])
+        if not donors:
+            return reference if weight > 0 else torch.zeros_like(reference)
+        ln = components[0][1].float() + (math.log(weight) if weight else -math.inf)
+        if len(donors) == 1:
+            donor, donor_lse, beta = donors[0]
+            ld = donor_lse.float() + math.log(beta)
+        else:
+            donor = merge_lse_components([(o.float(), lse, w) for o, lse, w in donors])
+            ld = torch.logsumexp(torch.stack([lse.float() + math.log(w) for _, lse, w in donors]), 0)
+        if max_donor_share is None:
+            result = merge_lse_components(components)
+            maximum = torch.maximum(ln, ld)
+            maximum = maximum.masked_fill(maximum.isneginf(), 0.0)
+            en, ed = (ln - maximum).exp(), (ld - maximum).exp()
+            total = en + ed
+            share = ed / total.masked_fill(total == 0, 1)
+        else:
+            # cap - T * softplus((cap - delta) / T), without cancellation or inf - inf.
+            cap = _cap_logit(max_donor_share)
+            delta = ld - ln.masked_fill(ln.isneginf(), 0.0)
+            tail = torch.log1p(torch.exp(-torch.abs(cap - delta) / share_cap_temperature))
+            share = torch.sigmoid(delta.clamp_max(cap) - share_cap_temperature * tail).clamp_max(max_donor_share)
+            share = torch.where(ln.isneginf(), (~ld.isneginf()).float(), share)
+        if reference.ndim == 4:
+            share = share.transpose(-1, -2)
+        if share_callback is not None:
+            _report_shares(share_callback, share, reference, donor, ln, ld, max_donor_share)
+        if max_donor_share is None:
+            return result
+        a = share.unsqueeze(-1)
+        empty_native = ln.isneginf()
+        if reference.ndim == 4:
+            empty_native = empty_native.transpose(-1, -2)
+        left = torch.where(empty_native.unsqueeze(-1), 0.0, reference.float())
+        right = torch.where(a == 0, 0.0, donor.float())
+        return ((1.0 - a) * left + a * right).to(reference.dtype)
+
     outputs: list[torch.Tensor] = []
     log_masses: list[torch.Tensor] = []
     for output, lse, weight in components:
@@ -197,6 +295,10 @@ if HAS_TRITON:
         donor_lse,
         out,
         log_beta,
+        share_out,
+        cap,
+        cap_logit,
+        temperature,
         native_stride,
         native_lse_stride,
         donor_stride,
@@ -205,23 +307,43 @@ if HAS_TRITON:
         heads: tl.constexpr,
         dim: tl.constexpr,
         block_d: tl.constexpr,
+        capped: tl.constexpr,
+        report: tl.constexpr,
     ):
         row = tl.program_id(0).to(tl.int64)
         n_offset, ln_offset = _merge_row_offsets(row, seq_len, heads, native_stride, native_lse_stride)
         d_offset, ld_offset = _merge_row_offsets(row, seq_len, heads, donor_stride, donor_lse_stride)
         ln_n = tl.load(native_lse + ln_offset).to(tl.float32)
         ln_d = tl.load(donor_lse + ld_offset).to(tl.float32) + log_beta
-        maximum = tl.maximum(ln_n, ln_d)
-        maximum = tl.where(maximum == -float("inf"), 0.0, maximum)
-        en = tl.exp(ln_n - maximum)
-        ed = tl.exp(ln_d - maximum)
-        total = en + ed
-        inv = 1.0 / tl.where(total == 0.0, 1.0, total)
+        if capped:
+            delta = ln_d - tl.where(ln_n == -float("inf"), 0.0, ln_n)
+            x = tl.exp(-tl.abs(cap_logit - delta) / temperature)
+            tail = tl.where(x < 1e-4, x, tl.log(1.0 + x))
+            logit = tl.minimum(delta, cap_logit) - temperature * tail
+            exp_abs = tl.exp(-tl.abs(logit))
+            share = tl.minimum(tl.where(logit < 0.0, exp_abs, 1.0) / (1.0 + exp_abs), cap)
+            share = tl.where(ln_n == -float("inf"), 1.0, share)
+            share = tl.where(ln_d == -float("inf"), 0.0, share)
+            native_share = tl.where(ln_n == -float("inf"), 0.0, 1.0 - share)
+        else:
+            maximum = tl.maximum(ln_n, ln_d)
+            maximum = tl.where(maximum == -float("inf"), 0.0, maximum)
+            en = tl.exp(ln_n - maximum)
+            ed = tl.exp(ln_d - maximum)
+            total = en + ed
+            inv = 1.0 / tl.where(total == 0.0, 1.0, total)
+            share = ed * inv
+            native_share = en * inv
+        if report:
+            tl.store(share_out + row, share)
 
         d = tl.arange(0, block_d)
         n = tl.load(native + n_offset + d * native_stride[3], d < dim, other=0)
         v = tl.load(donor + d_offset + d * donor_stride[3], d < dim, other=0)
-        merged = (en * inv) * n.to(tl.float32) + (ed * inv) * v.to(tl.float32)
+        if capped:
+            n = tl.where(ln_n == -float("inf"), 0.0, n.to(tl.float32))
+            v = tl.where(ln_d == -float("inf"), 0.0, v.to(tl.float32))
+        merged = native_share * n.to(tl.float32) + share * v.to(tl.float32)
         tl.store(out + row * dim + d, merged, d < dim)
 
 
@@ -231,8 +353,13 @@ def merge_lse_attention(
     o_donor: torch.Tensor,
     lse_donor: torch.Tensor,
     beta: float,
+    *,
+    max_donor_share: float | None = None,
+    share_cap_temperature: float = 0.5,
+    share_callback: ShareCallback | None = None,
 ) -> torch.Tensor:
     """Merge disjoint attention contexts with a positive multiplier on donor softmax mass."""
+    _validate_share_cap(max_donor_share, share_cap_temperature)
     if beta == 0.0:
         return o_native
     if (
@@ -257,6 +384,7 @@ def merge_lse_attention(
                 o_native, o_donor = o_native.unsqueeze(0), o_donor.unsqueeze(0)
                 lse_native, lse_donor = lse_native.T.unsqueeze(0), lse_donor.T.unsqueeze(0)
             out = torch.empty_like(o_native, memory_format=torch.contiguous_format)
+            shares = out.new_empty(out.shape[:-1], dtype=torch.float32) if share_callback is not None else None
             _merge_lse_kernel[(out.numel() // dim,)](
                 o_native,
                 lse_native,
@@ -264,6 +392,10 @@ def merge_lse_attention(
                 lse_donor,
                 out,
                 log_beta,
+                shares,
+                max_donor_share or 0.0,
+                _cap_logit(max_donor_share) if max_donor_share is not None else 0.0,
+                float(share_cap_temperature),
                 o_native.stride(),
                 lse_native.stride(),
                 o_donor.stride(),
@@ -272,10 +404,21 @@ def merge_lse_attention(
                 heads,
                 dim,
                 triton.next_power_of_2(dim),
+                max_donor_share is not None,
+                share_callback is not None,
                 num_warps=1,
             )
+            if share_callback is not None and shares is not None:
+                _report_shares(
+                    share_callback, shares, o_native, o_donor, lse_native, lse_donor + log_beta, max_donor_share
+                )
             return out[0] if unbatched else out
-    return merge_lse_components(((o_native, lse_native, 1.0), (o_donor, lse_donor, beta)))
+    return merge_lse_components(
+        ((o_native, lse_native, 1.0), (o_donor, lse_donor, beta)),
+        max_donor_share=max_donor_share,
+        share_cap_temperature=share_cap_temperature,
+        share_callback=share_callback,
+    )
 
 
 def attention_with_donor(
@@ -285,9 +428,20 @@ def attention_with_donor(
     donor: tuple[torch.Tensor, torch.Tensor],
     beta: float,
     softmax_scale: float | None = None,
+    *,
+    max_donor_share: float | None = None,
+    share_cap_temperature: float = 0.5,
 ) -> torch.Tensor:
     native = sdpa_with_lse(query, key.to(query.dtype), value.to(query.dtype), softmax_scale)
-    return merge_donor_attention(query, native, donor, beta, softmax_scale)
+    return merge_donor_attention(
+        query,
+        native,
+        donor,
+        beta,
+        softmax_scale,
+        max_donor_share=max_donor_share,
+        share_cap_temperature=share_cap_temperature,
+    )
 
 
 def merge_donor_attention(
@@ -296,11 +450,23 @@ def merge_donor_attention(
     donor: tuple[torch.Tensor, torch.Tensor],
     beta: float,
     softmax_scale: float | None = None,
+    *,
+    max_donor_share: float | None = None,
+    share_cap_temperature: float = 0.5,
+    share_callback: ShareCallback | None = None,
 ) -> torch.Tensor:
     """Combine the native (output, LSE) pair with attention over the donor snapshot."""
     donor_key, donor_value = (tensor.to(query) for tensor in donor)
     donor_output, donor_lse = sdpa_with_lse(query, donor_key, donor_value, softmax_scale)
-    return merge_lse_attention(*native, donor_output, donor_lse, beta)
+    return merge_lse_attention(
+        *native,
+        donor_output,
+        donor_lse,
+        beta,
+        max_donor_share=max_donor_share,
+        share_cap_temperature=share_cap_temperature,
+        share_callback=share_callback,
+    )
 
 
 @dataclass(frozen=True)
@@ -314,6 +480,25 @@ class BlockKVSnapshot:
     sharding: ShardingMetadata
     dtype: torch.dtype
     metadata: Mapping[str, Any] = field(default_factory=dict)
+
+    def validate_layers(self) -> None:
+        if not isinstance(self.layers, tuple) or not self.layers:
+            raise ValueError("A donor K/V snapshot requires nonempty layers")
+        for index, pair in enumerate(self.layers):
+            if not isinstance(pair, tuple) or len(pair) != 2 or not all(isinstance(t, torch.Tensor) for t in pair):
+                raise ValueError(f"Invalid donor K/V pair at layer {index}")
+            key, value = pair
+            if (
+                key.ndim != 4
+                or not key.numel()
+                or key.shape != value.shape
+                or key.shape != self.layers[0][0].shape
+                or key.device != value.device
+                or key.dtype != value.dtype
+                or key.dtype != self.dtype
+                or not key.is_floating_point()
+            ):
+                raise ValueError(f"Invalid donor K/V tensors at layer {index}")
 
 
 @dataclass(frozen=True)
@@ -356,6 +541,23 @@ class BlockExecutionDirective:
     overlay_steps: frozenset[int] | None = None
     step_attention_weights: Mapping[int, float] | None = None
     latents_override: torch.Tensor | None = None
+    max_donor_share: float | None = None
+    share_cap_temperature: float = 0.5
+    active_layers: frozenset[int] | None = None
+
+    def __post_init__(self) -> None:
+        _validate_share_cap(self.max_donor_share, self.share_cap_temperature)
+        if self.active_layers is not None and not isinstance(self.donor_kv, BlockKVSnapshot):
+            raise ValueError("active_layers requires a donor K/V snapshot")
+        if isinstance(self.donor_kv, BlockKVSnapshot) and (self.active_layers is not None or self.donor_kv.layers):
+            self.donor_kv.validate_layers()
+        if self.active_layers is not None and (
+            not isinstance(self.active_layers, frozenset)
+            or not self.active_layers
+            or any(type(i) is not int or i < 0 for i in self.active_layers)
+            or (self.donor_kv is not None and max(self.active_layers) >= len(self.donor_kv.layers))
+        ):
+            raise ValueError("active_layers must be a nonempty frozenset of donor layer indices")
 
     def weight_for_step(self, step: int) -> float | None:
         if self.donor_kv is None or (self.overlay_steps is not None and step not in self.overlay_steps):
@@ -420,6 +622,10 @@ class BlockHookContext:
         directive = hook.on_block_planned(event)
         if directive is not None and not isinstance(directive, BlockExecutionDirective):
             raise TypeError("on_block_planned must return BlockExecutionDirective or None")
+        if directive is not None and directive.donor_kv is not None:
+            # A metadata-only directive can describe a schedule but cannot enter execution.
+            if not isinstance(directive.donor_kv, BlockKVSnapshot) or not directive.donor_kv.layers:
+                raise ValueError("Donor execution requires a K/V snapshot with nonempty layers")
         self.directive = directive
         override = None if directive is None else directive.latents_override
         if override is not None and (

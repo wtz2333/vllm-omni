@@ -246,6 +246,7 @@ class InvokerRenderPipeline(nn.Module, InteractionMixin):
     tp_world_size: int = 1
     tp_rank: int = 0
     decoder_tp: bool = False
+    full_rebuild_capacity: bool = False
 
     @staticmethod
     def reference_video_decode_spec(*, num_frames: int | None, extra_args: dict) -> ReferenceVideoDecodeSpec:
@@ -260,6 +261,9 @@ class InvokerRenderPipeline(nn.Module, InteractionMixin):
         self.recent_latents = getattr(od_config.cache_config, "invoker_render_recent_latents", DEFAULT_RECENT_LATENTS)
         if type(self.recent_latents) is not int or not 1 <= self.recent_latents <= DEFAULT_RECENT_LATENTS:
             raise ValueError(f"invoker_render_recent_latents must be an integer in [1, {DEFAULT_RECENT_LATENTS}]")
+        self.full_rebuild_capacity = getattr(od_config.cache_config, "invoker_render_full_rebuild_capacity", False)
+        if type(self.full_rebuild_capacity) is not bool:
+            raise ValueError("invoker_render_full_rebuild_capacity must be a boolean")
         self.paired_windows = getattr(od_config.cache_config, "invoker_render_paired_windows", False)
         if type(self.paired_windows) is not bool:
             raise ValueError("invoker_render_paired_windows must be a boolean")
@@ -395,6 +399,9 @@ class InvokerRenderPipeline(nn.Module, InteractionMixin):
         history = 24 * rows
         retained = prefix + history + 5 * rows
         pending = 19 * rows + self.text_rows
+        # A single compact replay commits one joint proxy/clean segment per recent position.
+        if self.full_rebuild_capacity:
+            pending = max(pending, history)
         denoise_staging = retained + 5 * rows
         rope_refresh_staging = 2 * prefix + history
         staging = max(denoise_staging, rope_refresh_staging)
@@ -417,7 +424,7 @@ class InvokerRenderPipeline(nn.Module, InteractionMixin):
                 max_retained_tokens=retained,
                 max_retained_segments=30,
                 max_pending_tokens=pending,
-                max_pending_segments=9,
+                max_pending_segments=12 if self.full_rebuild_capacity else 9,
                 initial_staging_tokens=staging,
             ),
             model_owned_state_bytes_per_session=decoder_bytes + recent_latent_bytes,

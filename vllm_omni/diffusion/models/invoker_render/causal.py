@@ -462,6 +462,8 @@ class CausalSession:
             overlay_weight = None
             if want_overlay and directive is not None and directive.overlay_step_weights is not None:
                 overlay_weight = directive.weight_for_step(step)
+            # Unweighted replacement consumes the donor at full strength.
+            effective_weight = 1.0 if want_overlay and overlay_weight is None else overlay_weight
             if hook is not None:
                 begin_cb = getattr(hook, "on_denoise_step_begin", None)
                 if begin_cb is not None:
@@ -474,6 +476,7 @@ class CausalSession:
                             cache=cache,
                             latents=latents,
                             overlay=step_overlay,
+                            overlay_weight=effective_weight,
                         )
                     )
             logits = self._forward(
@@ -509,6 +512,7 @@ class CausalSession:
                             latents=latents,
                             overlay=step_overlay,
                             velocity=velocity,
+                            overlay_weight=effective_weight,
                         )
                     )
                     if vel_override is not None:

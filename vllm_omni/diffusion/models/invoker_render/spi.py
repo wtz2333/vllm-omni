@@ -144,6 +144,7 @@ class DenoiseStepEvent:
     latents: torch.Tensor
     overlay: ScopedReadOverlay | None = None
     velocity: torch.Tensor | None = None
+    overlay_weight: float | None = None
 
 
 @dataclass(frozen=True)
