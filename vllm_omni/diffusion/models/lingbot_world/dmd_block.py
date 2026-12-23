@@ -1,17 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""One AR block of LingBot World's causal DMD sampler.
-
-The pipeline drives this in two ways -- request mode loops ``generate_block``
-over every block, stepwise execution calls ``probe_step`` / ``apply_transition``
-one denoise step at a time and ``commit_block_kv`` from ``post_decode`` -- so the
-math lives here once and cannot drift between the two modes.
-
-By default a block is four probes followed by one clean-x0 KV commit.
-The experimental last-step reuse mode instead commits the fourth noisy probe.
-Whether a call sees paged (session-bound) or request-local KV is decided by
-the ``ar`` argument, so this class never reaches back into the pipeline.
-"""
+# Request and stepwise execution share the same four probes and clean-x0 KV commit.
+# Last-step reuse commits the fourth noisy probe. The ar argument selects paged or request-local KV.
 
 from __future__ import annotations
 
@@ -230,14 +220,14 @@ class LingBotDMDBlockRunner:
         opens the window itself instead.
         """
         event = None
-        donor_kv = None
+        directive = None
         if block_hooks is not None:
             event = block_hooks.begin_step(
                 step_index, total_steps, sigma, current_latents, enforce_eager=self.enforce_eager
             )
             if event.donor_active:
                 assert block_hooks.directive is not None
-                donor_kv = block_hooks.directive.donor_kv
+                directive = block_hooks.directive
         if not self.enforce_eager:
             torch.compiler.cudagraph_mark_step_begin()
         set_forward_context_denoise_step_idx(step_index)
@@ -257,8 +247,11 @@ class LingBotDMDBlockRunner:
             start_frame=start_frame,
             update_cache=commit_probe,
             camera_modulation_cache=camera_cache,
-            donor_kv=donor_kv,
+            donor_kv=None if directive is None else directive.donor_kv,
             donor_weight=None if event is None else event.donor_weight,
+            max_donor_share=None if directive is None else directive.max_donor_share,
+            share_cap_temperature=0.5 if directive is None else directive.share_cap_temperature,
+            active_layers=None if directive is None else directive.active_layers,
         )
         if flow_prediction.shape != current_latents.shape:
             raise RuntimeError(

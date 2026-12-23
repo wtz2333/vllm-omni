@@ -25,6 +25,8 @@ class ClientRequestState:
         self.metrics: OrchestratorAggregator | None = None
         self.input_stream_task: asyncio.Task | None = None
         self.first_chunk_submitted: asyncio.Future[None] | None = None
+        # A caller holding this state can verify cancellation after generate() unregisters it.
+        self.abort_error: str | None = "Engine abort not acknowledged"
         # Request-scoped idempotency guard for Prometheus failure counters.
         self.failure_recorded = False
         # Wall-clock time at which the user's request arrived in the engine

@@ -1200,6 +1200,18 @@ class DiffusionEngine:
                 self._run_pause_barrier(remaining)
             elif task.method == "resume_scheduler":
                 self._open_scheduling_gate()
+            elif task.method == "check_request_released":
+                # An abort can arrive while the busy loop is draining control RPCs.
+                self._process_aborts_queue()
+                (request_id,) = task.args
+                with self._cv:
+                    state = self.scheduler.get_request_state(request_id)
+                    released = (
+                        request_id not in self.scheduler._running
+                        and request_id not in self.scheduler._waiting
+                        and (state is None or state.is_finished())
+                    )
+                result = {"request_id": request_id, "released": released}
             else:
                 result = self.executor.collective_rpc(
                     method=task.method,

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Checkpoint-compatible causal DiT for the LingBot World v2 model package."""
+# Checkpoint-compatible causal DiT for the LingBot World v2 model package.
 
 from __future__ import annotations
 
@@ -329,6 +329,8 @@ class LingBotSelfAttention(nn.Module):
         worldkv_layer: tuple[WorldKV, int] | None = None,
         donor_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
         donor_weight: float | None = None,
+        max_donor_share: float | None = None,
+        share_cap_temperature: float = 0.5,
         kv_capture: list[tuple[torch.Tensor, torch.Tensor]] | None = None,
     ) -> torch.Tensor:
         # Project logical [B, S, D] tokens into TP-local
@@ -384,7 +386,14 @@ class LingBotSelfAttention(nn.Module):
                 and supports_flash_lse(query, cache.key_pool, cache.value_pool)
             ):
                 native = paged_write_attn_with_lse(cache, query, key, value, self.head_dim**-0.5)
-                output = merge_donor_attention(query, native, donor_kv, donor_weight)
+                output = merge_donor_attention(
+                    query,
+                    native,
+                    donor_kv,
+                    donor_weight,
+                    max_donor_share=max_donor_share,
+                    share_cap_temperature=share_cap_temperature,
+                )
             else:
                 if worldkv_layer is not None:
                     memory, layer = worldkv_layer
@@ -397,7 +406,15 @@ class LingBotSelfAttention(nn.Module):
                     )
                 else:
                     raise ValueError("LingBot donor attention requires native KV")
-                output = attention_with_donor(query, visible_key, visible_value, donor_kv, donor_weight)
+                output = attention_with_donor(
+                    query,
+                    visible_key,
+                    visible_value,
+                    donor_kv,
+                    donor_weight,
+                    max_donor_share=max_donor_share,
+                    share_cap_temperature=share_cap_temperature,
+                )
         elif worldkv_layer is not None:
             memory, layer = worldkv_layer
             visible_key, visible_value = memory.assemble(layer, query, key, value)
@@ -697,6 +714,8 @@ class LingBotAttentionBlock(nn.Module):
         worldkv_layer: tuple[WorldKV, int] | None = None,
         donor_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
         donor_weight: float | None = None,
+        max_donor_share: float | None = None,
+        share_cap_temperature: float = 0.5,
         kv_capture: list[tuple[torch.Tensor, torch.Tensor]] | None = None,
     ) -> tuple[torch.Tensor, LingBotAttentionCache]:
         batch_size, token_count, dim = hidden_states.shape
@@ -746,6 +765,8 @@ class LingBotAttentionBlock(nn.Module):
                 update_cache=update_cache,
                 donor_kv=donor_kv,
                 donor_weight=donor_weight,
+                max_donor_share=max_donor_share,
+                share_cap_temperature=share_cap_temperature,
                 kv_capture=kv_capture,
                 **projection_kwargs,
             )
@@ -1349,6 +1370,7 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
 
     def _validate_donor_kv(self, snapshot: BlockKVSnapshot) -> None:
         self.ar_diffusion_sharding().validate_compatible(snapshot.sharding)
+        snapshot.validate_layers()
         if len(snapshot.layers) != len(self.blocks):
             raise ValueError("LingBot donor K/V snapshot layer count does not match the transformer")
 
@@ -1396,6 +1418,9 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
         camera_modulation_cache: CameraModulationCache | None = None,
         donor_kv: BlockKVSnapshot | None = None,
         donor_weight: float | None = None,
+        max_donor_share: float | None = None,
+        share_cap_temperature: float = 0.5,
+        active_layers: frozenset[int] | None = None,
         kv_capture: list[tuple[torch.Tensor, torch.Tensor]] | None = None,
     ) -> torch.Tensor:
         if kv_capture is not None:
@@ -1406,6 +1431,10 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
             camera_modulation_cache = None
         elif donor_kv is not None and donor_weight is not None and donor_weight != 0.0:
             self._validate_donor_kv(donor_kv)
+            if active_layers is not None and (
+                not active_layers or any(type(i) is not int or not 0 <= i < len(self.blocks) for i in active_layers)
+            ):
+                raise ValueError("Invalid active donor layer selection")
         else:
             donor_kv = None
         if cache is None:
@@ -1427,6 +1456,9 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
                 camera_modulation_cache=camera_modulation_cache,
                 donor_kv=donor_kv,
                 donor_weight=donor_weight,
+                max_donor_share=max_donor_share,
+                share_cap_temperature=share_cap_temperature,
+                active_layers=active_layers,
                 kv_capture=kv_capture,
             )
 
@@ -1443,6 +1475,9 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
         camera_modulation_cache: CameraModulationCache | None = None,
         donor_kv: BlockKVSnapshot | None = None,
         donor_weight: float | None = None,
+        max_donor_share: float | None = None,
+        share_cap_temperature: float = 0.5,
+        active_layers: frozenset[int] | None = None,
         kv_capture: list[tuple[torch.Tensor, torch.Tensor]] | None = None,
     ) -> torch.Tensor:
         if not isinstance(update_cache, bool):
@@ -1593,8 +1628,14 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
                 sink_tokens=sink_tokens,
                 update_cache=update_cache,
                 rotary_emb=rotary_emb,
-                donor_kv=None if donor_kv is None else donor_kv.layers[index],
+                donor_kv=(
+                    donor_kv.layers[index]
+                    if donor_kv is not None and (active_layers is None or index in active_layers)
+                    else None
+                ),
                 donor_weight=donor_weight,
+                max_donor_share=max_donor_share,
+                share_cap_temperature=share_cap_temperature,
                 kv_capture=kv_capture,
             )
             cache.cross_attention[index] = cross_cache
