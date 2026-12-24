@@ -1824,17 +1824,29 @@ class LingBotWorldCausalDMDPipeline(
         if kv._require_window_boundary(self._AR_BRANCH).completed_chunks:
             raise ValueError("Cold LingBot replay requires an empty KV state")
         latents = blob.canonical_latents
-        assert latents is not None
+        latents_by_chunk = blob.canonical_latents_by_chunk
+        inputs_by_chunk = blob.canonical_inputs_by_chunk
+        indices = tuple(range(blob.chunk_index)) if blob.replay_chunk_indices is None else blob.replay_chunk_indices
+
+        def _block_input(idx: int):
+            return inputs_by_chunk[idx] if inputs_by_chunk is not None else blob.canonical_inputs[idx]
+
+        def _block_latent(idx: int) -> torch.Tensor:
+            if latents_by_chunk is not None:
+                return latents_by_chunk[idx]
+            assert latents is not None
+            start = idx * block_frames
+            return latents[:, :, start : start + block_frames]
+
+        sample_latent = _block_latent(indices[0])
         patch_frames, patch_height, patch_width = self.transformer.config.patch_size
         seq_len = (
-            (block_frames // patch_frames) * (latents.shape[3] // patch_height) * (latents.shape[4] // patch_width)
+            (block_frames // patch_frames)
+            * (sample_latent.shape[3] // patch_height)
+            * (sample_latent.shape[4] // patch_width)
         )
         tokens_per_frame = seq_len // block_frames
-        indices = tuple(range(blob.chunk_index)) if blob.replay_chunk_indices is None else blob.replay_chunk_indices
-        if any(
-            blob.canonical_inputs[index].condition is None or blob.canonical_inputs[index].camera is None
-            for index in indices
-        ):
+        if any(_block_input(index).condition is None or _block_input(index).camera is None for index in indices):
             raise ValueError("Cold LingBot replay requires image and camera conditioning for each replayed block")
         skipped_chunks = blob.chunk_index - len(indices)
         if skipped_chunks > 0:
@@ -1852,7 +1864,7 @@ class LingBotWorldCausalDMDPipeline(
         device_prompts: dict[int, torch.Tensor] = {}
         try:
             for index in indices:
-                item = blob.canonical_inputs[index]
+                item = _block_input(index)
                 start = index * block_frames
                 assert item.condition is not None and item.camera is not None
                 prompt_key = id(item.prompt_embeds)
@@ -1869,7 +1881,7 @@ class LingBotWorldCausalDMDPipeline(
                     cross_attention=cross_cache,
                 )
                 self._dmd_blocks.commit_block_kv(
-                    latents=latents[:, :, start : start + block_frames].to(self.device),
+                    latents=_block_latent(index).to(self.device),
                     condition=item.condition.to(self.device),
                     camera=item.camera.to(self.device),
                     prompt_embeds=prompt_dev,

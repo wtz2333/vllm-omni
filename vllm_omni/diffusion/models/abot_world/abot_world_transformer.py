@@ -62,6 +62,86 @@ def _sinusoidal_embedding(dim: int, timestep: torch.Tensor) -> torch.Tensor:
     return torch.cat((phase.cos(), phase.sin()), dim=1)
 
 
+def _evict_native_for_donor(
+    visible_key: torch.Tensor,
+    visible_value: torch.Tensor,
+    *,
+    query_tokens: int,
+    donor_tokens: int,
+    sink_tokens: int,
+    max_active_tokens: int,
+) -> tuple[torch.Tensor, torch.Tensor, int]:
+    """Free oldest non-sink native history slots so native + donor <= max_active_tokens."""
+    native_tokens = int(visible_key.shape[1])
+    overflow = native_tokens + donor_tokens - max_active_tokens
+    if overflow <= 0:
+        return visible_key, visible_value, 0
+    history_tokens = native_tokens - query_tokens
+    preserved_sink = min(max(sink_tokens, 0), history_tokens)
+    evictable_history = history_tokens - preserved_sink
+    if overflow > evictable_history:
+        raise ValueError(
+            "Donor attention exceeds active token budget even after evicting non-sink history: "
+            f"native={native_tokens}, donor={donor_tokens}, sink={preserved_sink}, "
+            f"query={query_tokens}, max_active_tokens={max_active_tokens}."
+        )
+    if preserved_sink > 0:
+        trimmed_key = torch.cat(
+            (visible_key[:, :preserved_sink], visible_key[:, preserved_sink + overflow :]),
+            dim=1,
+        )
+        trimmed_value = torch.cat(
+            (visible_value[:, :preserved_sink], visible_value[:, preserved_sink + overflow :]),
+            dim=1,
+        )
+    else:
+        trimmed_key = visible_key[:, overflow:]
+        trimmed_value = visible_value[:, overflow:]
+    return trimmed_key, trimmed_value, overflow
+
+
+def _record_token_budget_audit(
+    audit: dict[str, Any] | None,
+    *,
+    max_active_tokens: int | None,
+    native_before: int,
+    evicted_native: int,
+    native_active: int,
+    donor_active: int,
+    sink_preserved: int,
+    donor_enabled: bool,
+) -> None:
+    total_active = native_active + donor_active
+    if max_active_tokens is not None and total_active > max_active_tokens:
+        raise RuntimeError(
+            f"ABot active attention token budget exceeded: {total_active} > {max_active_tokens} "
+            f"(native={native_active}, donor={donor_active}, evicted={evicted_native})."
+        )
+    if audit is None:
+        return
+    if not audit:
+        audit.update(
+            window_max_tokens=max_active_tokens,
+            native_tokens_before_eviction=native_before,
+            evicted_native_tokens=evicted_native,
+            native_tokens_active=native_active,
+            donor_tokens_active=donor_active,
+            total_active_tokens=total_active,
+            sink_tokens_preserved=sink_preserved,
+            donor_active=donor_enabled,
+            budget_ok=True,
+        )
+    else:
+        audit["native_tokens_before_eviction"] = max(audit["native_tokens_before_eviction"], native_before)
+        audit["evicted_native_tokens"] = max(audit["evicted_native_tokens"], evicted_native)
+        audit["native_tokens_active"] = max(audit["native_tokens_active"], native_active)
+        audit["donor_tokens_active"] = max(audit["donor_tokens_active"], donor_active)
+        audit["total_active_tokens"] = max(audit["total_active_tokens"], total_active)
+        audit["budget_ok"] = bool(
+            audit["budget_ok"] and (max_active_tokens is None or total_active <= max_active_tokens)
+        )
+
+
 def _rope_axis(max_seq_len: int, dim: int) -> tuple[torch.Tensor, torch.Tensor]:
     if dim == 0:
         empty = torch.empty(max_seq_len, 0, dtype=torch.float32)
@@ -306,6 +386,8 @@ class ABotCausalSelfAttention(nn.Module):
         donor_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
         donor_weight: float | None = None,
         kv_capture: list[tuple[torch.Tensor, torch.Tensor]] | None = None,
+        max_active_tokens: int | None = None,
+        token_budget_audit: dict[str, Any] | None = None,
     ) -> torch.Tensor:
         qkv, _ = self.qkv(hidden_states)
         q_size = self.tp_inner_dim
@@ -339,10 +421,46 @@ class ABotCausalSelfAttention(nn.Module):
                 )
             else:
                 raise ValueError("ABot donor attention requires native KV")
+            native_before = int(visible_key.shape[1])
+            donor_tokens = int(donor_kv[0].shape[1])
+            evicted_native = 0
+            if max_active_tokens is not None:
+                visible_key, visible_value, evicted_native = _evict_native_for_donor(
+                    visible_key,
+                    visible_value,
+                    query_tokens=int(query.shape[1]),
+                    donor_tokens=donor_tokens,
+                    sink_tokens=sink_tokens,
+                    max_active_tokens=max_active_tokens,
+                )
+            native_active = int(visible_key.shape[1])
+            sink_preserved = min(max(sink_tokens, 0), max(0, native_active - int(query.shape[1])))
+            _record_token_budget_audit(
+                token_budget_audit,
+                max_active_tokens=max_active_tokens,
+                native_before=native_before,
+                evicted_native=evicted_native,
+                native_active=native_active,
+                donor_active=donor_tokens,
+                sink_preserved=sink_preserved,
+                donor_enabled=True,
+            )
             hidden_states = attention_with_donor(query, visible_key, visible_value, donor_kv, donor_weight)
         elif isinstance(cache, ARDiffusionPagedLayerInputs):
             if query.shape[0] != 1:
                 raise RuntimeError("ABot AR-Diffusion paged attention requires batch_size=1.")
+            visible_len = cache.visible_seq_len if cache.visible_seq_len is not None else int(cache.seq_lens[0])
+            sink_preserved = min(max(sink_tokens, 0), max(0, visible_len - int(query.shape[1])))
+            _record_token_budget_audit(
+                token_budget_audit,
+                max_active_tokens=max_active_tokens,
+                native_before=visible_len,
+                evicted_native=0,
+                native_active=visible_len,
+                donor_active=0,
+                sink_preserved=sink_preserved,
+                donor_enabled=False,
+            )
             hidden_states = paged_write_attn(
                 cache, query[0], key[0], value[0], None, None, self.head_dim**-0.5
             ).unsqueeze(0)
@@ -356,6 +474,18 @@ class ABotCausalSelfAttention(nn.Module):
                 current_start,
                 sink_tokens=sink_tokens,
                 update_cache=update_cache,
+            )
+            visible_len = int(visible_key.shape[1])
+            sink_preserved = min(max(sink_tokens, 0), max(0, visible_len - int(query.shape[1])))
+            _record_token_budget_audit(
+                token_budget_audit,
+                max_active_tokens=max_active_tokens,
+                native_before=visible_len,
+                evicted_native=0,
+                native_active=visible_len,
+                donor_active=0,
+                sink_preserved=sink_preserved,
+                donor_enabled=False,
             )
             if query.is_cuda and query.shape[0] == 1:
                 block_size = key.shape[1]
@@ -626,6 +756,8 @@ class ABotCausalAttentionBlock(nn.Module):
         donor_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
         donor_weight: float | None = None,
         kv_capture: list[tuple[torch.Tensor, torch.Tensor]] | None = None,
+        max_active_tokens: int | None = None,
+        token_budget_audit: dict[str, Any] | None = None,
     ) -> tuple[torch.Tensor, ABotAttentionCache]:
         modulation = (self.modulation.unsqueeze(1) + temb.float()).to(hidden_states.dtype)
         shift_msa, scale_msa, gate_msa, c_shift_msa, c_scale_msa, c_gate_msa = (
@@ -645,6 +777,8 @@ class ABotCausalAttentionBlock(nn.Module):
             donor_kv=donor_kv,
             donor_weight=donor_weight,
             kv_capture=kv_capture,
+            max_active_tokens=max_active_tokens,
+            token_budget_audit=token_budget_audit,
         )
         hidden_states = hidden_states + attn_output * gate_msa
 
@@ -978,6 +1112,9 @@ class ABotWorldCausalTransformer3DModel(nn.Module):
         donor_kv: BlockKVSnapshot | None = None,
         donor_weight: float | None = None,
         kv_capture: list[tuple[torch.Tensor, torch.Tensor]] | None = None,
+        sink_frames: int = 0,
+        max_active_tokens: int | None = None,
+        token_budget_audit: dict[str, Any] | None = None,
     ) -> torch.Tensor:
         if kv_capture is not None:
             if update_cache:
@@ -1004,7 +1141,11 @@ class ABotWorldCausalTransformer3DModel(nn.Module):
         tokens_per_frame = patched_height * patched_width
         patched_start_frame = start_frame // patch_frames
         current_start = patched_start_frame * tokens_per_frame
-        sink_tokens = 0
+        if sink_frames < 0 or sink_frames % patch_frames:
+            raise ValueError(f"sink_frames must be a non-negative multiple of patch_frames={patch_frames}.")
+        sink_tokens = (sink_frames // patch_frames) * tokens_per_frame
+        if max_active_tokens is None and kv_capture is None:
+            max_active_tokens = 21 * tokens_per_frame
 
         rotary_emb = self._rotary_embedding(
             frames=patched_frames,
@@ -1073,6 +1214,8 @@ class ABotWorldCausalTransformer3DModel(nn.Module):
                 donor_kv=None if donor_kv is None else donor_kv.layers[idx],
                 donor_weight=donor_weight,
                 kv_capture=kv_capture,
+                max_active_tokens=max_active_tokens,
+                token_budget_audit=token_budget_audit,
             )
             cache.cross_attention[idx] = cross_cache
 

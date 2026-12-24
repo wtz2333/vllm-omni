@@ -9,9 +9,12 @@ from dataclasses import dataclass
 from typing import Literal
 
 _ACTION_ORDER = ("w", "a", "s", "d", "i", "j", "k", "l")
+ACTION_KEYS: tuple[str, ...] = _ACTION_ORDER
 CAMERA_ACTION_SCRIPT_KEY = "camera_action_script"
 PREPROCESSED_CAMERA_ACTION_SCRIPT_KEY = "_abot_camera_action_script"
 _VALID_ACTIONS = frozenset(_ACTION_ORDER)
+_ACTION_BIT_INDEX = {action: idx for idx, action in enumerate(_ACTION_ORDER)}
+_ACTION_CONTROL_DIM = 32
 
 
 def _normalize_actions(value: object, *, field: str) -> tuple[str, ...]:
@@ -102,3 +105,103 @@ def parse_abot_camera_update(payload: Mapping[str, object]) -> ABotCameraUpdate:
             actions=_normalize_frames(payload["frames"], field="camera action script frames"),
         )
     raise ValueError("ABot camera updates require mode='state' or mode='script'.")
+
+
+def encode_discrete_actions(
+    camera_actions: Sequence[Sequence[str]] | None,
+    *,
+    frames_per_chunk: int = 3,
+) -> list[int]:
+    """Encode per-frame discrete action keys into 8-bit integer bitmasks."""
+    if frames_per_chunk <= 0:
+        raise ValueError("frames_per_chunk must be positive.")
+    if camera_actions is None:
+        return [0] * frames_per_chunk
+    frames = _normalize_frames(camera_actions, field="camera_actions")
+    if len(frames) != frames_per_chunk:
+        raise ValueError(f"Expected {frames_per_chunk} latent-frame action lists, got {len(frames)}.")
+    encoded: list[int] = []
+    for frame_actions in frames:
+        mask = 0
+        for key in frame_actions:
+            mask |= 1 << _ACTION_BIT_INDEX[key]
+        encoded.append(mask)
+    return encoded
+
+
+def decode_discrete_actions(
+    encoded_masks: Sequence[int],
+    *,
+    frames_per_chunk: int = 3,
+) -> tuple[tuple[str, ...], ...]:
+    """Decode 8-bit integer bitmasks back into canonical per-frame action tuples."""
+    if frames_per_chunk <= 0:
+        raise ValueError("frames_per_chunk must be positive.")
+    if not isinstance(encoded_masks, Sequence) or isinstance(encoded_masks, (str, bytes)):
+        raise ValueError("encoded_masks must be a sequence of integers.")
+    if len(encoded_masks) != frames_per_chunk:
+        raise ValueError(f"Expected {frames_per_chunk} action bitmasks, got {len(encoded_masks)}.")
+    valid_mask = (1 << len(_ACTION_ORDER)) - 1
+    frames: list[tuple[str, ...]] = []
+    for index, raw in enumerate(encoded_masks):
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0 or raw > valid_mask:
+            raise ValueError(f"encoded_masks[{index}] must be an integer in [0, {valid_mask}], got {raw!r}.")
+        frames.append(tuple(key for bit, key in enumerate(_ACTION_ORDER) if raw & (1 << bit)))
+    return tuple(frames)
+
+
+def encode_discrete_action_chunks(
+    chunks: Sequence[Sequence[Sequence[str]] | None],
+    *,
+    frames_per_chunk: int = 3,
+) -> list[list[int]]:
+    """Encode a chunk sequence into compact per-chunk 8-bit action bitmasks."""
+    return [encode_discrete_actions(chunk, frames_per_chunk=frames_per_chunk) for chunk in chunks]
+
+
+def decode_discrete_action_chunks(
+    encoded_chunks: Sequence[Sequence[int]],
+    *,
+    frames_per_chunk: int = 3,
+) -> tuple[tuple[tuple[str, ...], ...], ...]:
+    """Decode compact per-chunk action bitmasks into canonical chunk tuples."""
+    return tuple(decode_discrete_actions(chunk, frames_per_chunk=frames_per_chunk) for chunk in encoded_chunks)
+
+
+def dense_action_condition_bytes(
+    num_chunks: int,
+    *,
+    frames_per_chunk: int = 3,
+    height: int = 512,
+    width: int = 832,
+    dtype_bytes: int = 2,
+) -> int:
+    """Exact byte size of dense [1, 32, frames_per_chunk, H, W] action tensors."""
+    if num_chunks < 0 or frames_per_chunk <= 0 or height <= 0 or width <= 0 or dtype_bytes <= 0:
+        raise ValueError("Action condition byte calculation requires valid positive geometry.")
+    return num_chunks * _ACTION_CONTROL_DIM * frames_per_chunk * height * width * dtype_bytes
+
+
+def build_abot_action_tensor(
+    camera_actions: Sequence[Sequence[str]] | None,
+    *,
+    num_latent_frames: int,
+    height: int,
+    width: int,
+    device: object,
+    dtype: object,
+) -> object:
+    """Deterministically build [1, 32, num_latent_frames, height, width] action tensor."""
+    import torch
+
+    t = torch.zeros(1, num_latent_frames, len(_ACTION_ORDER), device=device, dtype=dtype)
+    if camera_actions is not None:
+        frames = _normalize_frames(camera_actions, field="camera_actions")
+        for fi, actions in enumerate(frames):
+            if fi >= num_latent_frames:
+                break
+            for action in actions:
+                t[0, fi, _ACTION_BIT_INDEX[action]] = 1.0
+    t = t.unsqueeze(2).unsqueeze(2).expand(-1, -1, height, width, -1)
+    t = t.permute(0, 4, 1, 2, 3).contiguous()
+    return t.repeat_interleave(4, dim=1).to(dtype=dtype)

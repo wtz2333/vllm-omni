@@ -64,7 +64,7 @@ from .abot_world_transformer import (
     ABotTransformerCache,
     ABotWorldCausalTransformer3DModel,
 )
-from .actions import CAMERA_ACTION_SCRIPT_KEY, PREPROCESSED_CAMERA_ACTION_SCRIPT_KEY
+from .actions import CAMERA_ACTION_SCRIPT_KEY, PREPROCESSED_CAMERA_ACTION_SCRIPT_KEY, build_abot_action_tensor
 from .interaction import ABotCameraSession, ActionFrames
 from .taew2_2 import TAEW2Decoder
 
@@ -494,6 +494,13 @@ class ABotWorldCausalPipeline(
         model_config = getattr(od_config, "model_config", None) or {}
         self._ar_height = int(model_config.get("ar_diffusion_height", _DEFAULT_HEIGHT))
         self._ar_width = int(model_config.get("ar_diffusion_width", _DEFAULT_WIDTH))
+        sink_frames = int(model_config.get("ar_diffusion_sink_frames", 0))
+        if sink_frames < 0 or sink_frames >= _WINDOW_FRAMES or sink_frames % self._num_frame_per_block:
+            raise ValueError(
+                f"ar_diffusion_sink_frames must be a multiple of {self._num_frame_per_block} "
+                f"in [0, {_WINDOW_FRAMES}), got {sink_frames}."
+            )
+        self._sink_frames = sink_frames
         self._ar_diffusion_kv_state: ARDiffusionKVState | None = None
 
         self.setup_diffusion_pipeline_profiler(
@@ -615,7 +622,7 @@ class ABotWorldCausalPipeline(
             tokens_per_frame=tokens_per_frame,
             frames_per_block=self._num_frame_per_block,
             window_frames=_WINDOW_FRAMES,
-            sink_frames=0,
+            sink_frames=self._sink_frames,
             kv_branches=(ARDiffusionKVBranchSpec(self._AR_BRANCH, 0),),
             session_capacity=2,
             cross_attention=(ARDiffusionCrossAttentionKVSpec(self._AR_TEXT_CACHE, _MAX_SEQUENCE_LENGTH),),
@@ -799,6 +806,46 @@ class ABotWorldCausalPipeline(
         step_state.extra.pop("start_frame", None)
         step_state.extra.pop("ar_diffusion_block_hooks", None)
 
+    def _max_active_tokens(self, height: int | None = None, width: int | None = None) -> int:
+        patch_frames, patch_height, patch_width = self.transformer.config.patch_size
+        h = self._ar_height if height is None else height
+        w = self._ar_width if width is None else width
+        tokens_per_frame = (h // self.vae_scale_factor_spatial // patch_height) * (
+            w // self.vae_scale_factor_spatial // patch_width
+        )
+        return (_WINDOW_FRAMES // patch_frames) * tokens_per_frame
+
+    def constant_window_replay_indices(
+        self,
+        total_chunks: int,
+        *,
+        block_size: int | None = None,
+        sink_chunks: int | None = None,
+    ) -> tuple[int, ...]:
+        """Select sink + recent chunk indices for ABot's native 21-latent (7-chunk) window."""
+        if total_chunks <= 0:
+            raise ValueError("total_chunks must be positive.")
+        block_frames = self._num_frame_per_block
+        window_chunks = _WINDOW_FRAMES // block_frames
+        sink_blocks = self._sink_frames // block_frames if sink_chunks is None else int(sink_chunks)
+        if sink_blocks < 0 or sink_blocks >= window_chunks:
+            raise ValueError(f"sink_chunks must be in [0, {window_chunks}), got {sink_blocks}.")
+        recent_blocks = window_chunks - sink_blocks
+        if total_chunks <= window_chunks:
+            return tuple(range(total_chunks))
+        recent_start = total_chunks - recent_blocks
+        if block_size is not None and block_size > 1:
+            _, patch_height, patch_width = self.transformer.config.patch_size
+            tokens_per_frame = (self._ar_height // self.vae_scale_factor_spatial // patch_height) * (
+                self._ar_width // self.vae_scale_factor_spatial // patch_width
+            )
+            while (
+                recent_start > sink_blocks
+                and ((recent_start - sink_blocks) * block_frames * tokens_per_frame) % block_size != 0
+            ):
+                recent_start -= 1
+        return tuple(range(sink_blocks)) + tuple(range(recent_start, total_chunks))
+
     def _replay_checkpoint_kv(self, blob: ARDiffusionSessionStateBlob, kv: ARDiffusionKVState) -> None:
         if kv._require_window_boundary(self._AR_BRANCH).completed_chunks:
             raise ValueError("Cold ABot replay requires an empty KV state")
@@ -809,25 +856,61 @@ class ABotWorldCausalPipeline(
         seq_len = (
             (block_frames // patch_frames) * (latents.shape[3] // patch_height) * (latents.shape[4] // patch_width)
         )
+        tokens_per_frame = seq_len // block_frames
+        indices = tuple(range(blob.chunk_index)) if blob.replay_chunk_indices is None else blob.replay_chunk_indices
+        skipped_chunks = blob.chunk_index - len(indices)
+        if skipped_chunks > 0:
+            sink_blocks = self._sink_frames // block_frames
+            expected_prefix = tuple(range(min(sink_blocks, blob.chunk_index)))
+            if indices[: len(expected_prefix)] != expected_prefix:
+                raise ValueError("Constant-window local replay must preserve the full attention sink prefix")
+            tail_start = indices[len(expected_prefix)] if len(indices) > len(expected_prefix) else blob.chunk_index
+            if indices[len(expected_prefix) :] != tuple(range(tail_start, blob.chunk_index)):
+                raise ValueError("Constant-window local replay requires a contiguous recent tail")
+            skipped_tokens = skipped_chunks * block_frames * tokens_per_frame
+            if skipped_tokens % kv.kv_cache.block_size or skipped_tokens % kv.kv_cache.spec.chunk_size:
+                raise ValueError("Constant-window local replay skipped tokens must align to KV block and chunk sizes")
+        cross_cache_by_prompt: dict[int, list[ABotAttentionCache | None]] = {}
+        device_prompts: dict[int, torch.Tensor] = {}
+        max_active_tokens = (_WINDOW_FRAMES // patch_frames) * tokens_per_frame
         try:
-            for index, item in enumerate(blob.canonical_inputs):
+            for index in indices:
+                item = blob.canonical_inputs[index]
                 start = index * block_frames
+                prompt_key = id(item.prompt_embeds)
+                prompt_dev = device_prompts.get(prompt_key)
+                if prompt_dev is None:
+                    prompt_dev = item.prompt_embeds.to(self.device)
+                    device_prompts[prompt_key] = prompt_dev
+                cross_cache = cross_cache_by_prompt.get(prompt_key)
+                if cross_cache is None:
+                    cross_cache = [None] * kv.num_layers
+                    cross_cache_by_prompt[prompt_key] = cross_cache
                 cache = ABotTransformerCache(
                     self_attention=kv.get_kv_caches(self._AR_BRANCH, seq_len, commit_current=True),
-                    cross_attention=[None] * kv.num_layers,
+                    cross_attention=cross_cache,
                 )
                 self.transformer(
                     hidden_states=latents[:, :, start : start + block_frames].to(
                         device=self.device, dtype=self.transformer.dtype
                     ),
                     timestep=torch.zeros((1, block_frames), device=self.device, dtype=torch.float32),
-                    encoder_hidden_states=item.prompt_embeds.to(self.device),
+                    encoder_hidden_states=prompt_dev,
                     cache=cache,
                     start_frame=start,
                     update_cache=True,
                     action_condition=None if item.action_condition is None else item.action_condition.to(self.device),
+                    sink_frames=self._sink_frames,
+                    max_active_tokens=max_active_tokens,
                 )
                 kv.commit_paged_context(self._AR_BRANCH)
+            if skipped_chunks > 0:
+                skipped_frames = skipped_chunks * block_frames
+                skipped_tokens = skipped_frames * tokens_per_frame
+                adapter = kv.adapter(self._AR_BRANCH)
+                adapter._completed_chunks += skipped_frames
+                adapter.compacted_tokens += skipped_tokens
+                kv._committed[self._AR_BRANCH] += skipped_tokens
         except BaseException:
             kv.reset()
             raise
@@ -1049,21 +1132,17 @@ class ABotWorldCausalPipeline(
         dtype: torch.dtype,
     ) -> torch.Tensor:
         """Build [1, 32, num_latent_frames, height, width] action tensor."""
-        action_keys = ("w", "a", "s", "d", "i", "j", "k", "l")
-        t = torch.zeros(1, num_latent_frames, len(action_keys), device=self.device, dtype=dtype)
-        if camera_actions is not None:
-            for fi, actions in enumerate(camera_actions):
-                if fi >= num_latent_frames:
-                    break
-                for a in actions:
-                    if a in action_keys:
-                        t[0, fi, action_keys.index(a)] = 1.0
-        # [1, F, 8] → [1, F, 1, 1, 8] → broadcast to [1, F, height, width, 8]
-        t = t.unsqueeze(2).unsqueeze(2).expand(-1, -1, height, width, -1)
-        # Permute to [1, 8, F, H, W], then repeat_interleave to get 32 channels
-        t = t.permute(0, 4, 1, 2, 3).contiguous()  # [1, 8, F, H, W]
-        t = t.repeat_interleave(4, dim=1)  # [1, 32, F, H, W]
-        return t.to(dtype=dtype)
+        return cast(
+            torch.Tensor,
+            build_abot_action_tensor(
+                camera_actions,
+                num_latent_frames=num_latent_frames,
+                height=height,
+                width=width,
+                device=self.device,
+                dtype=dtype,
+            ),
+        )
 
     def encode_prompt(self, prompt: str, *, max_sequence_length: int, dtype: torch.dtype) -> torch.Tensor:
         text_inputs = self.tokenizer(
@@ -1222,6 +1301,11 @@ class ABotWorldCausalPipeline(
                 if ar_cross_attention is not None
                 else cast(ABotTransformerCache, cache)
             )
+            step_budget_audit: dict[str, Any] = {}
+            max_active = self._max_active_tokens(
+                current_latents.shape[3] * self.vae_scale_factor_spatial,
+                current_latents.shape[4] * self.vae_scale_factor_spatial,
+            )
             flow_pred = self.transformer(
                 hidden_states=current_latents.to(dtype=self.transformer.dtype),
                 timestep=timestep,
@@ -1232,6 +1316,9 @@ class ABotWorldCausalPipeline(
                 action_condition=action_condition,
                 donor_kv=donor_kv,
                 donor_weight=None if event is None else event.donor_weight,
+                sink_frames=self._sink_frames,
+                max_active_tokens=max_active,
+                token_budget_audit=step_budget_audit,
             )
             flow_pred = flow_pred[:, :out_channels]
             if block_hooks is not None and event is not None:
@@ -1270,6 +1357,11 @@ class ABotWorldCausalPipeline(
             start_frame=start_frame,
             update_cache=True,
             action_condition=action_condition,
+            sink_frames=self._sink_frames,
+            max_active_tokens=self._max_active_tokens(
+                current_latents.shape[3] * self.vae_scale_factor_spatial,
+                current_latents.shape[4] * self.vae_scale_factor_spatial,
+            ),
         )
         if ar_cross_attention is not None:
             state = self._ar_diffusion_kv_state
@@ -1334,6 +1426,8 @@ class ABotWorldCausalPipeline(
                 raise ValueError("Cannot use mid-generation camera interaction together with camera_action_script.")
             actions = inputs.camera_action_script[state.chunk_index]
         state.extra["start_frame"] = start_frame
+        state.extra["chunk_actions"] = actions
+        state.extra["token_budget_audit_steps"] = []
         state.extra["action_condition"] = self._build_action_tensor(
             actions, block_frames, inputs.height, inputs.width, state.extra["dtype"]
         )
@@ -1411,6 +1505,7 @@ class ABotWorldCausalPipeline(
             cross_attention=state.extra["ar_cross_attention"],
             commit_current=False,
         )
+        step_budget_audit: dict[str, Any] = {}
         flow_pred = self.transformer(
             hidden_states=latents.to(dtype=self.transformer.dtype),
             timestep=timestep,
@@ -1421,7 +1516,14 @@ class ABotWorldCausalPipeline(
             action_condition=state.extra["action_condition"],
             donor_kv=donor_kv,
             donor_weight=None if event is None else event.donor_weight,
+            sink_frames=self._sink_frames,
+            max_active_tokens=self._max_active_tokens(),
+            token_budget_audit=step_budget_audit,
         )
+        step_budget_audit["step"] = step
+        step_budget_audit["chunk_index"] = state.chunk_index
+        state.extra["last_token_budget_audit"] = step_budget_audit
+        state.extra.setdefault("token_budget_audit_steps", []).append(step_budget_audit)
         flow_pred = flow_pred[:, : int(self.transformer.config.out_channels)]
         if block_hooks is not None and event is not None:
             block_hooks.end_step(event, flow_pred)
@@ -1474,6 +1576,16 @@ class ABotWorldCausalPipeline(
         if self.ar_diffusion_hook is not None and block_hooks is not None:
             block_hooks.clean_commit(latents, kv_state=self._ar_diffusion_kv_state)
         finished = state.request_denoise_completed
+        step_audits = list(extra.get("token_budget_audit_steps", ()))
+        chunk_budget = {
+            "window_max_tokens": self._max_active_tokens(),
+            "sink_frames": self._sink_frames,
+            "max_total_active_tokens": max((row["total_active_tokens"] for row in step_audits), default=0),
+            "max_evicted_native_tokens": max((row["evicted_native_tokens"] for row in step_audits), default=0),
+            "any_donor_active": any(bool(row["donor_active"]) for row in step_audits),
+            "budget_ok": all(bool(row["budget_ok"]) for row in step_audits),
+            "steps": step_audits,
+        }
         return DiffusionOutput(
             output={
                 "payload": payload,
@@ -1482,7 +1594,8 @@ class ABotWorldCausalPipeline(
                         session_id=state.request_id,
                         request_id=state.request_id,
                         chunk_index=completed_chunk,
-                    ).to_dict()
+                    ).to_dict(),
+                    "abot_token_budget": chunk_budget,
                 },
             },
             stage_durations=cast(dict[str, float], getattr(self, "stage_durations", None)),
@@ -1530,6 +1643,8 @@ class ABotWorldCausalPipeline(
             start_frame=start_frame,
             update_cache=True,
             action_condition=extra["action_condition"],
+            sink_frames=self._sink_frames,
+            max_active_tokens=self._max_active_tokens(),
         )
         assert self._ar_diffusion_kv_state is not None
         self._ar_diffusion_kv_state.commit_paged_context(self._AR_BRANCH)

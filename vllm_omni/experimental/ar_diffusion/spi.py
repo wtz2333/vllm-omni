@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from ctypes import c_float
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal, Protocol, runtime_checkable
@@ -444,7 +446,22 @@ def attention_with_donor(
     )
 
 
-def merge_donor_attention(
+_DONOR_MERGE_HANDLER: ContextVar[Callable[..., torch.Tensor] | None] = ContextVar(
+    "ar_diffusion_donor_merge_handler", default=None
+)
+
+
+@contextmanager
+def donor_merge_context(handler: Callable[..., torch.Tensor] | None) -> Iterator[None]:
+    """Bind a task- and thread-local donor attention merge handler."""
+    token = _DONOR_MERGE_HANDLER.set(handler)
+    try:
+        yield
+    finally:
+        _DONOR_MERGE_HANDLER.reset(token)
+
+
+def _raw_merge_donor_attention(
     query: torch.Tensor,
     native: tuple[torch.Tensor, torch.Tensor],
     donor: tuple[torch.Tensor, torch.Tensor],
@@ -455,7 +472,6 @@ def merge_donor_attention(
     share_cap_temperature: float = 0.5,
     share_callback: ShareCallback | None = None,
 ) -> torch.Tensor:
-    """Combine the native (output, LSE) pair with attention over the donor snapshot."""
     donor_key, donor_value = (tensor.to(query) for tensor in donor)
     donor_output, donor_lse = sdpa_with_lse(query, donor_key, donor_value, softmax_scale)
     return merge_lse_attention(
@@ -463,6 +479,44 @@ def merge_donor_attention(
         donor_output,
         donor_lse,
         beta,
+        max_donor_share=max_donor_share,
+        share_cap_temperature=share_cap_temperature,
+        share_callback=share_callback,
+    )
+
+
+def merge_donor_attention(
+    query: torch.Tensor,
+    native: tuple[torch.Tensor, torch.Tensor],
+    donor: tuple[torch.Tensor, torch.Tensor],
+    beta: float,
+    softmax_scale: float | None = None,
+    *,
+    max_donor_share: float | None = None,
+    share_cap_temperature: float = 0.5,
+    share_callback: ShareCallback | None = None,
+    merge_handler: Callable[..., torch.Tensor] | None = None,
+) -> torch.Tensor:
+    """Combine the native (output, LSE) pair with attention over the donor snapshot."""
+    handler = merge_handler if merge_handler is not None else _DONOR_MERGE_HANDLER.get()
+    if handler is not None:
+        return handler(
+            _raw_merge_donor_attention,
+            query,
+            native,
+            donor,
+            beta,
+            softmax_scale,
+            max_donor_share=max_donor_share,
+            share_cap_temperature=share_cap_temperature,
+            share_callback=share_callback,
+        )
+    return _raw_merge_donor_attention(
+        query,
+        native,
+        donor,
+        beta,
+        softmax_scale,
         max_donor_share=max_donor_share,
         share_cap_temperature=share_cap_temperature,
         share_callback=share_callback,
@@ -752,6 +806,9 @@ class ARDiffusionSessionStateBlob:
     decoder_state: StreamingDecodeStateSnapshot | None = None
     decoder_backend: str | None = None
     replay_chunk_indices: tuple[int, ...] | None = None
+    canonical_latents_by_chunk: Mapping[int, torch.Tensor] | None = None
+    canonical_inputs_by_chunk: Mapping[int, CanonicalBlockInputs] | None = None
+    manifest_block_count: int | None = None
 
     def validate(self, model: str, sharding: ShardingMetadata, block_frames: int) -> None:
         if self.format_version != ARDIFFUSION_SESSION_STATE_FORMAT_VERSION or self.model != model:
@@ -762,15 +819,10 @@ class ARDiffusionSessionStateBlob:
         if self.chunk_index <= 0 or self.commit_epoch != self.chunk_index:
             raise ValueError("AR-Diffusion session checkpoint requires a completed block and matching commit epoch")
         if self.mode == "cold":
+            if self.window_kv is not None:
+                raise ValueError("Cold restore cannot include a resident KV window")
             latents = self.canonical_latents
-            if (
-                self.window_kv is not None
-                or latents is None
-                or latents.ndim != 5
-                or latents.shape[2] != self.chunk_index * block_frames
-                or len(self.canonical_inputs) != self.chunk_index
-            ):
-                raise ValueError("Cold restore requires canonical latents and conditioning for every committed block")
+            bounded = self.canonical_latents_by_chunk is not None or self.canonical_inputs_by_chunk is not None
             if self.replay_chunk_indices is not None:
                 indices = self.replay_chunk_indices
                 if (
@@ -781,12 +833,84 @@ class ARDiffusionSessionStateBlob:
                     or indices[-1] != self.chunk_index - 1
                 ):
                     raise ValueError("Invalid replay_chunk_indices for constant-window local restore")
+            if bounded:
+                if (
+                    self.replay_chunk_indices is None
+                    or self.canonical_latents_by_chunk is None
+                    or self.canonical_inputs_by_chunk is None
+                ):
+                    raise ValueError(
+                        "Bounded cold restore requires replay_chunk_indices, "
+                        "canonical_latents_by_chunk, and canonical_inputs_by_chunk"
+                    )
+                if self.manifest_block_count is not None and self.manifest_block_count != self.chunk_index:
+                    raise ValueError("Bounded cold restore manifest_block_count must match chunk_index")
+                for idx in self.replay_chunk_indices:
+                    if idx not in self.canonical_latents_by_chunk or idx not in self.canonical_inputs_by_chunk:
+                        raise ValueError(f"Bounded cold restore missing working-set chunk {idx}")
+                    block_latent = self.canonical_latents_by_chunk[idx]
+                    if block_latent.ndim != 5 or block_latent.shape[2] != block_frames:
+                        raise ValueError("Invalid bounded canonical latent block")
+            elif (
+                latents is None
+                or latents.ndim != 5
+                or latents.shape[2] != self.chunk_index * block_frames
+                or len(self.canonical_inputs) != self.chunk_index
+            ):
+                raise ValueError("Cold restore requires canonical latents and conditioning for every committed block")
         elif self.mode not in ("warm", "hybrid") or self.window_kv is None:
             raise ValueError("Warm and hybrid restore require a resident KV window")
         if self.window_kv is not None:
             sharding.validate_compatible(self.window_kv.sharding)
             if self.window_kv.completed_chunks != self.chunk_index * block_frames:
                 raise ValueError("Resident KV window does not match the checkpoint block position")
+
+
+@dataclass(frozen=True)
+class FoV21DumpSnapshot:
+    """Complete rank-local dump for WorldKV/FoV21/Recent21 baseline restore.
+
+    Strictly distinct from WindowKVSnapshot (paged constant-window cache).
+    """
+
+    baseline_name: str
+    chunk_index: int
+    commit_epoch: int
+    next_frame: int
+    evicted_chunks: int
+    num_layers: int
+    tokens_per_frame: int
+    config: Mapping[str, Any]
+    pose: torch.Tensor | None
+    active_history: tuple[tuple[torch.Tensor, torch.Tensor], ...]
+    bank_chunks: tuple[dict[str, Any], ...]
+    selector_state: Mapping[str, Any]
+    rng_state: torch.Tensor
+    sharding: ShardingMetadata
+    decoder_state: StreamingDecodeStateSnapshot | None = None
+
+    def validate(self, chunk_index: int, block_frames: int, sharding: ShardingMetadata) -> None:
+        sharding.validate_compatible(self.sharding)
+        if self.decoder_state is not None:
+            sharding.validate_compatible(self.decoder_state.sharding)
+        if self.chunk_index <= 0 or self.commit_epoch != self.chunk_index or self.chunk_index != chunk_index:
+            raise ValueError("FoV21-Dump cursor mismatch")
+        if self.next_frame != self.chunk_index * block_frames:
+            raise ValueError("FoV21-Dump next_frame does not match chunk cursor")
+        if self.num_layers <= 0 or self.tokens_per_frame <= 0:
+            raise ValueError("Invalid FoV21-Dump geometry")
+        if len(self.active_history) != self.num_layers:
+            raise ValueError("FoV21-Dump active_history layer count mismatch")
+        for layer_idx, (key, value) in enumerate(self.active_history):
+            if key.shape != value.shape or key.ndim != 4:
+                raise ValueError(f"Invalid FoV21-Dump active KV shape at layer {layer_idx}")
+        if self.pose is not None and self.pose.shape != (4, 4):
+            raise ValueError("FoV21-Dump pose must be a 4x4 matrix")
+        for chunk in self.bank_chunks:
+            if len(chunk.get("layers", ())) != self.num_layers:
+                raise ValueError("FoV21-Dump bank chunk layer count mismatch")
+            if chunk.get("pose") is None or chunk["pose"].shape != (4, 4):
+                raise ValueError("FoV21-Dump bank chunk requires a 4x4 pose")
 
 
 def copy_tensor(tensor: torch.Tensor, device: torch.device | str | None) -> torch.Tensor:
