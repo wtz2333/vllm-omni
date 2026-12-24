@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
@@ -679,3 +680,199 @@ def _sp_capture_worker(rank: int, rendezvous: str) -> None:
 
 def test_sp2_compile_captures_rank_local_post_exchange_kv(tmp_path: Path):
     torch.multiprocessing.spawn(_sp_capture_worker, args=(str(tmp_path / "gloo"),), nprocs=2)
+
+
+def test_window_snapshot_rejects_oversized_capacity_cap():
+    cache = _make_cache(chunk_size=6, block_size=4, window_chunks=3)
+    source = _make_state(cache, "source")
+    target = _make_state(cache, "target")
+    rows = torch.arange(6 * HEADS * HEAD_SIZE, dtype=torch.float32).reshape(6, HEADS, HEAD_SIZE)
+    for step in range(8):
+        _write_paged(source, rows + step * 100)
+    snapshot = source.snapshot_window_kv("main")
+    max_blocks = source._max_window_blocks()
+    assert len(snapshot.resident_block_indices or ()) <= max_blocks
+
+    step = math.lcm(cache.block_size, 6) // cache.block_size
+    extra_blocks = ((max_blocks // step) + 1) * step
+    assert extra_blocks > max_blocks
+    oversized_count = extra_blocks * cache.block_size
+    extra_layer = tuple(
+        (
+            torch.zeros((oversized_count, HEADS, HEAD_SIZE), dtype=torch.float32),
+            torch.zeros((oversized_count, HEADS, HEAD_SIZE), dtype=torch.float32),
+        )
+        for _ in range(LAYERS)
+    )
+    oversized = replace(
+        snapshot,
+        num_computed_tokens=oversized_count,
+        completed_chunks=oversized_count // 6,
+        compacted_tokens=0,
+        committed_tokens=oversized_count,
+        resident_block_indices=tuple(range(extra_blocks)),
+        layers=extra_layer,
+    )
+    with pytest.raises(ValueError, match="capacity cap"):
+        target.restore_window_kv("main", oversized)
+    assert target.adapter("main").completed_chunks == 0
+    source.close()
+    target.close()
+
+
+@torch.no_grad()
+def test_constant_window_local_replay_preserves_cursors_and_validates_bounds(monkeypatch):
+    _set_cpu_parallel(monkeypatch)
+    model = lingbot_transformer.CausalLingBotWorldTransformer3DModel(
+        patch_size=(1, 2, 2),
+        num_attention_heads=HEADS,
+        attention_head_dim=HEAD_SIZE,
+        in_channels=4,
+        out_channels=2,
+        text_dim=8,
+        freq_dim=8,
+        ffn_dim=16,
+        num_layers=LAYERS,
+        num_frames_per_block=FRAMES,
+        sliding_window_num_frames=6,
+        sink_size=3,
+        rope_max_seq_len=64,
+    ).eval()
+    rng = torch.Generator().manual_seed(13)
+    for weight in model.parameters():
+        weight.uniform_(-0.25, 0.25, generator=rng)
+    for module in model.modules():
+        if isinstance(module, linear.LinearBase):
+            module.cpu_linear = F.linear
+    pipeline = _make_pipeline("lingbot", model)
+    pipeline.vae_scale_factor_spatial = 1
+    pipeline._ar_height = 2
+    pipeline._ar_width = 4
+
+    cache = ARDiffusionKVCache(
+        ARDiffusionKVConfig(enable=True, chunk_size=TOKENS_PER_FRAME, window_chunks=3, sink_chunks=3),
+        num_layers=LAYERS,
+        num_kv_heads=HEADS,
+        head_size=HEAD_SIZE,
+        dtype=torch.float32,
+        block_size=4,
+        max_model_len=128,
+        available_bytes=8 << 20,
+        kv_branches=(ARDiffusionKVBranchSpec("main", 0),),
+        session_capacity=3,
+        frames_per_block=FRAMES,
+        device=CPU,
+    )
+    source = _make_state(cache, "source")
+    target = _make_state(cache, "target")
+    clean, condition, camera, text = _block_inputs(model)
+    total_prefix = 6
+    request = _make_step_request("lingbot", pipeline, source.session_id, clean, condition, camera, text)
+    request.total_chunks = total_prefix + 2
+    request.extra["camera_trajectory_cache"] = lingbot.CameraTrajectory(
+        torch.eye(4).expand(FRAMES * (total_prefix + 2), 4, 4), torch.ones(FRAMES * (total_prefix + 2), 4)
+    )
+    request.extra["camera_embedding_cache"] = camera.repeat(1, 1, total_prefix + 2, 1, 1)
+
+    committed_blocks = []
+    canonical_inputs = []
+    with pipeline.bind_ar_diffusion_state(source.session_id, source):
+        for _ in range(total_prefix):
+            lat = _run_stepwise(pipeline, request)
+            committed_blocks.append(lat.clone())
+            canonical_inputs.append(spi.CanonicalBlockInputs(text, condition=condition, camera=camera))
+
+    # Even with sink=3 + recent=3 frames (2 blocks), constant_window_local aligns skipped tokens to block_size=4.
+    replay_indices = pipeline.constant_window_replay_indices(total_prefix, block_size=cache.block_size)
+    assert replay_indices[0] == 0
+    assert replay_indices[-1] == total_prefix - 1
+    assert len(replay_indices) < total_prefix
+
+    blob = pipeline.export_session_state(
+        step_state=request,
+        kv_state=source,
+        mode="cold",
+        canonical_latents=torch.cat(committed_blocks, dim=2),
+        canonical_inputs=tuple(canonical_inputs),
+    )
+    local_blob = replace(blob, replay_chunk_indices=replay_indices)
+
+    after = _make_step_request("lingbot", pipeline, target.session_id, clean, condition, camera, text)
+    after.total_chunks = total_prefix + 2
+    after.extra["camera_trajectory_cache"] = request.extra["camera_trajectory_cache"]
+    after.extra["camera_embedding_cache"] = request.extra["camera_embedding_cache"]
+
+    pipeline.restore_session_state(local_blob, step_state=after, kv_state=target)
+    assert after.chunk_index == total_prefix
+    assert target.adapter("main").completed_chunks == total_prefix * FRAMES
+    assert target.adapter("main").compacted_tokens % cache.block_size == 0
+    assert target.adapter("main").compacted_tokens % cache.spec.chunk_size == 0
+
+    # Can take a WindowKVSnapshot and step + re-export after constant-window restore.
+    snap = target.snapshot_window_kv("main")
+    assert snap.completed_chunks == total_prefix * FRAMES
+    with pipeline.bind_ar_diffusion_state(target.session_id, target):
+        next_out = _run_stepwise(pipeline, after)
+        assert next_out.shape == clean.shape
+        reexported = pipeline.export_session_state(
+            step_state=after,
+            kv_state=target,
+            mode="cold",
+            canonical_latents=torch.cat([*committed_blocks, next_out], dim=2),
+            canonical_inputs=(*canonical_inputs, spi.CanonicalBlockInputs(text, condition=condition, camera=camera)),
+        )
+        assert reexported.chunk_index == total_prefix + 1
+
+    # Invalid replay_chunk_indices are rejected cleanly.
+    bad_target = _make_state(cache, "bad")
+    with pytest.raises(ValueError, match="sink prefix"):
+        pipeline.restore_session_state(replace(blob, replay_chunk_indices=(1, 5)), kv_state=bad_target)
+    with pytest.raises(ValueError, match="contiguous recent tail"):
+        pipeline.restore_session_state(replace(blob, replay_chunk_indices=(0, 2, 5)), kv_state=bad_target)
+    with pytest.raises(ValueError, match="align"):
+        pipeline.restore_session_state(replace(blob, replay_chunk_indices=(0, 2, 3, 4, 5)), kv_state=bad_target)
+    with pytest.raises(ValueError, match="Invalid replay_chunk_indices"):
+        local_blob_bad = replace(blob, replay_chunk_indices=(0, 4))
+        local_blob_bad.validate("lingbot_world", model.ar_diffusion_sharding(), FRAMES)
+
+    source.close()
+    target.close()
+    bad_target.close()
+
+
+@torch.no_grad()
+def test_batched_camera_folding_matches_sequential(monkeypatch):
+    _set_cpu_parallel(monkeypatch)
+    pipeline = _make_pipeline("lingbot", _make_model("lingbot"))
+    trajectories = []
+    for idx in range(5):
+        poses = torch.eye(4).repeat(3, 1, 1)
+        poses[:, 0, 3] = torch.tensor([0.1 * (3 * idx + k) for k in range(3)])
+        poses[:, 1, 3] = 0.05 * idx
+        intrinsics = torch.tensor([[500.0, 500.0, 416.0, 240.0]]).repeat(3, 1)
+        trajectories.append(lingbot.CameraTrajectory(poses=poses, intrinsics=intrinsics))
+    inputs = SimpleNamespace(
+        height=16,
+        width=32,
+        num_latent_frames=3,
+        camera_actions=None,
+    )
+    previous = None
+    sequential = []
+    for traj in trajectories:
+        folded, previous = pipeline._prepare_camera(
+            SimpleNamespace(**vars(inputs), camera_trajectory=traj),
+            dtype=torch.float32,
+            previous=previous,
+            latent_aligned=True,
+        )
+        sequential.append(folded)
+    batched_all = pipeline._prepare_camera_blocks_batched(inputs, trajectories, dtype=torch.float32)
+    assert len(batched_all) == len(sequential)
+    for actual, expected in zip(batched_all, sequential, strict=True):
+        torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
+
+    subset = [0, 3, 4]
+    batched_subset = pipeline._prepare_camera_blocks_batched(inputs, trajectories, indices=subset, dtype=torch.float32)
+    for actual, idx in zip(batched_subset, subset, strict=True):
+        torch.testing.assert_close(actual, sequential[idx], atol=1e-5, rtol=1e-5)

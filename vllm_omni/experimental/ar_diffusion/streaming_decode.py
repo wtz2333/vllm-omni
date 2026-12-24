@@ -295,6 +295,49 @@ class WanStreamingDecoder:
         state.chunks_decoded += 1
         return out
 
+    def reprime_chunk(
+        self,
+        latent: torch.Tensor,
+        state: StreamingDecodeState,
+    ) -> None:
+        """Advance ``state``'s temporal cache through ``latent`` without exporting pixels.
+
+        Executes the same ``post_quant_conv`` + ``decoder`` forward loop as
+        :meth:`decode_chunk` so ``state.feat_map``, ``frames_decoded``, and
+        ``chunks_decoded`` are bit-identical, while discarding per-frame pixel
+        tensors immediately without accumulating, clamping, or copying to host.
+        """
+        if latent.ndim != 5:
+            raise ValueError(f"latent must be [B, C, T, H, W]; got shape {tuple(latent.shape)}.")
+        if latent.shape[0] != 1:
+            raise ValueError(
+                "streaming decode takes one sample per session state; "
+                f"got batch size {latent.shape[0]}. Decode each sample through its own state."
+            )
+        if len(state.feat_map) != self.num_causal_convs:
+            raise ValueError(
+                "Decoder state does not belong to this decoder: "
+                f"{len(state.feat_map)} cache slots against {self.num_causal_convs} causal convolutions."
+            )
+        num_frames = int(latent.shape[2])
+        if num_frames == 0:
+            raise ValueError("latent must carry at least one frame.")
+        if latent.device.type == "npu" and threading.current_thread() is threading.main_thread():
+            torch.npu.empty_cache()
+
+        with self._execution_context():
+            for index in range(num_frames):
+                state.conv_idx[0] = 0
+                frame = self._vae.post_quant_conv(latent[:, :, index : index + 1])
+                self._vae.decoder(
+                    frame,
+                    feat_cache=state.feat_map,
+                    feat_idx=state.conv_idx,
+                    first_chunk=(state.frames_decoded == 0),
+                )
+                state.frames_decoded += 1
+        state.chunks_decoded += 1
+
     def release(self, state: StreamingDecodeState) -> None:
         state.release()
 

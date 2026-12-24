@@ -15,6 +15,7 @@ streaming is worthless if that does not hold.
 from __future__ import annotations
 
 from contextlib import contextmanager
+from typing import Any
 
 import pytest
 import torch
@@ -30,7 +31,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 # Small enough to decode on CPU in a test, same architecture as the shipped
 # checkpoint: base_dim 96 / dim_mult [1,2,4,4] would be far too slow, so the
 # widths are scaled down while the causal structure is unchanged.
-VAE_CONFIG = {
+VAE_CONFIG: dict[str, Any] = {
     "base_dim": 8,
     "z_dim": 4,
     "dim_mult": [1, 2],
@@ -359,3 +360,37 @@ def test_declared_state_bytes_scales_with_area_and_dtype(vae) -> None:
     assert bf16 == fp32 // 2
     assert half_area == fp32 // 2
     assert fp32 / 2**20 == pytest.approx(3602.0, abs=5.0)
+
+
+@torch.no_grad()
+def test_reprime_chunk_matches_decode_chunk_state_and_subsequent_pixels(decoder) -> None:
+    latent = _latent(12, seed=7)
+    decoded_state = decoder.new_decode_state("decoded")
+    reprimed_state = decoder.new_decode_state("reprimed")
+    for offset in (0, 3, 6):
+        decoder.decode_chunk(latent[:, :, offset : offset + 3], decoded_state)
+        decoder.reprime_chunk(latent[:, :, offset : offset + 3], reprimed_state)
+
+    assert reprimed_state.frames_decoded == decoded_state.frames_decoded == 9
+    assert reprimed_state.chunks_decoded == decoded_state.chunks_decoded == 3
+    for a, b in zip(reprimed_state.feat_map, decoded_state.feat_map, strict=True):
+        if torch.is_tensor(a):
+            torch.testing.assert_close(a, b, rtol=0, atol=0)
+        else:
+            assert a == b
+
+    expected_next = decoder.decode_chunk(latent[:, :, 9:12], decoded_state)
+    actual_next = decoder.decode_chunk(latent[:, :, 9:12], reprimed_state)
+    torch.testing.assert_close(actual_next, expected_next, rtol=0, atol=0)
+
+
+def test_reprime_chunk_validates_inputs(decoder) -> None:
+    state = decoder.new_decode_state("s")
+    with pytest.raises(ValueError, match=r"\[B, C, T, H, W\]"):
+        decoder.reprime_chunk(torch.zeros(1, 4, 4, 4), state)
+    with pytest.raises(ValueError, match="one sample per session state"):
+        decoder.reprime_chunk(torch.zeros(2, VAE_CONFIG["z_dim"], 3, LATENT_H, LATENT_W), state)
+    with pytest.raises(ValueError, match="at least one frame"):
+        decoder.reprime_chunk(torch.zeros(1, VAE_CONFIG["z_dim"], 0, LATENT_H, LATENT_W), state)
+    with pytest.raises(ValueError, match="does not belong to this decoder"):
+        decoder.reprime_chunk(_latent(1), StreamingDecodeState(session_id="s", feat_map=[None]))

@@ -53,6 +53,7 @@ from vllm_omni.diffusion.models.lingbot_world.actions import (
 from vllm_omni.diffusion.models.lingbot_world.camera import (
     CameraTrajectory,
     build_plucker_embedding,
+    build_plucker_embedding_from_pose_pairs,
     interpolate_camera_trajectory,
     load_camera_trajectory,
     resolve_trusted_action_directory,
@@ -1441,6 +1442,55 @@ class LingBotWorldCausalDMDPipeline(
         )
         return _fold_camera_embedding(camera_embedding), tail
 
+    @torch.no_grad()
+    def _prepare_camera_blocks_batched(
+        self,
+        inputs: _LingBotRequestInputs,
+        trajectories: Sequence[CameraTrajectory],
+        *,
+        indices: Sequence[int] | None = None,
+        dtype: torch.dtype,
+        target_device: torch.device | str | None = None,
+    ) -> list[torch.Tensor]:
+        """Compute and fold Plucker embeddings for selected blocks in one GPU pass."""
+        if not trajectories:
+            return []
+        selected = list(range(len(trajectories))) if indices is None else list(indices)
+        if not selected:
+            return []
+        block_frames = int(trajectories[0].poses.shape[0])
+        prev_list: list[torch.Tensor] = []
+        curr_list: list[torch.Tensor] = []
+        intr_list: list[torch.Tensor] = []
+        identity = torch.eye(4, dtype=trajectories[0].poses.dtype, device=trajectories[0].poses.device).unsqueeze(0)
+        for index in selected:
+            traj = trajectories[index]
+            if traj.poses.shape[0] != block_frames:
+                raise ValueError("All batched camera blocks must have the same frame count")
+            anchor = identity if index == 0 else trajectories[index - 1].poses[-1:]
+            prev_list.append(torch.cat((anchor, traj.poses[:-1]), dim=0))
+            curr_list.append(traj.poses)
+            intr_list.append(traj.intrinsics)
+        camera_embedding = build_plucker_embedding_from_pose_pairs(
+            torch.cat(prev_list, dim=0),
+            torch.cat(curr_list, dim=0),
+            torch.cat(intr_list, dim=0),
+            height=inputs.height,
+            width=inputs.width,
+            target_height=inputs.height,
+            target_width=inputs.width,
+            device=self.device,
+            dtype=dtype,
+            translation_scale=LINGBOT_CONTROLLER_TRANSLATION_UNIT,
+        )
+        folded = _fold_camera_embedding(camera_embedding)
+        if target_device is not None and torch.device(target_device) != torch.device(self.device):
+            folded = folded.to(device=target_device)
+        return [
+            folded[:, :, offset * block_frames : (offset + 1) * block_frames].contiguous()
+            for offset in range(len(selected))
+        ]
+
     def advance_conditioning_projection_revision(self) -> None:
         """Call after changing text-encoder or cross-K/V projection dependencies."""
         self._conditioning_projection_revision += 1
@@ -1739,6 +1789,35 @@ class LingBotWorldCausalDMDPipeline(
             step_state.extra.pop("ar_cross_attention", None)
             step_state.extra.pop("ar_diffusion_block_hooks", None)
 
+    def constant_window_replay_indices(self, total_chunks: int, *, block_size: int | None = None) -> tuple[int, ...]:
+        """Select sink + recent chunk indices for constant-window local KV replay."""
+        if total_chunks <= 0:
+            raise ValueError("total_chunks must be positive")
+        block_frames = int(self.transformer.config.num_frames_per_block)
+        sink_frames = int(self.transformer.config.sink_size)
+        total_window_frames = (
+            int(self.transformer.config.local_attn_size)
+            if int(self.transformer.config.local_attn_size) != -1
+            else int(self.transformer.config.sliding_window_num_frames)
+        )
+        recent_frames = total_window_frames - sink_frames
+        sink_blocks = -(-sink_frames // block_frames)
+        recent_blocks = -(-recent_frames // block_frames)
+        if total_chunks <= sink_blocks + recent_blocks:
+            return tuple(range(total_chunks))
+        recent_start = total_chunks - recent_blocks
+        if block_size is not None and block_size > 1:
+            _, patch_height, patch_width = self.transformer.config.patch_size
+            tokens_per_frame = (self._ar_height // self.vae_scale_factor_spatial // patch_height) * (
+                self._ar_width // self.vae_scale_factor_spatial // patch_width
+            )
+            while (
+                recent_start > sink_blocks
+                and ((recent_start - sink_blocks) * block_frames * tokens_per_frame) % block_size != 0
+            ):
+                recent_start -= 1
+        return tuple(range(sink_blocks)) + tuple(range(recent_start, total_chunks))
+
     def _replay_checkpoint_kv(
         self, blob: ARDiffusionSessionStateBlob, kv: ARDiffusionKVState, block_frames: int
     ) -> None:
@@ -1750,27 +1829,63 @@ class LingBotWorldCausalDMDPipeline(
         seq_len = (
             (block_frames // patch_frames) * (latents.shape[3] // patch_height) * (latents.shape[4] // patch_width)
         )
-        if any(item.condition is None or item.camera is None for item in blob.canonical_inputs):
-            raise ValueError("Cold LingBot replay requires image and camera conditioning for each block")
+        tokens_per_frame = seq_len // block_frames
+        indices = tuple(range(blob.chunk_index)) if blob.replay_chunk_indices is None else blob.replay_chunk_indices
+        if any(
+            blob.canonical_inputs[index].condition is None or blob.canonical_inputs[index].camera is None
+            for index in indices
+        ):
+            raise ValueError("Cold LingBot replay requires image and camera conditioning for each replayed block")
+        skipped_chunks = blob.chunk_index - len(indices)
+        if skipped_chunks > 0:
+            sink_blocks = -(-int(self.transformer.config.sink_size) // block_frames)
+            expected_prefix = tuple(range(min(sink_blocks, blob.chunk_index)))
+            if indices[: len(expected_prefix)] != expected_prefix:
+                raise ValueError("Constant-window local replay must preserve the full attention sink prefix")
+            tail_start = indices[len(expected_prefix)] if len(indices) > len(expected_prefix) else blob.chunk_index
+            if indices[len(expected_prefix) :] != tuple(range(tail_start, blob.chunk_index)):
+                raise ValueError("Constant-window local replay requires a contiguous recent tail")
+            skipped_tokens = skipped_chunks * block_frames * tokens_per_frame
+            if skipped_tokens % kv.kv_cache.block_size or skipped_tokens % kv.kv_cache.spec.chunk_size:
+                raise ValueError("Constant-window local replay skipped tokens must align to KV block and chunk sizes")
+        cross_cache_by_prompt: dict[int, list[LingBotAttentionCache | None]] = {}
+        device_prompts: dict[int, torch.Tensor] = {}
         try:
-            for index, item in enumerate(blob.canonical_inputs):
+            for index in indices:
+                item = blob.canonical_inputs[index]
                 start = index * block_frames
                 assert item.condition is not None and item.camera is not None
+                prompt_key = id(item.prompt_embeds)
+                prompt_dev = device_prompts.get(prompt_key)
+                if prompt_dev is None:
+                    prompt_dev = item.prompt_embeds.to(self.device)
+                    device_prompts[prompt_key] = prompt_dev
+                cross_cache = cross_cache_by_prompt.get(prompt_key)
+                if cross_cache is None:
+                    cross_cache = [None] * kv.num_layers
+                    cross_cache_by_prompt[prompt_key] = cross_cache
                 cache = LingBotTransformerCache(
                     self_attention=kv.get_kv_caches(self._AR_BRANCH, seq_len, commit_current=True),
-                    cross_attention=[None] * kv.num_layers,
+                    cross_attention=cross_cache,
                 )
                 self._dmd_blocks.commit_block_kv(
                     latents=latents[:, :, start : start + block_frames].to(self.device),
                     condition=item.condition.to(self.device),
                     camera=item.camera.to(self.device),
-                    prompt_embeds=item.prompt_embeds.to(self.device),
+                    prompt_embeds=prompt_dev,
                     cache=cache,
                     ar=None,
                     start_frame=start,
                     force_clean=True,
                 )
                 kv.commit_paged_context(self._AR_BRANCH)
+            if skipped_chunks > 0:
+                skipped_frames = skipped_chunks * block_frames
+                skipped_tokens = skipped_frames * tokens_per_frame
+                adapter = kv.adapter(self._AR_BRANCH)
+                adapter._completed_chunks += skipped_frames
+                adapter.compacted_tokens += skipped_tokens
+                kv._committed[self._AR_BRANCH] += skipped_tokens
         except BaseException:
             kv.reset()
             raise
@@ -2266,6 +2381,23 @@ class LingBotWorldCausalDMDPipeline(
         state = self._streaming_decode_states.pop(session_id, None)
         if state is not None:
             state.release()
+
+    def _reprime_streaming_decoder(self, latents: torch.Tensor, *, session_id: str) -> None:
+        """Warm up the session's streaming VAE cache without exporting or copying pixels."""
+        latent_mean, latent_std = self._vae_latent_stats(latents)
+        vae_latents = (latents * latent_std + latent_mean).to(dtype=self.vae.dtype)
+        decoder = None
+        if not self._vae_would_tile(vae_latents):
+            decoder = self._streaming_decoder()
+        if decoder is not None and getattr(self, "_lingbot_pixel_output_mode", "native") == "native":
+            state = self._streaming_decode_state(decoder, session_id)
+            try:
+                decoder.reprime_chunk(vae_latents, state)
+                return
+            except Exception:
+                self._release_streaming_decode_state(session_id)
+                raise
+        self._decode_chunk_to_pixels(latents, session_id=session_id)
 
     def _decode_chunk_to_pixels(self, latents: torch.Tensor, *, session_id: str | None = None) -> np.ndarray | None:
         """Decode one AR block so streaming consumers receive pixels, not latents.

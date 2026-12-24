@@ -751,6 +751,7 @@ class ARDiffusionSessionStateBlob:
     condition_fixed_point: torch.Tensor | None = None
     decoder_state: StreamingDecodeStateSnapshot | None = None
     decoder_backend: str | None = None
+    replay_chunk_indices: tuple[int, ...] | None = None
 
     def validate(self, model: str, sharding: ShardingMetadata, block_frames: int) -> None:
         if self.format_version != ARDIFFUSION_SESSION_STATE_FORMAT_VERSION or self.model != model:
@@ -770,6 +771,16 @@ class ARDiffusionSessionStateBlob:
                 or len(self.canonical_inputs) != self.chunk_index
             ):
                 raise ValueError("Cold restore requires canonical latents and conditioning for every committed block")
+            if self.replay_chunk_indices is not None:
+                indices = self.replay_chunk_indices
+                if (
+                    not isinstance(indices, tuple)
+                    or not indices
+                    or any(type(i) is not int or not 0 <= i < self.chunk_index for i in indices)
+                    or tuple(sorted(set(indices))) != indices
+                    or indices[-1] != self.chunk_index - 1
+                ):
+                    raise ValueError("Invalid replay_chunk_indices for constant-window local restore")
         elif self.mode not in ("warm", "hybrid") or self.window_kv is None:
             raise ValueError("Warm and hybrid restore require a resident KV window")
         if self.window_kv is not None:

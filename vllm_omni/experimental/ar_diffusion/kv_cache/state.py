@@ -14,7 +14,11 @@ from vllm.logger import init_logger
 from vllm_omni.experimental.ar_diffusion.kv_cache.conditioning import ConditioningKVScope
 from vllm_omni.experimental.ar_diffusion.kv_cache.first_block import FirstBlockKVSnapshot
 from vllm_omni.experimental.ar_diffusion.kv_cache.lifecycle import KVBackend, KVCacheLifecycle
-from vllm_omni.experimental.ar_diffusion.kv_cache.paged import ChunkWindowManager, compute_slot_mapping
+from vllm_omni.experimental.ar_diffusion.kv_cache.paged import (
+    ChunkWindowManager,
+    compute_slot_mapping,
+    visible_window_blocks,
+)
 from vllm_omni.experimental.ar_diffusion.kv_cache.paged_attention import (
     ARDiffusionPagedForwardContext,
     ARDiffusionPagedLayerContext,
@@ -305,6 +309,15 @@ class ARDiffusionKVState(KVBackend[PagedKVTask, list[ARDiffusionPagedLayerContex
             dtype=torch.long,
         )
 
+    def _max_window_blocks(self) -> int:
+        cache = self.kv_cache
+        return visible_window_blocks(
+            chunk_size=cache.spec.chunk_size,
+            block_size=cache.block_size,
+            sink_tokens=cache.spec.sink_chunks * cache.spec.chunk_size,
+            window_tokens=cache.spec.sliding_window,
+        )
+
     def snapshot_window_kv(
         self,
         kv_branch: str,
@@ -318,6 +331,9 @@ class ARDiffusionKVState(KVBackend[PagedKVTask, list[ARDiffusionPagedLayerContex
         table = cache.block_table(adapter)
         block_count = -(-count // cache.block_size)
         indices = tuple(index for index, block in enumerate(table[:block_count]) if block != cache.null_block_id)
+        max_blocks = self._max_window_blocks()
+        if len(indices) > max_blocks:
+            raise ValueError(f"Resident window blocks ({len(indices)}) exceed configured capacity cap ({max_blocks})")
         slots = compute_slot_mapping(table, self._resident_positions(indices, count), cache.block_size).to(cache.device)
         layers = tuple(
             (
@@ -382,7 +398,14 @@ class ARDiffusionKVState(KVBackend[PagedKVTask, list[ARDiffusionPagedLayerContex
             indices = tuple(range(block_count))
         if tuple(sorted(set(indices))) != indices or any(index < 0 or index >= block_count for index in indices):
             raise ValueError("Window KV snapshot has invalid resident block indices")
+        max_blocks = self._max_window_blocks()
+        if len(indices) > max_blocks:
+            raise ValueError(
+                f"Window KV snapshot exceeds configured capacity cap: {len(indices)} > {max_blocks} blocks"
+            )
         positions = self._resident_positions(indices, count)
+        if positions.numel() > max_blocks * cache.block_size:
+            raise ValueError("Window KV snapshot exceeds configured token capacity cap")
         shape = (positions.numel(), cache.num_kv_heads, cache.head_size)
         if any(tensor.shape != shape or tensor.dtype != cache.dtype for pair in snapshot.layers for tensor in pair):
             raise ValueError(f"Window KV snapshot layers must contain {shape} tensors in {cache.dtype}")
@@ -390,9 +413,34 @@ class ARDiffusionKVState(KVBackend[PagedKVTask, list[ARDiffusionPagedLayerContex
         manager = cast(ChunkWindowManager, cache.manager.coordinator.single_type_managers[0])
         with manager.stage_window_blocks(adapter.request_id, block_count, indices) as table:
             slots = compute_slot_mapping(table, positions, cache.block_size).to(cache.device)
-            for layer, (key, value) in enumerate(snapshot.layers):
-                cache._k_pools[layer].index_copy_(0, slots, key.to(cache.device))
-                cache._v_pools[layer].index_copy_(0, slots, value.to(cache.device))
+            use_cuda_pinned = (
+                cache.device.type == "cuda"
+                and positions.numel() > 0
+                and all(pair[0].device.type == "cpu" and pair[1].device.type == "cpu" for pair in snapshot.layers)
+            )
+            if use_cuda_pinned:
+                k_pin = [torch.empty(shape, dtype=cache.dtype, pin_memory=True) for _ in range(2)]
+                v_pin = [torch.empty(shape, dtype=cache.dtype, pin_memory=True) for _ in range(2)]
+                events: list[torch.cuda.Event | None] = [None, None]
+                for layer, (key, value) in enumerate(snapshot.layers):
+                    buf = layer & 1
+                    ev = events[buf]
+                    if ev is not None:
+                        ev.synchronize()
+                    k_pin[buf].copy_(key)
+                    v_pin[buf].copy_(value)
+                    cache._k_pools[layer].index_copy_(0, slots, k_pin[buf].to(cache.device, non_blocking=True))
+                    cache._v_pools[layer].index_copy_(0, slots, v_pin[buf].to(cache.device, non_blocking=True))
+                    done = torch.cuda.Event()
+                    done.record()
+                    events[buf] = done
+                for ev in events:
+                    if ev is not None:
+                        ev.synchronize()
+            else:
+                for layer, (key, value) in enumerate(snapshot.layers):
+                    cache._k_pools[layer].index_copy_(0, slots, key.to(cache.device))
+                    cache._v_pools[layer].index_copy_(0, slots, value.to(cache.device))
         adapter._completed_chunks = completed
         adapter.compacted_tokens = compacted
         self._committed[kv_branch] = committed

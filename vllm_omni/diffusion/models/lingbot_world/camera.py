@@ -422,6 +422,105 @@ def _prepare_framewise_poses(
     return relative_poses
 
 
+def _plucker_from_relative_poses(
+    relative_poses: torch.Tensor,
+    intrinsics: torch.Tensor,
+    *,
+    height: int,
+    width: int,
+    target_height: int,
+    target_width: int,
+    device: torch.device,
+    dtype: torch.dtype,
+    compute_dtype: torch.dtype,
+) -> torch.Tensor:
+    scaled_intrinsics = intrinsics.to(device=device, dtype=compute_dtype).clone()
+    scaled_intrinsics[:, (0, 2)] *= width / _REFERENCE_WIDTH
+    scaled_intrinsics[:, (1, 3)] *= height / _REFERENCE_HEIGHT
+    if torch.any(scaled_intrinsics[:, :2] == 0):
+        raise ValueError("camera focal lengths fx and fy must be non-zero")
+
+    # Sample requested-pixel coordinates directly at the conditioning resolution.
+    x_coordinates = (torch.arange(target_width, device=device, dtype=compute_dtype) + 0.5) * (width / target_width)
+    y_coordinates = (torch.arange(target_height, device=device, dtype=compute_dtype) + 0.5) * (height / target_height)
+    grid_y, grid_x = torch.meshgrid(y_coordinates, x_coordinates, indexing="ij")
+    grid_x = grid_x.unsqueeze(0)
+    grid_y = grid_y.unsqueeze(0)
+
+    # Pinhole back-projection: pixel (x, y) becomes the camera-space direction
+    # ((x-cx)/fx, (y-cy)/fy, 1), which is normalized before rotation.
+    fx, fy, cx, cy = scaled_intrinsics.unbind(dim=1)
+    camera_x = (grid_x - cx[:, None, None]) / fx[:, None, None]
+    camera_y = (grid_y - cy[:, None, None]) / fy[:, None, None]
+    camera_directions = torch.stack(
+        (camera_x, camera_y, torch.ones_like(camera_x)),
+        dim=-1,
+    )
+    camera_directions = camera_directions / torch.linalg.vector_norm(camera_directions, dim=-1, keepdim=True)
+
+    # A ray is represented by its camera center (origin) and unit direction in
+    # the prepared relative coordinate frame. Channel order is checkpoint
+    # data, not an implementation preference: [origin_xyz, direction_xyz].
+    world_directions = torch.einsum(
+        "fij,fhwj->fhwi",
+        relative_poses[:, :3, :3],
+        camera_directions,
+    )
+    world_directions = world_directions / torch.linalg.vector_norm(world_directions, dim=-1, keepdim=True)
+    ray_origins = relative_poses[:, None, None, :3, 3].expand_as(world_directions)
+
+    embedding = torch.cat((ray_origins, world_directions), dim=-1)
+    return embedding.permute(0, 3, 1, 2).contiguous().to(dtype=dtype)
+
+
+def build_plucker_embedding_from_pose_pairs(
+    prev_poses: torch.Tensor,
+    curr_poses: torch.Tensor,
+    intrinsics: torch.Tensor,
+    *,
+    height: int,
+    width: int,
+    target_height: int,
+    target_width: int,
+    device: torch.device,
+    dtype: torch.dtype,
+    translation_scale: float,
+) -> torch.Tensor:
+    """Build Plucker embeddings in one vectorized pass from per-frame pose pairs."""
+    if prev_poses.shape != curr_poses.shape or prev_poses.ndim != 3 or prev_poses.shape[1:] != (4, 4):
+        raise ValueError("prev_poses and curr_poses must share shape [frames, 4, 4]")
+    if intrinsics.ndim != 2 or intrinsics.shape != (curr_poses.shape[0], 4):
+        raise ValueError("intrinsics must have shape [frames, 4]")
+    if translation_scale <= 0:
+        raise ValueError(f"translation_scale must be > 0, got {translation_scale}")
+    for name, value in (
+        ("height", height),
+        ("width", width),
+        ("target_height", target_height),
+        ("target_width", target_width),
+    ):
+        if value <= 0:
+            raise ValueError(f"{name} must be positive, got {value}")
+    if dtype not in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
+        raise ValueError(f"dtype must be floating point, got {dtype}")
+    compute_dtype = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
+    prev_dev = prev_poses.to(device=device, dtype=compute_dtype)
+    curr_dev = curr_poses.to(device=device, dtype=compute_dtype)
+    relative_poses = torch.bmm(_invert_camera_poses(prev_dev), curr_dev)
+    relative_poses[:, :3, 3] = relative_poses[:, :3, 3] / translation_scale
+    return _plucker_from_relative_poses(
+        relative_poses,
+        intrinsics,
+        height=height,
+        width=width,
+        target_height=target_height,
+        target_width=target_width,
+        device=device,
+        dtype=dtype,
+        compute_dtype=compute_dtype,
+    )
+
+
 def build_plucker_embedding(
     trajectory: CameraTrajectory,
     *,
@@ -454,40 +553,14 @@ def build_plucker_embedding(
         trajectory.poses.to(device=device, dtype=compute_dtype),
         translation_scale=translation_scale,
     )
-    intrinsics = trajectory.intrinsics.to(device=device, dtype=compute_dtype).clone()
-    intrinsics[:, (0, 2)] *= width / _REFERENCE_WIDTH
-    intrinsics[:, (1, 3)] *= height / _REFERENCE_HEIGHT
-    if torch.any(intrinsics[:, :2] == 0):
-        raise ValueError("camera focal lengths fx and fy must be non-zero")
-
-    # Sample requested-pixel coordinates directly at the conditioning resolution.
-    x_coordinates = (torch.arange(target_width, device=device, dtype=compute_dtype) + 0.5) * (width / target_width)
-    y_coordinates = (torch.arange(target_height, device=device, dtype=compute_dtype) + 0.5) * (height / target_height)
-    grid_y, grid_x = torch.meshgrid(y_coordinates, x_coordinates, indexing="ij")
-    grid_x = grid_x.unsqueeze(0)
-    grid_y = grid_y.unsqueeze(0)
-
-    # Pinhole back-projection: pixel (x, y) becomes the camera-space direction
-    # ((x-cx)/fx, (y-cy)/fy, 1), which is normalized before rotation.
-    fx, fy, cx, cy = intrinsics.unbind(dim=1)
-    camera_x = (grid_x - cx[:, None, None]) / fx[:, None, None]
-    camera_y = (grid_y - cy[:, None, None]) / fy[:, None, None]
-    camera_directions = torch.stack(
-        (camera_x, camera_y, torch.ones_like(camera_x)),
-        dim=-1,
+    return _plucker_from_relative_poses(
+        poses,
+        trajectory.intrinsics,
+        height=height,
+        width=width,
+        target_height=target_height,
+        target_width=target_width,
+        device=device,
+        dtype=dtype,
+        compute_dtype=compute_dtype,
     )
-    camera_directions = camera_directions / torch.linalg.vector_norm(camera_directions, dim=-1, keepdim=True)
-
-    # A ray is represented by its camera center (origin) and unit direction in
-    # the prepared relative coordinate frame. Channel order is checkpoint
-    # data, not an implementation preference: [origin_xyz, direction_xyz].
-    world_directions = torch.einsum(
-        "fij,fhwj->fhwi",
-        poses[:, :3, :3],
-        camera_directions,
-    )
-    world_directions = world_directions / torch.linalg.vector_norm(world_directions, dim=-1, keepdim=True)
-    ray_origins = poses[:, None, None, :3, 3].expand_as(world_directions)
-
-    embedding = torch.cat((ray_origins, world_directions), dim=-1)
-    return embedding.permute(0, 3, 1, 2).contiguous().to(dtype=dtype)
