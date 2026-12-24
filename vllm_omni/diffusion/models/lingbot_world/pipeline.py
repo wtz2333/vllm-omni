@@ -1859,7 +1859,11 @@ class LingBotWorldCausalDMDPipeline(
                 raise ValueError("Constant-window local replay requires a contiguous recent tail")
             skipped_tokens = skipped_chunks * block_frames * tokens_per_frame
             if skipped_tokens % kv.kv_cache.block_size or skipped_tokens % kv.kv_cache.spec.chunk_size:
-                raise ValueError("Constant-window local replay skipped tokens must align to KV block and chunk sizes")
+                raise ValueError(
+                    "Constant-window local replay skipped tokens must align to KV block and chunk sizes "
+                    f"(skipped_chunks={skipped_chunks}, skipped_tokens={skipped_tokens}, "
+                    f"block_size={kv.kv_cache.block_size}, chunk_size={kv.kv_cache.spec.chunk_size})"
+                )
         cross_cache_by_prompt: dict[int, list[LingBotAttentionCache | None]] = {}
         device_prompts: dict[int, torch.Tensor] = {}
         try:
