@@ -450,6 +450,7 @@ def test_attention_reads_only_valid_version_pages(stages, ordering, chunk, chunk
             torch.cat(values).transpose(0, 1),
         ).transpose(0, 1)
         inputs = context.to_layer_inputs()
+        assert inputs.visible_seq_len == (len(sources) + 1) * chunk_tokens
         actual = paged_write_attn(inputs, query, current_key, current_value, None, None, cache.spec.head_size**-0.5)
         torch.testing.assert_close(actual, expected)
 

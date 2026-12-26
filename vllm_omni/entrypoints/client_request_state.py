@@ -25,6 +25,7 @@ class ClientRequestState:
         self.metrics: OrchestratorAggregator | None = None
         self.input_stream_task: asyncio.Task | None = None
         self.first_chunk_submitted: asyncio.Future[None] | None = None
+        self.abort_error: str | None = "Engine abort not acknowledged"
         # Request-scoped idempotency guard for Prometheus failure counters.
         self.failure_recorded = False
         self.failure_reason: str | None = None

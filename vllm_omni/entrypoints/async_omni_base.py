@@ -72,7 +72,7 @@ class AsyncEventResolver:
         }
         return fut
 
-    async def resolve(self, ack: OmniACK | dict[str, Any]):
+    async def resolve(self, ack: object) -> None:
         tid = getattr(ack, "task_id", None)
 
         if tid is None and isinstance(ack, dict):
@@ -556,21 +556,29 @@ class AsyncOmniBase(OmniBase):
         request_ids = [request_id] if isinstance(request_id, str) else list(request_id)
         # Request IDs are already internal, so we just need to get the matching states.
         internal_req_ids = [rid for rid in request_ids if rid in self.request_states]
+        states = [self.request_states[rid] for rid in internal_req_ids]
         # A submit parked on a full request queue would be admitted after this
         # abort returned; revoke it before delegating to the Orchestrator.
         await self._settle_pending_submits(internal_req_ids)
+        error: str | None
         try:
             # Unbind generate() if abort_async blocks in the executor.
             await asyncio.wait_for(self._abort(internal_req_ids, timeout=timeout), timeout=timeout)
         except TimeoutError:
+            error = f"Engine abort timed out after {timeout}s"
             logger.warning(
                 "[AsyncOmni] Timed out aborting %s after %.1fs; "
                 "engine abort is best-effort until the current batch drains",
                 ",".join(internal_req_ids),
                 timeout,
             )
-        except Exception:
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
             logger.exception("[AsyncOmni] Cleanup abort failed for %s", ",".join(internal_req_ids))
+        else:
+            error = None
+        for state in states:
+            state.abort_error = error
 
     async def _enqueue_synthetic_abort(self, request_id: str) -> None:
         """Enqueue a finished abort output so generate() can end cleanly.

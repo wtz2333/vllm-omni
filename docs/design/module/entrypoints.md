@@ -143,6 +143,15 @@ default output. LingBot Video serves both images and videos; its image requests
 must set `num_frames=1` to override shared video defaults. LingBot World retains
 video-only serving capabilities because it requires causal multi-frame blocks.
 
+With an application-supplied `PauseBackend`, the video output handler stages
+a checkpoint at a clean chunk boundary and drains the fragmented MP4 encoder.
+Model commit, encoder flush and client presentation are exclusive frame
+cursors. The client acknowledges its last displayed frame and RGBA digest.
+Only a complete receipt permits publication. An acknowledgement timeout or
+disconnect keeps the staged ticket available for a token-bound reconnect.
+The client may skip only confirmed fragments. Stopping discards the ticket
+and aborts the request. Sessions without a backend retain ordinary streaming.
+
 An optional `--video-output-warmup` request runs through the streaming video
 handler before HTTP serving starts. The frontend owns request validation,
 draining generation and encoding, and the startup deadline. It does not expose

@@ -5,9 +5,9 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable
-from contextlib import nullcontext
-from dataclasses import dataclass
+from collections.abc import Iterable, Sequence
+from contextlib import AbstractContextManager, nullcontext
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
@@ -42,6 +42,7 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
     from vllm_omni.diffusion.models.lingbot_world.leased_post_attention import Lease
+    from vllm_omni.experimental.ar_diffusion.spi import BlockKVSnapshot, ShardingMetadata
     from vllm_omni.experimental.ar_diffusion.worldkv import WorldKV
 
 
@@ -67,7 +68,7 @@ class LingBotAttentionCache:
 class LingBotTransformerCache:
     """One request's per-layer video K/V and reusable text K/V."""
 
-    self_attention: list[LingBotAttentionCache | ARDiffusionPagedLayerContext | ARDiffusionPagedLayerInputs]
+    self_attention: Sequence[LingBotAttentionCache | ARDiffusionPagedLayerContext | ARDiffusionPagedLayerInputs | None]
     cross_attention: list[LingBotAttentionCache | None]
     worldkv: WorldKV | None = None
 
@@ -519,6 +520,11 @@ class LingBotSelfAttention(nn.Module):
         update_cache: bool = True,
         _projection_lease: Lease | None = None,
         worldkv_layer: tuple[WorldKV, int] | None = None,
+        donor_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+        donor_weight: float | None = None,
+        max_donor_share: float | None = None,
+        share_cap_temperature: float = 0.5,
+        kv_capture: list[tuple[torch.Tensor, torch.Tensor]] | None = None,
     ) -> torch.Tensor:
         gather_sp2 = hasattr(self, "_sp2_weight") and isinstance(cache, ARDiffusionPagedLayerInputs)
         sp_size = self.ulysses_world_size
@@ -532,7 +538,60 @@ class LingBotSelfAttention(nn.Module):
         else:
             query, key, value = self._stock_qkv(hidden_states, rotary_emb)
 
-        if worldkv_layer is not None:
+        if kv_capture is not None:
+            kv_capture.append((key.detach(), value.detach()))
+            output = self.attn(query, key, value)
+        elif donor_kv is not None and donor_weight is not None and donor_weight != 0.0:
+            from vllm_omni.experimental.ar_diffusion.kv_cache.paged_attention import (
+                gather_paged_video_kv,
+                paged_write_attn_with_lse,
+            )
+            from vllm_omni.experimental.ar_diffusion.spi import (
+                attention_with_donor,
+                merge_donor_attention,
+                supports_flash_lse,
+                validate_attention_weight,
+            )
+
+            validate_attention_weight(donor_weight)
+            if update_cache:
+                raise ValueError("LingBot donor attention is available on denoise probes only")
+            if (
+                worldkv_layer is None
+                and isinstance(cache, ARDiffusionPagedLayerInputs)
+                and supports_flash_lse(query, cache.key_pool, cache.value_pool)
+            ):
+                native = paged_write_attn_with_lse(cache, query, key, value, self.head_dim**-0.5)
+                output = merge_donor_attention(
+                    query,
+                    native,
+                    donor_kv,
+                    donor_weight,
+                    max_donor_share=max_donor_share,
+                    share_cap_temperature=share_cap_temperature,
+                )
+            else:
+                if worldkv_layer is not None:
+                    memory, layer = worldkv_layer
+                    visible_key, visible_value = memory.assemble(layer, query, key, value)
+                elif isinstance(cache, ARDiffusionPagedLayerInputs):
+                    visible_key, visible_value = gather_paged_video_kv(cache, key, value)
+                elif cache is not None:
+                    visible_key, visible_value = self._update_cache(
+                        cache, key, value, current_start, sink_tokens=sink_tokens, update_cache=False
+                    )
+                else:
+                    raise ValueError("LingBot donor attention requires native KV")
+                output = attention_with_donor(
+                    query,
+                    visible_key,
+                    visible_value,
+                    donor_kv,
+                    donor_weight,
+                    max_donor_share=max_donor_share,
+                    share_cap_temperature=share_cap_temperature,
+                )
+        elif worldkv_layer is not None:
             memory, layer = worldkv_layer
             visible_key, visible_value = memory.assemble(layer, query, key, value)
             output = self.attn(query, visible_key, visible_value)
@@ -836,6 +895,11 @@ class LingBotAttentionBlock(nn.Module):
         rotary_emb: tuple[torch.Tensor, torch.Tensor],
         camera_modulation: tuple[torch.Tensor, torch.Tensor] | None = None,
         worldkv_layer: tuple[WorldKV, int] | None = None,
+        donor_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+        donor_weight: float | None = None,
+        max_donor_share: float | None = None,
+        share_cap_temperature: float = 0.5,
+        kv_capture: list[tuple[torch.Tensor, torch.Tensor]] | None = None,
     ) -> tuple[torch.Tensor, LingBotAttentionCache]:
         batch_size, token_count, dim = hidden_states.shape
         if (
@@ -872,6 +936,7 @@ class LingBotAttentionBlock(nn.Module):
         norm_input = hidden_states.float() if preserve_residual_dtype else hidden_states
         normalized = self.norm1(norm_input).float().unflatten(1, (num_frames, tokens_per_frame))
         normalized = (normalized * (1 + scale_msa) + shift_msa).flatten(1, 2).to(self.self_attn.norm_q.weight.dtype)
+        post_context: AbstractContextManager[Lease | None]
         if use_leased_attention:
             from vllm_omni.diffusion.models.lingbot_world.leased_post_attention import acquire
 
@@ -883,7 +948,9 @@ class LingBotAttentionBlock(nn.Module):
             camera_scale = camera_shift = None
             post_context = nullcontext(None)
         with post_context as lease:
-            projection_kwargs = {"_projection_lease": lease} if lease is not None else {}
+            projection_kwargs: dict[str, Lease | tuple[WorldKV, int]] = (
+                {"_projection_lease": lease} if lease is not None else {}
+            )
             if worldkv_layer is not None:
                 projection_kwargs["worldkv_layer"] = worldkv_layer
             attention_output = self.self_attn(
@@ -893,6 +960,11 @@ class LingBotAttentionBlock(nn.Module):
                 rotary_emb=rotary_emb,
                 sink_tokens=sink_tokens,
                 update_cache=update_cache,
+                donor_kv=donor_kv,
+                donor_weight=donor_weight,
+                max_donor_share=max_donor_share,
+                share_cap_temperature=share_cap_temperature,
+                kv_capture=kv_capture,
                 **projection_kwargs,
             )
             if lease is None:
@@ -1014,17 +1086,20 @@ def _sinusoidal_embedding(dim: int, timestep: torch.Tensor) -> torch.Tensor:
     return torch.cat((phase.cos(), phase.sin()), dim=1)
 
 
-def _rope_axis(max_seq_len: int, dim: int, *, start: int = 0) -> tuple[torch.Tensor, torch.Tensor]:
+def _rope_axis(
+    max_seq_len: int, dim: int, *, start: int = 0, device: torch.device | str | None = None
+) -> tuple[torch.Tensor, torch.Tensor]:
     if dim == 0:
-        empty = torch.empty(max_seq_len, 0, device="cpu", dtype=torch.float64)
+        empty = torch.empty(max_seq_len, 0, device="cpu" if device is None else device, dtype=torch.float64)
         return empty, empty.clone()
     if dim % 2:
         raise ValueError(f"RoPE axis dimension must be even, got {dim}.")
     frequencies = 1.0 / torch.pow(
         10000,
-        torch.arange(0, dim, 2, device="cpu", dtype=torch.float64) / dim,
+        torch.arange(0, dim, 2, device="cpu" if device is None else device, dtype=torch.float64) / dim,
     )
-    phase = torch.outer(torch.arange(start, start + max_seq_len, device="cpu", dtype=torch.float64), frequencies)
+    positions = torch.arange(start, start + max_seq_len, device=frequencies.device, dtype=torch.float64)
+    phase = torch.outer(positions, frequencies)
     frequencies = torch.polar(torch.ones_like(phase), phase)
     return frequencies.real, frequencies.imag
 
@@ -1445,6 +1520,12 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
             sine.reshape(frames * height * width, -1).to(device=device, dtype=table_dtype),
         )
 
+    def _validate_start_frame(self, start_frame: int) -> None:
+        if not isinstance(start_frame, int) or isinstance(start_frame, bool) or start_frame < 0:
+            raise ValueError("start_frame must be a non-negative integer latent-frame offset.")
+        if start_frame % self.config.patch_size[0]:
+            raise ValueError("start_frame must align to the temporal patch size.")
+
     def _validate_inputs(
         self,
         hidden_states: torch.Tensor,
@@ -1458,8 +1539,7 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
             raise ValueError("hidden_states must be rank 5 [batch, channels, frames, height, width].")
         if hidden_states.shape[1] != self.config.in_channels:
             raise ValueError(f"hidden_states must have {self.config.in_channels} channels.")
-        if not isinstance(start_frame, int) or isinstance(start_frame, bool) or start_frame < 0:
-            raise ValueError("start_frame must be a non-negative integer latent-frame offset.")
+        self._validate_start_frame(start_frame)
         patch_frames, patch_height, patch_width = self.config.patch_size
         batch_size, _, frames, height, width = hidden_states.shape
         if frames % patch_frames or height % patch_height or width % patch_width:
@@ -1470,8 +1550,6 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
                 f"Each LingBot forward must contain exactly {self.config.num_frames_per_block} post-patch frames, "
                 f"got {post_patch_frames}."
             )
-        if start_frame % patch_frames:
-            raise ValueError("start_frame must align to the temporal patch size.")
         if encoder_hidden_states.ndim != 3:
             raise ValueError("encoder_hidden_states must be rank 3 [batch, tokens, text_dim].")
         if encoder_hidden_states.shape[0] != batch_size or encoder_hidden_states.shape[2] != self.config.text_dim:
@@ -1553,6 +1631,53 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
         hidden_states = hidden_states.permute(0, 7, 1, 4, 2, 5, 3, 6)
         return hidden_states.flatten(6, 7).flatten(4, 5).flatten(2, 3)
 
+    def ar_diffusion_sharding(self) -> ShardingMetadata:
+        from vllm_omni.experimental.ar_diffusion.spi import ShardingMetadata
+
+        attention = self.blocks[0].self_attn
+        return ShardingMetadata(
+            sp_size=attention.ulysses_world_size,
+            sp_rank=attention.ulysses_rank,
+            tp_size=get_tensor_model_parallel_world_size(),
+            tp_rank=get_tensor_model_parallel_rank(),
+        )
+
+    def _validate_donor_kv(self, snapshot: BlockKVSnapshot) -> None:
+        self.ar_diffusion_sharding().validate_compatible(snapshot.sharding)
+        snapshot.validate_layers()
+        if len(snapshot.layers) != len(self.blocks):
+            raise ValueError("LingBot donor K/V snapshot layer count does not match the transformer")
+
+    @torch.no_grad()
+    def rebase_kv_snapshot(
+        self,
+        snapshot: BlockKVSnapshot,
+        *,
+        target_start_frame: int,
+        target_device: torch.device | str | None = None,
+    ) -> BlockKVSnapshot:
+        """Shift an isolated donor block. Same-device values are shared and must stay read-only."""
+        self._validate_start_frame(target_start_frame)
+        self._validate_start_frame(snapshot.start_frame)
+        self._validate_donor_kv(snapshot)
+        delta = (target_start_frame - snapshot.start_frame) // self.config.patch_size[0]
+        pairs: Iterable[tuple[torch.Tensor, torch.Tensor]] = snapshot.layers
+        if target_device is not None:
+            pairs = ((k.to(target_device), v.to(target_device)) for k, v in snapshot.layers)
+        if delta == 0:
+            return snapshot if target_device is None else replace(snapshot, layers=tuple(pairs))
+
+        from vllm_omni.diffusion.models.lingbot_world.kv_rebase import rebase_key
+
+        temporal_dim = self._rope_temporal_cosine.shape[1] * 2
+        device = target_device if target_device is not None else snapshot.layers[0][0].device
+        cos, sin = _rope_axis(1, temporal_dim, start=delta, device=device)
+        cos, sin = cos.contiguous(), sin.contiguous()
+        rotary = self.blocks[0].self_attn.rotary_embedding
+        with torch.accelerator.device_index(cos.device.index):
+            layers = tuple((rebase_key(key, cos, sin, rotary), value) for key, value in pairs)
+        return replace(snapshot, layers=layers, start_frame=target_start_frame)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -1560,11 +1685,33 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
         encoder_hidden_states: torch.Tensor,
         camera_hidden_states: torch.Tensor,
         *,
-        cache: LingBotTransformerCache,
+        cache: LingBotTransformerCache | None,
         start_frame: int,
         update_cache: bool,
         camera_modulation_cache: CameraModulationCache | None = None,
+        donor_kv: BlockKVSnapshot | None = None,
+        donor_weight: float | None = None,
+        max_donor_share: float | None = None,
+        share_cap_temperature: float = 0.5,
+        active_layers: frozenset[int] | None = None,
+        kv_capture: list[tuple[torch.Tensor, torch.Tensor]] | None = None,
     ) -> torch.Tensor:
+        if kv_capture is not None:
+            if update_cache:
+                raise ValueError("LingBot K/V capture requires update_cache=False")
+            cache = LingBotTransformerCache([None] * len(self.blocks), [None] * len(self.blocks))
+            donor_kv = None
+            camera_modulation_cache = None
+        elif donor_kv is not None and donor_weight is not None and donor_weight != 0.0:
+            self._validate_donor_kv(donor_kv)
+            if active_layers is not None and (
+                not active_layers or any(type(i) is not int or not 0 <= i < len(self.blocks) for i in active_layers)
+            ):
+                raise ValueError("Invalid active donor layer selection")
+        else:
+            donor_kv = None
+        if cache is None:
+            raise ValueError("LingBot transformer requires a cache outside K/V capture")
         transaction = (
             cache.worldkv.forward(start_frame, hidden_states.shape[2], commit=update_cache)
             if cache.worldkv is not None
@@ -1580,6 +1727,12 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
                 start_frame=start_frame,
                 update_cache=update_cache,
                 camera_modulation_cache=camera_modulation_cache,
+                donor_kv=donor_kv,
+                donor_weight=donor_weight,
+                max_donor_share=max_donor_share,
+                share_cap_temperature=share_cap_temperature,
+                active_layers=active_layers,
+                kv_capture=kv_capture,
             )
 
     def _forward(
@@ -1593,6 +1746,12 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
         start_frame: int,
         update_cache: bool,
         camera_modulation_cache: CameraModulationCache | None = None,
+        donor_kv: BlockKVSnapshot | None = None,
+        donor_weight: float | None = None,
+        max_donor_share: float | None = None,
+        share_cap_temperature: float = 0.5,
+        active_layers: frozenset[int] | None = None,
+        kv_capture: list[tuple[torch.Tensor, torch.Tensor]] | None = None,
     ) -> torch.Tensor:
         if (
             torch.compiler.is_compiling()
@@ -1683,17 +1842,15 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
                 action_len=0,
                 query_len=hidden_states.shape[1],
             )
-            if hasattr(self.blocks[0].self_attn, "_sp2_weight"):
-                cache.self_attention = [
-                    layer_context.to_layer_inputs(sp2_fast_path=True) for layer_context in cache.self_attention
-                ]
-            else:
-                cache.self_attention = [layer_context.to_layer_inputs() for layer_context in cache.self_attention]
+            contexts = cast(Sequence[ARDiffusionPagedLayerContext], cache.self_attention)
+            fast_path = hasattr(self.blocks[0].self_attn, "_sp2_weight")
+            paged_inputs = [ctx.to_layer_inputs(sp2_fast_path=fast_path) for ctx in contexts]
             if hidden_states.device.type == "npu":
                 # prepare() already owns these exact valid lengths on the CPU.
                 # Keep them forward-local: max_seq_len includes padded capacity.
                 lengths = (int(forward_context.query_len), int(forward_context.kv_len))
-                cache.self_attention = [entry._replace(npu_lengths=lengths) for entry in cache.self_attention]
+                paged_inputs = [entry._replace(npu_lengths=lengths) for entry in paged_inputs]
+            cache.self_attention = paged_inputs
         sp_size = self.blocks[0].self_attn.ulysses_world_size
         global_tokens = patched_frames * tokens_per_frame
         hidden_dim = hidden_states.shape[-1]
@@ -1785,6 +1942,15 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
                 sink_tokens=sink_tokens,
                 update_cache=update_cache,
                 rotary_emb=rotary_emb,
+                donor_kv=(
+                    donor_kv.layers[index]
+                    if donor_kv is not None and (active_layers is None or index in active_layers)
+                    else None
+                ),
+                donor_weight=donor_weight,
+                max_donor_share=max_donor_share,
+                share_cap_temperature=share_cap_temperature,
+                kv_capture=kv_capture,
             )
             cache.cross_attention[index] = cross_cache
 

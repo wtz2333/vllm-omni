@@ -268,6 +268,26 @@ from chunk-indexed mappings. The skipped interval must span whole KV pages
 and chunks. Replay advances the absolute cursor without allocating skipped
 pages. A FoV21 dump separately records history, bank entries and selector state.
 
+### LingBot World v2
+
+`encode_prompt_update` checks the untruncated token count including special
+tokens. `bind_step_prompt` applies the text and embeddings together at a chunk
+boundary. The next step uses the new conditioning identity for text K/V.
+Checkpoints retain both the generator state before the finite noise draw and
+the generator state after the last block. Restore uses the existing noise
+buffer and requires the same rollout geometry. Streams managed by the pause
+backend commit clean x0 K/V even when last-step reuse is enabled.
+
+`compile_kv_snapshot` captures isolated post-RoPE keys and values on each
+rank. Temporal rebasing rotates the keys by the signed offset while sharing
+same-device values read-only. Rebase from the original capture to limit
+rounding error. Spatial rebasing uses the retained row coordinates.
+
+Eager donor probes can merge native and donor attention using their FP32
+logsumexp values. On supported CUDA devices FlashAttention returns the native
+mass over the same visible pages. The eager gather path uses the host length
+of the current window, including the probe and excluding padding.
+
 ## Ulysses sequence parallelism
 
 LingBot supports pure Ulysses sequence parallelism for both direct and

@@ -816,6 +816,9 @@ class ARDiffusionSessionStateBlob:
     canonical_latents_by_chunk: Mapping[int, torch.Tensor] | None = None
     canonical_inputs_by_chunk: Mapping[int, CanonicalBlockInputs] | None = None
     manifest_block_count: int | None = None
+    initial_noise_rng_state: torch.Tensor | None = None
+    initial_noise_shape: tuple[int, ...] | None = None
+    committed_frames: int = 0
 
     def validate(self, model: str, sharding: ShardingMetadata, block_frames: int) -> None:
         if self.format_version != ARDIFFUSION_SESSION_STATE_FORMAT_VERSION or self.model != model:

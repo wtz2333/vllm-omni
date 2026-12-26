@@ -70,6 +70,11 @@ logger = init_logger(__name__)
 _VIDEO_RESPONSE_FRAME_CONVERSION_WORKERS = 8
 
 
+async def abort_video_request(engine_client: EngineClient, request_id: str, *, timeout: float) -> None:
+    """Bound both the RPC waiter and the caller waiting for an abort acknowledgement."""
+    await asyncio.wait_for(engine_client.abort(request_id, timeout=timeout), timeout=timeout)
+
+
 def _config_value(config: Any, key: str, default: Any = None) -> Any:
     if isinstance(config, Mapping):
         return config.get(key, default)
@@ -449,7 +454,7 @@ class OmniOpenAIServingVideo:
         self._video_frame_converter.shutdown()
 
     async def abort_request(self, request_id: str) -> None:
-        await self._engine_client.abort(request_id, timeout=ABORT_TIMEOUT_S)
+        await abort_video_request(self._engine_client, request_id, timeout=ABORT_TIMEOUT_S)
 
     async def _run_and_extract(
         self,
