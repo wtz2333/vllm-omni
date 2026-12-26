@@ -6,7 +6,8 @@ from __future__ import annotations
 
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from math import gcd
+from typing import TYPE_CHECKING, cast
 
 import torch
 from vllm.logger import init_logger
@@ -14,12 +15,17 @@ from vllm.logger import init_logger
 from vllm_omni.experimental.ar_diffusion.kv_cache.conditioning import ConditioningKVScope
 from vllm_omni.experimental.ar_diffusion.kv_cache.first_block import FirstBlockKVSnapshot
 from vllm_omni.experimental.ar_diffusion.kv_cache.lifecycle import KVBackend, KVCacheLifecycle
-from vllm_omni.experimental.ar_diffusion.kv_cache.paged import compute_slot_mapping
+from vllm_omni.experimental.ar_diffusion.kv_cache.paged import (
+    ChunkWindowManager,
+    compute_slot_mapping,
+    visible_window_blocks,
+)
 from vllm_omni.experimental.ar_diffusion.kv_cache.paged_attention import (
     ARDiffusionPagedForwardContext,
     ARDiffusionPagedLayerContext,
 )
 from vllm_omni.experimental.ar_diffusion.kv_cache.segmented import ARDiffusionSegmentedKVState
+from vllm_omni.experimental.ar_diffusion.spi import ShardingMetadata, WindowKVSnapshot
 
 
 @dataclass(frozen=True)
@@ -72,6 +78,9 @@ class ARDiffusionKVState(KVBackend[PagedKVTask, list[ARDiffusionPagedLayerContex
         self._paged_pending: dict[str, ARDiffusionPagedForwardContext | None] = dict.fromkeys(expected)
         self._paged_tasks: dict[str, PagedKVTask] = {}
         self._closed = False
+        self._released = False
+        self._pending_cross: object | None = None
+        self.release_errors: tuple[str, ...] | None = None
         self._segments: dict[str, ARDiffusionSegmentedKVState] = {}
         self._worldkv_memories: dict[str, WorldKV] = {}
         self.conditioning_kv = ConditioningKVScope(kv_cache, session_id, num_layers)
@@ -285,6 +294,176 @@ class ARDiffusionKVState(KVBackend[PagedKVTask, list[ARDiffusionPagedLayerContex
         self._committed[kv_branch] = key.token_count
         self._paged_pending[kv_branch] = None
 
+    def _require_window_boundary(self, kv_branch: str) -> ARDiffusionRequestAdapter:
+        adapter = self.adapter(kv_branch)
+        if self.kv_cache.segmented_spec is not None or kv_branch in self._worldkv_memories:
+            raise ValueError("Window snapshots require runner-owned frame-window KV")
+        if self._paged_pending[kv_branch] is not None:
+            raise RuntimeError("Window snapshots require a completed KV commit")
+        return adapter
+
+    def _resident_positions(self, blocks: tuple[int, ...], token_count: int) -> torch.Tensor:
+        size = self.kv_cache.block_size
+        return torch.tensor(
+            [position for index in blocks for position in range(index * size, min((index + 1) * size, token_count))],
+            dtype=torch.long,
+        )
+
+    def _max_window_blocks(self) -> int:
+        cache = self.kv_cache
+        return visible_window_blocks(
+            chunk_size=cache.spec.chunk_size,
+            block_size=cache.block_size,
+            sink_tokens=cache.spec.sink_chunks * cache.spec.chunk_size,
+            window_tokens=cache.spec.sliding_window,
+        )
+
+    def snapshot_window_kv(
+        self,
+        kv_branch: str,
+        *,
+        target_device: torch.device | str | None = "cpu",
+        sharding: ShardingMetadata | None = None,
+    ) -> WindowKVSnapshot:
+        adapter = self._require_window_boundary(kv_branch)
+        cache = self.kv_cache
+        count = adapter.num_computed_tokens
+        table = cache.block_table(adapter)
+        block_count = -(-count // cache.block_size)
+        indices = tuple(index for index, block in enumerate(table[:block_count]) if block != cache.null_block_id)
+        max_blocks = self._max_window_blocks()
+        if len(indices) > max_blocks:
+            raise ValueError(f"Resident window blocks ({len(indices)}) exceed configured capacity cap ({max_blocks})")
+        slots = compute_slot_mapping(table, self._resident_positions(indices, count), cache.block_size).to(cache.device)
+        layers = tuple(
+            (
+                key.index_select(0, slots).detach().to(device=target_device),
+                value.index_select(0, slots).detach().to(device=target_device),
+            )
+            for key, value in zip(cache._k_pools, cache._v_pools, strict=True)
+        )
+        return WindowKVSnapshot(
+            branch=kv_branch,
+            num_layers=self.num_layers,
+            local_heads=cache.num_kv_heads,
+            head_size=cache.head_size,
+            dtype=cache.dtype,
+            chunk_size=cache.spec.chunk_size,
+            num_computed_tokens=count,
+            completed_chunks=adapter.completed_chunks,
+            compacted_tokens=adapter.compacted_tokens,
+            layers=layers,
+            sharding=sharding or ShardingMetadata(),
+            committed_tokens=self._committed[kv_branch],
+            block_size=cache.block_size,
+            resident_block_indices=indices,
+            window_policy=(cache.spec.window_chunks, cache.spec.sink_chunks, cache.spec.reset_at_boundary),
+        )
+
+    def restore_window_kv(
+        self, kv_branch: str, snapshot: WindowKVSnapshot, *, expected_sharding: ShardingMetadata | None = None
+    ) -> None:
+        adapter = self._require_window_boundary(kv_branch)
+        cache = self.kv_cache
+        (expected_sharding or ShardingMetadata()).validate_compatible(snapshot.sharding)
+        if (
+            snapshot.branch != kv_branch
+            or snapshot.num_layers != self.num_layers
+            or len(snapshot.layers) != self.num_layers
+            or (snapshot.local_heads, snapshot.head_size, snapshot.dtype, snapshot.chunk_size)
+            != (cache.num_kv_heads, cache.head_size, cache.dtype, cache.spec.chunk_size)
+            or snapshot.block_size not in (None, cache.block_size)
+            or snapshot.window_policy
+            not in (None, (cache.spec.window_chunks, cache.spec.sink_chunks, cache.spec.reset_at_boundary))
+        ):
+            raise ValueError("Window KV snapshot has incompatible storage geometry")
+        count = snapshot.num_computed_tokens
+        completed = snapshot.completed_chunks
+        compacted = snapshot.compacted_tokens
+        committed = snapshot.committed_tokens
+        if committed is None:
+            committed = completed * snapshot.chunk_size
+        if (
+            min(count, completed, compacted, committed) < 0
+            or count + compacted != adapter.num_prompt_tokens + completed * snapshot.chunk_size
+            or compacted % cache.block_size
+            or compacted % snapshot.chunk_size
+            or committed > completed * snapshot.chunk_size
+        ):
+            raise ValueError("Window KV snapshot has invalid token counters")
+
+        block_count = -(-count // cache.block_size)
+        max_blocks = self._max_window_blocks()
+        gap_limit = cache.spec.chunk_size // gcd(cache.spec.chunk_size, cache.block_size)
+        if block_count >= max_blocks + gap_limit:
+            raise ValueError("Window KV snapshot block table exceeds configured capacity cap")
+        indices = snapshot.resident_block_indices
+        if indices is None:
+            indices = tuple(range(block_count))
+        if tuple(sorted(set(indices))) != indices or any(index < 0 or index >= block_count for index in indices):
+            raise ValueError("Window KV snapshot has invalid resident block indices")
+        if len(indices) > max_blocks:
+            raise ValueError(
+                f"Window KV snapshot exceeds configured capacity cap: {len(indices)} > {max_blocks} blocks"
+            )
+        manager = cast(ChunkWindowManager, cache.manager.coordinator.single_type_managers[0])
+        sink_tokens = cache.spec.sink_chunks * cache.spec.chunk_size
+        first_gap = -(-sink_tokens // cache.block_size)
+        first_recent = (sink_tokens + manager.get_num_skipped_tokens(count)) // cache.block_size
+        if indices != tuple(i for i in range(block_count) if i < first_gap or i >= first_recent):
+            raise ValueError("Window KV snapshot resident pages do not match the sink and recent window")
+        positions = self._resident_positions(indices, count)
+        if positions.numel() > max_blocks * cache.block_size:
+            raise ValueError("Window KV snapshot exceeds configured token capacity cap")
+        shape = (positions.numel(), cache.num_kv_heads, cache.head_size)
+        if any(tensor.shape != shape or tensor.dtype != cache.dtype for pair in snapshot.layers for tensor in pair):
+            raise ValueError(f"Window KV snapshot layers must contain {shape} tensors in {cache.dtype}")
+
+        with manager.stage_window_blocks(adapter.request_id, block_count, indices) as table:
+            slots = compute_slot_mapping(table, positions, cache.block_size).to(cache.device)
+            use_cuda_pinned = (
+                cache.device.type == "cuda"
+                and positions.numel() > 0
+                and all(pair[0].device.type == "cpu" and pair[1].device.type == "cpu" for pair in snapshot.layers)
+            )
+            if use_cuda_pinned:
+                k_pin = [torch.empty(shape, dtype=cache.dtype, pin_memory=True) for _ in range(2)]
+                v_pin = [torch.empty(shape, dtype=cache.dtype, pin_memory=True) for _ in range(2)]
+                events: list[torch.Event | None] = [None, None]
+                for layer, (key, value) in enumerate(snapshot.layers):
+                    buf = layer & 1
+                    ev = events[buf]
+                    if ev is not None:
+                        ev.synchronize()
+                    k_pin[buf].copy_(key)
+                    v_pin[buf].copy_(value)
+                    cache._k_pools[layer].index_copy_(0, slots, k_pin[buf].to(cache.device, non_blocking=True))
+                    cache._v_pools[layer].index_copy_(0, slots, v_pin[buf].to(cache.device, non_blocking=True))
+                    done = torch.Event(device=cache.device)
+                    done.record()
+                    events[buf] = done
+                for ev in events:
+                    if ev is not None:
+                        ev.synchronize()
+            else:
+                for layer, (key, value) in enumerate(snapshot.layers):
+                    cache._k_pools[layer].index_copy_(0, slots, key.to(cache.device))
+                    cache._v_pools[layer].index_copy_(0, slots, value.to(cache.device))
+        cache.history_staging_state.signature = None
+        adapter._completed_chunks = completed
+        adapter.compacted_tokens = compacted
+        self._committed[kv_branch] = committed
+
+    def advance_replay_position(self, kv_branch: str, skipped_tokens: int) -> None:
+        """Account for a skipped interval without allocating its pages."""
+        adapter = self._require_window_boundary(kv_branch)
+        chunk_size = self.kv_cache.spec.chunk_size
+        if skipped_tokens < 0 or skipped_tokens % self.kv_cache.block_size or skipped_tokens % chunk_size:
+            raise ValueError("Skipped tokens must align to KV block and chunk sizes")
+        adapter._completed_chunks += skipped_tokens // chunk_size
+        adapter.compacted_tokens += skipped_tokens
+        self._committed[kv_branch] += skipped_tokens
+
     def is_cross_attention_populated(self, kv_branch: str, cache_name: str) -> bool:
         self.adapter(kv_branch)
         return self.kv_cache.is_cross_attention_populated(self.session_id, cache_name, kv_branch)
@@ -342,8 +521,11 @@ class ARDiffusionKVState(KVBackend[PagedKVTask, list[ARDiffusionPagedLayerContex
 
     def close(self) -> None:
         """Release all self- and cross-attention storage owned by this session."""
-        if self._closed:
+        if self._released:
             return
+        if not self._closed:
+            self._closed = True
+            self._pending_cross = self.kv_cache._cross_sessions.get(self.session_id)
         for memory in self._worldkv_memories.values():
             memory.close()
         self._worldkv_memories.clear()
@@ -351,18 +533,33 @@ class ARDiffusionKVState(KVBackend[PagedKVTask, list[ARDiffusionPagedLayerContex
             segments.close()
         self._segments.clear()
         errors: list[Exception] = []
+        replaced = False
         for adapter in self.adapters.values():
+            current = self.kv_cache._adapters.get(adapter.request_id)
+            if current is not adapter:
+                replaced |= current is not None
+                continue
             try:
                 self.kv_cache.release_history(adapter)
             except Exception as exc:  # noqa: BLE001 - release all owned storage even on failure
                 errors.append(exc)
-        self.kv_cache.release_cross_attention(self.session_id)
-        self.conditioning_kv.close()
+        if replaced or self.kv_cache._cross_sessions.get(self.session_id) is not self._pending_cross:
+            self._pending_cross = None
+        if self._pending_cross is not None:
+            try:
+                self.kv_cache.release_cross_attention(self.session_id)
+                self._pending_cross = None
+            except Exception as exc:  # noqa: BLE001 - still close the independent scope
+                errors.append(exc)
+        try:
+            self.conditioning_kv.close()
+        except Exception as exc:  # noqa: BLE001 - preserve the first cleanup failure
+            errors.append(exc)
         self._paged_pending = dict.fromkeys(self.adapters)
         self._paged_tasks.clear()
-        self._closed = True
         if errors:
             raise errors[0]
+        self._released = True
 
     def reset(self, *, keep_cross_attention: Collection[str] = ()) -> None:
         """Release resident blocks and reopen this session with fresh adapters.
@@ -395,6 +592,7 @@ class ARDiffusionKVState(KVBackend[PagedKVTask, list[ARDiffusionPagedLayerContex
         self._paged_pending = dict.fromkeys(self.adapters)
         self._paged_tasks.clear()
         self._closed = False
+        self._released = False
         if not keep_cross_attention:
             self.conditioning_kv = ConditioningKVScope(self.kv_cache, self.session_id, self.num_layers)
         _log.info(

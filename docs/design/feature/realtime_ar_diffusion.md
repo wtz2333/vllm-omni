@@ -254,6 +254,20 @@ LingBot World v2 uses the runner through step execution rather than ticks:
 For finite LingBot requests, each rank checks the full FP32 initial noise
 shape against a 512 MiB per-request budget before encoding the prompt.
 
+## Experimental provider checkpoints
+
+The provider SPI in `experimental/ar_diffusion/spi.py` exposes block planning,
+denoise and clean commit callbacks. Donor merge overrides are local to the
+current context and unwind on exit. Hooks are optional. A segmented read
+overlay changes the staged attention view only during its scope.
+
+At a completed block boundary, warm and hybrid checkpoints retain rank-local
+window rows. Restore checks geometry, sharding and page capacity before
+publishing a replacement. Cold replay can read just the sink and recent tail
+from chunk-indexed mappings. The skipped interval must span whole KV pages
+and chunks. Replay advances the absolute cursor without allocating skipped
+pages. A FoV21 dump separately records history, bank entries and selector state.
+
 ## Ulysses sequence parallelism
 
 LingBot supports pure Ulysses sequence parallelism for both direct and

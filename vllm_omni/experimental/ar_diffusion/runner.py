@@ -405,6 +405,8 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
     def _new_session_state(self, session_id: str) -> ARDiffusionKVState:
         if self.kv_cache is None or self._ar_diffusion_kv_cache_spec is None:
             raise RuntimeError("AR-Diffusion session requested before KV cache initialization")
+        if session_id in self.kv_cache._cross_sessions:
+            self.kv_cache.release_cross_attention(session_id)
         adapters = {
             kv_branch.name: self.kv_cache.begin_request(f"ar::{session_id}::{kv_branch.name}")
             for kv_branch in self._ar_diffusion_kv_cache_spec.kv_branches
@@ -446,6 +448,8 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
             self.release_noisy_kv(session_id)
         except Exception as exc:  # noqa: BLE001 - preserve all lifecycle cleanup attempts
             errors.append(exc)
+        if state is not None:
+            state.release_errors = tuple(f"{type(exc).__name__}: {exc}" for exc in errors)
         logger.debug("AR-Diffusion released session=%s reason=%s", session_id, reason)
         if errors:
             if suppress_errors:

@@ -119,6 +119,30 @@ class WanStreamingDecoder:
         frame expands to a single raw frame and every later one to the full
         temporal factor.
         """
+        return self._decode_chunk(
+            latent,
+            state,
+            output_format=output_format,
+            produce_output=produce_output,
+            group_continuation=group_continuation,
+        )
+
+    def reprime_chunk(self, latent: torch.Tensor, state: StreamingDecodeState) -> None:
+        """Replay the temporal cache without retaining or concatenating decoded pixels."""
+        self._decode_chunk(
+            latent, state, output_format="video", produce_output=False, group_continuation=False, reprime=True
+        )
+
+    def _decode_chunk(
+        self,
+        latent: torch.Tensor,
+        state: StreamingDecodeState,
+        *,
+        output_format: str,
+        produce_output: bool,
+        group_continuation: bool,
+        reprime: bool = False,
+    ) -> torch.Tensor:
         if output_format not in ("video", "planar_uint8") or type(produce_output) is not bool:
             raise ValueError("Invalid streaming decoder pixel output contract")
         patch_size = getattr(getattr(self._vae, "config", None), "patch_size", None)
@@ -192,6 +216,8 @@ class WanStreamingDecoder:
                     ):
                         raise ValueError("Final pixel producer did not return planar uint8")
                     decoded_frames.append(decoded)
+                elif reprime:
+                    del decoded
                 elif decoded.numel() != 0:
                     raise ValueError("Non-output decoder rank must return an empty placeholder")
                 state.frames_decoded += group_size

@@ -416,6 +416,9 @@ class ABotWorldCausalPipeline(
     _dit_modules: ClassVar[list[str]] = ["transformer"]
     _encoder_modules: ClassVar[list[str]] = ["text_encoder"]
     _module_offload: bool = False
+    _sink_frames: int = 0
+    _ar_height: int = _DEFAULT_HEIGHT
+    _ar_width: int = _DEFAULT_WIDTH
     _vae_modules: ClassVar[list[str]] = ["vae"]
     dummy_run_num_frames: ClassVar[int] = 0
     _AR_BRANCH = "main"
