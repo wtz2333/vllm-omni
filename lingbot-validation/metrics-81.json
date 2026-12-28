@@ -1,0 +1,53 @@
+{
+  "reference": {
+    "codec_name": "h264",
+    "width": 832,
+    "height": 464,
+    "pix_fmt": "yuv420p",
+    "r_frame_rate": "16/1",
+    "duration": "5.062500",
+    "nb_read_frames": "81",
+    "sha256": "ac1b06b38387bd51c428c77588a2d667e8f2d97793af1f2221da077c4d0a0cff"
+  },
+  "candidate": {
+    "codec_name": "h264",
+    "width": 832,
+    "height": 464,
+    "pix_fmt": "yuv420p",
+    "r_frame_rate": "16/1",
+    "duration": "5.062500",
+    "nb_read_frames": "81",
+    "sha256": "948dda3d47e59250472d445abda6f2d5d89910c4c1ca5d0a5d04bba0498f3fba"
+  },
+  "psnr": {
+    "overall": 31.666168,
+    "worst_frame": 74,
+    "min": 26.94
+  },
+  "ssim": {
+    "overall": 0.9207,
+    "worst_frame": 74,
+    "min": 0.813096
+  },
+  "lpips": {
+    "avg": 0.08503211832340853,
+    "max": 0.17313143610954285,
+    "max_frame": 77
+  },
+  "rgb_mae": {
+    "avg": 5.373038018191302,
+    "max": 9.586420059204102,
+    "max_frame": 74
+  },
+  "ref_delta": {
+    "avg": 12.691199424862862,
+    "max": 26.15167808532715,
+    "max_frame": 55
+  },
+  "cand_delta": {
+    "avg": 12.160523489117622,
+    "max": 25.697843551635742,
+    "max_frame": 55
+  },
+  "pass_numeric": true
+}

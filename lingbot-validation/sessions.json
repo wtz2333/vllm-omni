@@ -1,0 +1,1292 @@
+{
+  "A1": {
+    "chunks": 7,
+    "frames": 81,
+    "events": [
+      {
+        "type": "video.start",
+        "time_s": 0.15187350474298
+      },
+      {
+        "type": "video.chunk_metadata",
+        "kind": "media",
+        "num_frames": 9,
+        "generation_chunk_index": 0,
+        "transport_chunk_index": 0,
+        "byte_length": 561705,
+        "time_s": 3.065565340220928,
+        "received_s": 3.0889291148632765
+      },
+      {
+        "type": "video.chunk_metadata",
+        "kind": "media",
+        "num_frames": 12,
+        "generation_chunk_index": 1,
+        "transport_chunk_index": 1,
+        "byte_length": 758204,
+        "time_s": 3.7427884489297867,
+        "received_s": 3.773584444075823
+      },
+      {
+        "type": "video.chunk_metadata",
+        "kind": "media",
+        "num_frames": 12,
+        "generation_chunk_index": 2,
+        "transport_chunk_index": 2,
+        "byte_length": 756281,
+        "time_s": 4.447760589420795,
+        "received_s": 4.478408183902502
+      },
+      {
+        "type": "video.chunk_metadata",
+        "kind": "media",
+        "num_frames": 12,
+        "generation_chunk_index": 3,
+        "transport_chunk_index": 3,
+        "byte_length": 733199,
+        "time_s": 5.191488396376371,
+        "received_s": 5.220555871725082
+      },
+      {
+        "type": "video.chunk_metadata",
+        "kind": "media",
+        "num_frames": 12,
+        "generation_chunk_index": 4,
+        "transport_chunk_index": 4,
+        "byte_length": 697553,
+        "time_s": 5.974949032068253,
+        "received_s": 6.0035066064447165
+      },
+      {
+        "type": "video.chunk_metadata",
+        "kind": "media",
+        "num_frames": 12,
+        "generation_chunk_index": 5,
+        "transport_chunk_index": 5,
+        "byte_length": 717682,
+        "time_s": 6.800282025709748,
+        "received_s": 6.829469159245491
+      },
+      {
+        "type": "video.chunk_metadata",
+        "kind": "media",
+        "num_frames": 12,
+        "generation_chunk_index": 6,
+        "transport_chunk_index": 6,
+        "byte_length": 566696,
+        "time_s": 7.449875216931105,
+        "received_s": 7.478723341599107
+      },
+      {
+        "type": "video.chunk_metadata",
+        "kind": "trailer",
+        "num_frames": 0,
+        "generation_chunk_index": null,
+        "transport_chunk_index": 7,
+        "byte_length": 34641,
+        "time_s": 7.480079684406519,
+        "received_s": 7.482218764722347
+      },
+      {
+        "type": "session.done",
+        "stopped": false,
+        "time_s": 7.483734045177698,
+        "chunks": 8
+      }
+    ],
+    "kv": [
+      {
+        "name": "_new_session_state",
+        "allocated_bytes": 85074876928,
+        "peak_allocated_bytes": 91822492672,
+        "free": 23421,
+        "capacity": 23421,
+        "cross": 0,
+        "adapters": 1,
+        "reason": null,
+        "active": 0,
+        "encoder": false,
+        "decoder": false
+      },
+      {
+        "name": "_commit_paged_context",
+        "allocated_bytes": 87313627648,
+        "peak_allocated_bytes": 88738277376,
+        "free": 23128,
+        "capacity": 23421,
+        "cross": 1,
+        "adapters": 1,
+        "tokens": 4680,
+        "resident": 293
+      },
+      {
+        "name": "_commit_paged_context",
+        "allocated_bytes": 90324335104,
+        "peak_allocated_bytes": 91758013440,
+        "free": 22836,
+        "capacity": 23421,
+        "cross": 1,
+        "adapters": 1,
+        "tokens": 9360,
+        "resident": 585
+      },
+      {
+        "name": "_commit_paged_context",
+        "allocated_bytes": 90325744128,
+        "peak_allocated_bytes": 91914890240,
+        "free": 22543,
+        "capacity": 23421,
+        "cross": 1,
+        "adapters": 1,
+        "tokens": 14040,
+        "resident": 878
+      },
+      {
+        "name": "_commit_paged_context",
+        "allocated_bytes": 90323843584,
+        "peak_allocated_bytes": 91914890240,
+        "free": 22251,
+        "capacity": 23421,
+        "cross": 1,
+        "adapters": 1,
+        "tokens": 18720,
+        "resident": 1170
+      },
+      {
+        "name": "_commit_paged_context",
+        "allocated_bytes": 90326055424,
+        "peak_allocated_bytes": 91914890240,
+        "free": 21958,
+        "capacity": 23421,
+        "cross": 1,
+        "adapters": 1,
+        "tokens": 23400,
+        "resident": 1463
+      },
+      {
+        "name": "_commit_paged_context",
+        "allocated_bytes": 90324695552,
+        "peak_allocated_bytes": 91914890240,
+        "free": 21666,
+        "capacity": 23421,
+        "cross": 1,
+        "adapters": 1,
+        "tokens": 28080,
+        "resident": 1755
+      },
+      {
+        "name": "_commit_paged_context",
+        "allocated_bytes": 90316997120,
+        "peak_allocated_bytes": 91916299264,
+        "free": 21665,
+        "capacity": 23421,
+        "cross": 1,
+        "adapters": 1,
+        "tokens": 32760,
+        "resident": 1756
+      },
+      {
+        "name": "_release_session",
+        "allocated_bytes": 85074876928,
+        "peak_allocated_bytes": 91916299264,
+        "free": 23421,
+        "capacity": 23421,
+        "cross": 0,
+        "adapters": 0,
+        "reason": "close",
+        "active": 0,
+        "encoder": false,
+        "decoder": false
+      }
+    ],
+    "decoded_rgb_sha256": "979bb6a63cc66c547f68a554289d93779e00b448dc14aa98a45bfdf238821e3c",
+    "mp4_sha256": "fb728235f223fe80ce3bc75d8990161468c562be4ff289225030f0e604e82ac9",
+    "payloads": [
+      "A1-00.m4s",
+      "A1-01.m4s",
+      "A1-02.m4s",
+      "A1-03.m4s",
+      "A1-04.m4s",
+      "A1-05.m4s",
+      "A1-06.m4s",
+      "A1-07.m4s"
+    ],
+    "first_s": 3.0889291148632765,
+    "median_interval_s": 0.7234857138246298,
+    "max_interval_s": 0.8259625528007746,
+    "slowest_index": 5
+  },
+  "B": {
+    "chunks": 1,
+    "frames": 9,
+    "events": [
+      {
+        "type": "video.start",
+        "time_s": 0.15828668512403965
+      },
+      {
+        "type": "video.chunk_metadata",
+        "kind": "media",
+        "num_frames": 9,
+        "generation_chunk_index": null,
+        "transport_chunk_index": 0,
+        "byte_length": 556531,
+        "time_s": 1.5037430226802826,
+        "received_s": 1.526278778910637
+      },
+      {
+        "type": "video.chunk_metadata",
+        "kind": "trailer",
+        "num_frames": 0,
+        "generation_chunk_index": null,
+        "transport_chunk_index": 1,
+        "byte_length": 59125,
+        "time_s": 1.5268970225006342,
+        "received_s": 1.5292829796671867
+      },
+      {
+        "type": "session.done",
+        "stopped": false,
+        "time_s": 1.5303931962698698,
+        "chunks": 2
+      }
+    ],
+    "kv": [
+      {
+        "name": "_new_session_state",
+        "allocated_bytes": 85074876928,
+        "peak_allocated_bytes": 91916299264,
+        "free": 23421,
+        "capacity": 23421,
+        "cross": 0,
+        "adapters": 1,
+        "reason": null,
+        "active": 0,
+        "encoder": false,
+        "decoder": false
+      },
+      {
+        "name": "_commit_paged_context",
+        "allocated_bytes": 87223173632,
+        "peak_allocated_bytes": 88647690240,
+        "free": 23128,
+        "capacity": 23421,
+        "cross": 1,
+        "adapters": 1,
+        "tokens": 4680,
+        "resident": 293
+      },
+      {
+        "name": "_release_session",
+        "allocated_bytes": 85079071232,
+        "peak_allocated_bytes": 90697249792,
+        "free": 23421,
+        "capacity": 23421,
+        "cross": 0,
+        "adapters": 0,
+        "reason": "close",
+        "active": 0,
+        "encoder": false,
+        "decoder": false
+      }
+    ],
+    "decoded_rgb_sha256": "b5db07489536003d81b9c362b29bd0e7c348f6a4c69033b15b7fedb4ed56097e",
+    "mp4_sha256": "ea9607ee27266f2aa061962f31cbeb7dbe41262d580c00c28284fef2d9bcec05",
+    "file": "B.mp4"
+  },
+  "A2": {
+    "chunks": 7,
+    "frames": 81,
+    "events": [
+      {
+        "type": "video.start",
+        "time_s": 0.148372832685709
+      },
+      {
+        "type": "video.chunk_metadata",
+        "kind": "media",
+        "num_frames": 9,
+        "generation_chunk_index": 0,
+        "transport_chunk_index": 0,
+        "byte_length": 561705,
+        "time_s": 1.6422614678740501,
+        "received_s": 1.6651772167533636
+      },
+      {
+        "type": "video.chunk_metadata",
+        "kind": "media",
+        "num_frames": 12,
+        "generation_chunk_index": 1,
+        "transport_chunk_index": 1,
+        "byte_length": 758204,
+        "time_s": 2.3524025846272707,
+        "received_s": 2.3834658786654472
+      },
+      {
+        "type": "video.chunk_metadata",
+        "kind": "media",
+        "num_frames": 12,
+        "generation_chunk_index": 2,
+        "transport_chunk_index": 2,
+        "byte_length": 756281,
+        "time_s": 3.05759702809155,
+        "received_s": 3.0889751836657524
+      },
+      {
+        "type": "video.chunk_metadata",
+        "kind": "media",
+        "num_frames": 12,
+        "generation_chunk_index": 3,
+        "transport_chunk_index": 3,
+        "byte_length": 733199,
+        "time_s": 3.8118604943156242,
+        "received_s": 3.841437663882971
+      },
+      {
+        "type": "video.chunk_metadata",
+        "kind": "media",
+        "num_frames": 12,
+        "generation_chunk_index": 4,
+        "transport_chunk_index": 4,
+        "byte_length": 697553,
+        "time_s": 4.592829503118992,
+        "received_s": 4.620101483538747
+      },
+      {
+        "type": "video.chunk_metadata",
+        "kind": "media",
+        "num_frames": 12,
+        "generation_chunk_index": 5,
+        "transport_chunk_index": 5,
+        "byte_length": 717682,
+        "time_s": 5.419863538816571,
+        "received_s": 5.448487406596541
+      },
+      {
+        "type": "video.chunk_metadata",
+        "kind": "media",
+        "num_frames": 12,
+        "generation_chunk_index": 6,
+        "transport_chunk_index": 6,
+        "byte_length": 566696,
+        "time_s": 6.074208131060004,
+        "received_s": 6.096606919541955
+      },
+      {
+        "type": "video.chunk_metadata",
+        "kind": "trailer",
+        "num_frames": 0,
+        "generation_chunk_index": null,
+        "transport_chunk_index": 7,
+        "byte_length": 34641,
+        "time_s": 6.097458137199283,
+        "received_s": 6.098931886255741
+      },
+      {
+        "type": "session.done",
+        "stopped": false,
+        "time_s": 6.100526127964258,
+        "chunks": 8
+      }
+    ],
+    "kv": [
+      {
+        "name": "_new_session_state",
+        "allocated_bytes": 85079071232,
+        "peak_allocated_bytes": 90697249792,
+        "free": 23421,
+        "capacity": 23421,
+        "cross": 0,
+        "adapters": 1,
+        "reason": null,
+        "active": 0,
+        "encoder": false,
+        "decoder": false
+      },
+      {
+        "name": "_commit_paged_context",
+        "allocated_bytes": 87317117440,
+        "peak_allocated_bytes": 88742092800,
+        "free": 23128,
+        "capacity": 23421,
+        "cross": 1,
+        "adapters": 1,
+        "tokens": 4680,
+        "resident": 293
+      },
+      {
+        "name": "_commit_paged_context",
+        "allocated_bytes": 90330427904,
+        "peak_allocated_bytes": 91763239936,
+        "free": 22836,
+        "capacity": 23421,
+        "cross": 1,
+        "adapters": 1,
+        "tokens": 9360,
+        "resident": 585
+      },
+      {
+        "name": "_commit_paged_context",
+        "allocated_bytes": 90329356800,
+        "peak_allocated_bytes": 91920124928,
+        "free": 22543,
+        "capacity": 23421,
+        "cross": 1,
+        "adapters": 1,
+        "tokens": 14040,
+        "resident": 878
+      },
+      {
+        "name": "_commit_paged_context",
+        "allocated_bytes": 90328084992,
+        "peak_allocated_bytes": 91920124928,
+        "free": 22251,
+        "capacity": 23421,
+        "cross": 1,
+        "adapters": 1,
+        "tokens": 18720,
+        "resident": 1170
+      },
+      {
+        "name": "_commit_paged_context",
+        "allocated_bytes": 90328388096,
+        "peak_allocated_bytes": 91920124928,
+        "free": 21958,
+        "capacity": 23421,
+        "cross": 1,
+        "adapters": 1,
+        "tokens": 23400,
+        "resident": 1463
+      },
+      {
+        "name": "_commit_paged_context",
+        "allocated_bytes": 90328257024,
+        "peak_allocated_bytes": 91920124928,
+        "free": 21666,
+        "capacity": 23421,
+        "cross": 1,
+        "adapters": 1,
+        "tokens": 28080,
+        "resident": 1755
+      },
+      {
+        "name": "_commit_paged_context",
+        "allocated_bytes": 90318903808,
+        "peak_allocated_bytes": 91920124928,
+        "free": 21665,
+        "capacity": 23421,
+        "cross": 1,
+        "adapters": 1,
+        "tokens": 32760,
+        "resident": 1756
+      },
+      {
+        "name": "_release_session",
+        "allocated_bytes": 85079071232,
+        "peak_allocated_bytes": 91920124928,
+        "free": 23421,
+        "capacity": 23421,
+        "cross": 0,
+        "adapters": 0,
+        "reason": "close",
+        "active": 0,
+        "encoder": false,
+        "decoder": false
+      }
+    ],
+    "decoded_rgb_sha256": "979bb6a63cc66c547f68a554289d93779e00b448dc14aa98a45bfdf238821e3c",
+    "mp4_sha256": "fb728235f223fe80ce3bc75d8990161468c562be4ff289225030f0e604e82ac9",
+    "payloads": [
+      "A1-00.m4s",
+      "A1-01.m4s",
+      "A1-02.m4s",
+      "A1-03.m4s",
+      "A1-04.m4s",
+      "A1-05.m4s",
+      "A1-06.m4s",
+      "A1-07.m4s"
+    ],
+    "first_s": 1.6651772167533636,
+    "median_interval_s": 0.735375571064651,
+    "max_interval_s": 0.8283859230577946,
+    "slowest_index": 5
+  },
+  "initial": {
+    "chunks": 3,
+    "frames": 33,
+    "events": [
+      {
+        "type": "video.start"
+      },
+      {
+        "type": "video.chunk_metadata",
+        "kind": "media",
+        "num_frames": 9,
+        "generation_chunk_index": 0,
+        "transport_chunk_index": 0,
+        "byte_length": 550882
+      },
+      {
+        "type": "video.chunk_metadata",
+        "kind": "media",
+        "num_frames": 12,
+        "generation_chunk_index": 1,
+        "transport_chunk_index": 1,
+        "byte_length": 702004
+      },
+      {
+        "type": "video.chunk_metadata",
+        "kind": "media",
+        "num_frames": 12,
+        "generation_chunk_index": 2,
+        "transport_chunk_index": 2,
+        "byte_length": 633599
+      },
+      {
+        "type": "video.chunk_metadata",
+        "kind": "trailer",
+        "num_frames": 0,
+        "generation_chunk_index": null,
+        "transport_chunk_index": 3,
+        "byte_length": 50798
+      },
+      {
+        "type": "session.done",
+        "stopped": false,
+        "chunks": 4
+      }
+    ],
+    "kv": [
+      {
+        "name": "_new_session_state",
+        "allocated_bytes": 85035117056,
+        "peak_allocated_bytes": 85035117056,
+        "free": 23421,
+        "capacity": 23421,
+        "cross": 0,
+        "adapters": 1,
+        "reason": null,
+        "active": 0,
+        "encoder": false,
+        "decoder": false
+      },
+      {
+        "name": "_commit_paged_context",
+        "allocated_bytes": 87221099008,
+        "peak_allocated_bytes": 88631750656,
+        "free": 23128,
+        "capacity": 23421,
+        "cross": 1,
+        "adapters": 1,
+        "tokens": 4680,
+        "resident": 293
+      },
+      {
+        "name": "_commit_paged_context",
+        "allocated_bytes": 90233041408,
+        "peak_allocated_bytes": 91666248704,
+        "free": 22836,
+        "capacity": 23421,
+        "cross": 1,
+        "adapters": 1,
+        "tokens": 9360,
+        "resident": 585
+      },
+      {
+        "name": "_commit_paged_context",
+        "allocated_bytes": 90228443648,
+        "peak_allocated_bytes": 91822492672,
+        "free": 22543,
+        "capacity": 23421,
+        "cross": 1,
+        "adapters": 1,
+        "tokens": 14040,
+        "resident": 878
+      },
+      {
+        "name": "_release_session",
+        "allocated_bytes": 85074876928,
+        "peak_allocated_bytes": 91822492672,
+        "free": 23421,
+        "capacity": 23421,
+        "cross": 0,
+        "adapters": 0,
+        "reason": "close",
+        "active": 0,
+        "encoder": false,
+        "decoder": false
+      }
+    ],
+    "decoded_rgb_sha256": "3bdfbb4684ff4d94686c973452be6aef0f91fe2d84f772adb1b83f2523c54fed",
+    "mp4_sha256": "757bd62f98e18ae83468707de865719c99ab369152fcdfed38da5313bea325b2",
+    "file": "initial.mp4"
+  },
+  "paced": {
+    "chunks": 6,
+    "frames": 69,
+    "events": [
+      {
+        "type": "video.start"
+      },
+      {
+        "type": "video.chunk_metadata",
+        "kind": "media",
+        "num_frames": 9,
+        "generation_chunk_index": 0,
+        "transport_chunk_index": 0,
+        "byte_length": 548949
+      },
+      {
+        "type": "video.chunk_metadata",
+        "kind": "media",
+        "num_frames": 12,
+        "generation_chunk_index": 1,
+        "transport_chunk_index": 1,
+        "byte_length": 718025
+      },
+      {
+        "type": "video.chunk_metadata",
+        "kind": "media",
+        "num_frames": 12,
+        "generation_chunk_index": 2,
+        "transport_chunk_index": 2,
+        "byte_length": 710237
+      },
+      {
+        "type": "video.chunk_metadata",
+        "kind": "media",
+        "num_frames": 12,
+        "generation_chunk_index": 3,
+        "transport_chunk_index": 3,
+        "byte_length": 723833
+      },
+      {
+        "type": "video.chunk_metadata",
+        "kind": "media",
+        "num_frames": 12,
+        "generation_chunk_index": 4,
+        "transport_chunk_index": 4,
+        "byte_length": 722614
+      },
+      {
+        "type": "video.chunk_metadata",
+        "kind": "media",
+        "num_frames": 12,
+        "generation_chunk_index": 5,
+        "transport_chunk_index": 5,
+        "byte_length": 748903
+      },
+      {
+        "type": "video.chunk_metadata",
+        "kind": "trailer",
+        "num_frames": 0,
+        "generation_chunk_index": null,
+        "transport_chunk_index": 6,
+        "byte_length": 60228
+      },
+      {
+        "type": "session.done",
+        "stopped": false,
+        "chunks": 7
+      }
+    ],
+    "kv": [
+      {
+        "name": "_new_session_state",
+        "allocated_bytes": 85079071232,
+        "peak_allocated_bytes": 91920124928,
+        "free": 23421,
+        "capacity": 23421,
+        "cross": 0,
+        "adapters": 1,
+        "reason": null,
+        "active": 0,
+        "encoder": false,
+        "decoder": false
+      },
+      {
+        "name": "_commit_paged_context",
+        "allocated_bytes": 87229919744,
+        "peak_allocated_bytes": 88640394240,
+        "free": 23128,
+        "capacity": 23421,
+        "cross": 1,
+        "adapters": 1,
+        "tokens": 4680,
+        "resident": 293
+      },
+      {
+        "name": "_commit_paged_context",
+        "allocated_bytes": 90242218496,
+        "peak_allocated_bytes": 91673691136,
+        "free": 22836,
+        "capacity": 23421,
+        "cross": 1,
+        "adapters": 1,
+        "tokens": 9360,
+        "resident": 585
+      },
+      {
+        "name": "_commit_paged_context",
+        "allocated_bytes": 90242025984,
+        "peak_allocated_bytes": 91832112128,
+        "free": 22543,
+        "capacity": 23421,
+        "cross": 1,
+        "adapters": 1,
+        "tokens": 14040,
+        "resident": 878
+      },
+      {
+        "name": "_commit_paged_context",
+        "allocated_bytes": 90242525696,
+        "peak_allocated_bytes": 91832112128,
+        "free": 22251,
+        "capacity": 23421,
+        "cross": 1,
+        "adapters": 1,
+        "tokens": 18720,
+        "resident": 1170
+      },
+      {
+        "name": "_commit_paged_context",
+        "allocated_bytes": 90240698880,
+        "peak_allocated_bytes": 91832112128,
+        "free": 21958,
+        "capacity": 23421,
+        "cross": 1,
+        "adapters": 1,
+        "tokens": 23400,
+        "resident": 1463
+      },
+      {
+        "name": "_commit_paged_context",
+        "allocated_bytes": 90233731584,
+        "peak_allocated_bytes": 91832112128,
+        "free": 21666,
+        "capacity": 23421,
+        "cross": 1,
+        "adapters": 1,
+        "tokens": 28080,
+        "resident": 1755
+      },
+      {
+        "name": "_release_session",
+        "allocated_bytes": 85079071232,
+        "peak_allocated_bytes": 91832112128,
+        "free": 23421,
+        "capacity": 23421,
+        "cross": 0,
+        "adapters": 0,
+        "reason": "close",
+        "active": 0,
+        "encoder": false,
+        "decoder": false
+      }
+    ]
+  },
+  "stop": {
+    "chunks": 1,
+    "frames": 9,
+    "events": [
+      {
+        "type": "video.start"
+      },
+      {
+        "type": "video.chunk_metadata",
+        "kind": "media",
+        "num_frames": 9,
+        "generation_chunk_index": 0,
+        "transport_chunk_index": 0,
+        "byte_length": 548949
+      },
+      {
+        "type": "session.done",
+        "stopped": true,
+        "stop_latency_s": 0.002064969390630722,
+        "chunks": 1
+      }
+    ],
+    "kv": [
+      {
+        "name": "_new_session_state",
+        "allocated_bytes": 85079071232,
+        "peak_allocated_bytes": 91832112128,
+        "free": 23421,
+        "capacity": 23421,
+        "cross": 0,
+        "adapters": 1,
+        "reason": null,
+        "active": 0,
+        "encoder": false,
+        "decoder": false
+      },
+      {
+        "name": "_commit_paged_context",
+        "allocated_bytes": 87229919744,
+        "peak_allocated_bytes": 88640394240,
+        "free": 23128,
+        "capacity": 23421,
+        "cross": 1,
+        "adapters": 1,
+        "tokens": 4680,
+        "resident": 293
+      },
+      {
+        "name": "_release_session",
+        "allocated_bytes": 85079071232,
+        "peak_allocated_bytes": 90704438272,
+        "free": 23421,
+        "capacity": 23421,
+        "cross": 0,
+        "adapters": 0,
+        "reason": "close",
+        "active": 0,
+        "encoder": false,
+        "decoder": false
+      }
+    ]
+  },
+  "after-stop": {
+    "chunks": 3,
+    "frames": 33,
+    "events": [
+      {
+        "type": "video.start"
+      },
+      {
+        "type": "video.chunk_metadata",
+        "kind": "media",
+        "num_frames": 9,
+        "generation_chunk_index": 0,
+        "transport_chunk_index": 0,
+        "byte_length": 550882
+      },
+      {
+        "type": "video.chunk_metadata",
+        "kind": "media",
+        "num_frames": 12,
+        "generation_chunk_index": 1,
+        "transport_chunk_index": 1,
+        "byte_length": 702004
+      },
+      {
+        "type": "video.chunk_metadata",
+        "kind": "media",
+        "num_frames": 12,
+        "generation_chunk_index": 2,
+        "transport_chunk_index": 2,
+        "byte_length": 633599
+      },
+      {
+        "type": "video.chunk_metadata",
+        "kind": "trailer",
+        "num_frames": 0,
+        "generation_chunk_index": null,
+        "transport_chunk_index": 3,
+        "byte_length": 50798
+      },
+      {
+        "type": "session.done",
+        "stopped": false,
+        "chunks": 4
+      }
+    ],
+    "kv": [
+      {
+        "name": "_new_session_state",
+        "allocated_bytes": 85079071232,
+        "peak_allocated_bytes": 90704438272,
+        "free": 23421,
+        "capacity": 23421,
+        "cross": 0,
+        "adapters": 1,
+        "reason": null,
+        "active": 0,
+        "encoder": false,
+        "decoder": false
+      },
+      {
+        "name": "_commit_paged_context",
+        "allocated_bytes": 87226071552,
+        "peak_allocated_bytes": 88636538880,
+        "free": 23128,
+        "capacity": 23421,
+        "cross": 1,
+        "adapters": 1,
+        "tokens": 4680,
+        "resident": 293
+      },
+      {
+        "name": "_commit_paged_context",
+        "allocated_bytes": 90237874688,
+        "peak_allocated_bytes": 91672185856,
+        "free": 22836,
+        "capacity": 23421,
+        "cross": 1,
+        "adapters": 1,
+        "tokens": 9360,
+        "resident": 585
+      },
+      {
+        "name": "_commit_paged_context",
+        "allocated_bytes": 90234388992,
+        "peak_allocated_bytes": 91827760128,
+        "free": 22543,
+        "capacity": 23421,
+        "cross": 1,
+        "adapters": 1,
+        "tokens": 14040,
+        "resident": 878
+      },
+      {
+        "name": "_release_session",
+        "allocated_bytes": 85079071232,
+        "peak_allocated_bytes": 91827760128,
+        "free": 23421,
+        "capacity": 23421,
+        "cross": 0,
+        "adapters": 0,
+        "reason": "close",
+        "active": 0,
+        "encoder": false,
+        "decoder": false
+      }
+    ],
+    "decoded_rgb_sha256": "3bdfbb4684ff4d94686c973452be6aef0f91fe2d84f772adb1b83f2523c54fed",
+    "mp4_sha256": "757bd62f98e18ae83468707de865719c99ab369152fcdfed38da5313bea325b2",
+    "file": "after-stop.mp4"
+  },
+  "close": {
+    "chunks": 1,
+    "frames": 9,
+    "events": [
+      {
+        "type": "video.start"
+      },
+      {
+        "type": "video.chunk_metadata",
+        "kind": "media",
+        "num_frames": 9,
+        "generation_chunk_index": 0,
+        "transport_chunk_index": 0,
+        "byte_length": 548949
+      }
+    ],
+    "kv": [
+      {
+        "name": "_new_session_state",
+        "allocated_bytes": 85079071232,
+        "peak_allocated_bytes": 91827760128,
+        "free": 23421,
+        "capacity": 23421,
+        "cross": 0,
+        "adapters": 1,
+        "reason": null,
+        "active": 0,
+        "encoder": false,
+        "decoder": false
+      },
+      {
+        "name": "_commit_paged_context",
+        "allocated_bytes": 87229919744,
+        "peak_allocated_bytes": 88640394240,
+        "free": 23128,
+        "capacity": 23421,
+        "cross": 1,
+        "adapters": 1,
+        "tokens": 4680,
+        "resident": 293
+      },
+      {
+        "name": "_release_session",
+        "allocated_bytes": 85079071232,
+        "peak_allocated_bytes": 91673691136,
+        "free": 23421,
+        "capacity": 23421,
+        "cross": 0,
+        "adapters": 0,
+        "reason": "close",
+        "active": 0,
+        "encoder": false,
+        "decoder": false
+      }
+    ]
+  },
+  "after-close": {
+    "chunks": 3,
+    "frames": 33,
+    "events": [
+      {
+        "type": "video.start"
+      },
+      {
+        "type": "video.chunk_metadata",
+        "kind": "media",
+        "num_frames": 9,
+        "generation_chunk_index": 0,
+        "transport_chunk_index": 0,
+        "byte_length": 550882
+      },
+      {
+        "type": "video.chunk_metadata",
+        "kind": "media",
+        "num_frames": 12,
+        "generation_chunk_index": 1,
+        "transport_chunk_index": 1,
+        "byte_length": 702004
+      },
+      {
+        "type": "video.chunk_metadata",
+        "kind": "media",
+        "num_frames": 12,
+        "generation_chunk_index": 2,
+        "transport_chunk_index": 2,
+        "byte_length": 633599
+      },
+      {
+        "type": "video.chunk_metadata",
+        "kind": "trailer",
+        "num_frames": 0,
+        "generation_chunk_index": null,
+        "transport_chunk_index": 3,
+        "byte_length": 50798
+      },
+      {
+        "type": "session.done",
+        "stopped": false,
+        "chunks": 4
+      }
+    ],
+    "kv": [
+      {
+        "name": "_new_session_state",
+        "allocated_bytes": 85079071232,
+        "peak_allocated_bytes": 91673691136,
+        "free": 23421,
+        "capacity": 23421,
+        "cross": 0,
+        "adapters": 1,
+        "reason": null,
+        "active": 0,
+        "encoder": false,
+        "decoder": false
+      },
+      {
+        "name": "_commit_paged_context",
+        "allocated_bytes": 87226071552,
+        "peak_allocated_bytes": 88636538880,
+        "free": 23128,
+        "capacity": 23421,
+        "cross": 1,
+        "adapters": 1,
+        "tokens": 4680,
+        "resident": 293
+      },
+      {
+        "name": "_commit_paged_context",
+        "allocated_bytes": 90237874688,
+        "peak_allocated_bytes": 91672185856,
+        "free": 22836,
+        "capacity": 23421,
+        "cross": 1,
+        "adapters": 1,
+        "tokens": 9360,
+        "resident": 585
+      },
+      {
+        "name": "_commit_paged_context",
+        "allocated_bytes": 90234388992,
+        "peak_allocated_bytes": 91827760128,
+        "free": 22543,
+        "capacity": 23421,
+        "cross": 1,
+        "adapters": 1,
+        "tokens": 14040,
+        "resident": 878
+      },
+      {
+        "name": "_release_session",
+        "allocated_bytes": 85079071232,
+        "peak_allocated_bytes": 91827760128,
+        "free": 23421,
+        "capacity": 23421,
+        "cross": 0,
+        "adapters": 0,
+        "reason": "close",
+        "active": 0,
+        "encoder": false,
+        "decoder": false
+      }
+    ],
+    "decoded_rgb_sha256": "3bdfbb4684ff4d94686c973452be6aef0f91fe2d84f772adb1b83f2523c54fed",
+    "mp4_sha256": "757bd62f98e18ae83468707de865719c99ab369152fcdfed38da5313bea325b2",
+    "file": "after-close.mp4"
+  },
+  "abort": {
+    "chunks": 1,
+    "frames": 9,
+    "events": [
+      {
+        "type": "video.start"
+      },
+      {
+        "type": "video.chunk_metadata",
+        "kind": "media",
+        "num_frames": 9,
+        "generation_chunk_index": 0,
+        "transport_chunk_index": 0,
+        "byte_length": 548949
+      }
+    ],
+    "kv": [
+      {
+        "name": "_new_session_state",
+        "allocated_bytes": 85079071232,
+        "peak_allocated_bytes": 91827760128,
+        "free": 23421,
+        "capacity": 23421,
+        "cross": 0,
+        "adapters": 1,
+        "reason": null,
+        "active": 0,
+        "encoder": false,
+        "decoder": false
+      },
+      {
+        "name": "_commit_paged_context",
+        "allocated_bytes": 87229919744,
+        "peak_allocated_bytes": 88640394240,
+        "free": 23128,
+        "capacity": 23421,
+        "cross": 1,
+        "adapters": 1,
+        "tokens": 4680,
+        "resident": 293
+      },
+      {
+        "name": "_release_session",
+        "allocated_bytes": 85079071232,
+        "peak_allocated_bytes": 91673691136,
+        "free": 23421,
+        "capacity": 23421,
+        "cross": 0,
+        "adapters": 0,
+        "reason": "close",
+        "active": 0,
+        "encoder": false,
+        "decoder": false
+      }
+    ]
+  },
+  "after-abort": {
+    "chunks": 3,
+    "frames": 33,
+    "events": [
+      {
+        "type": "video.start"
+      },
+      {
+        "type": "video.chunk_metadata",
+        "kind": "media",
+        "num_frames": 9,
+        "generation_chunk_index": 0,
+        "transport_chunk_index": 0,
+        "byte_length": 550882
+      },
+      {
+        "type": "video.chunk_metadata",
+        "kind": "media",
+        "num_frames": 12,
+        "generation_chunk_index": 1,
+        "transport_chunk_index": 1,
+        "byte_length": 702004
+      },
+      {
+        "type": "video.chunk_metadata",
+        "kind": "media",
+        "num_frames": 12,
+        "generation_chunk_index": 2,
+        "transport_chunk_index": 2,
+        "byte_length": 633599
+      },
+      {
+        "type": "video.chunk_metadata",
+        "kind": "trailer",
+        "num_frames": 0,
+        "generation_chunk_index": null,
+        "transport_chunk_index": 3,
+        "byte_length": 50798
+      },
+      {
+        "type": "session.done",
+        "stopped": false,
+        "chunks": 4
+      }
+    ],
+    "kv": [
+      {
+        "name": "_new_session_state",
+        "allocated_bytes": 85079071232,
+        "peak_allocated_bytes": 91673691136,
+        "free": 23421,
+        "capacity": 23421,
+        "cross": 0,
+        "adapters": 1,
+        "reason": null,
+        "active": 0,
+        "encoder": false,
+        "decoder": false
+      },
+      {
+        "name": "_commit_paged_context",
+        "allocated_bytes": 87226071552,
+        "peak_allocated_bytes": 88636538880,
+        "free": 23128,
+        "capacity": 23421,
+        "cross": 1,
+        "adapters": 1,
+        "tokens": 4680,
+        "resident": 293
+      },
+      {
+        "name": "_commit_paged_context",
+        "allocated_bytes": 90237874688,
+        "peak_allocated_bytes": 91672185856,
+        "free": 22836,
+        "capacity": 23421,
+        "cross": 1,
+        "adapters": 1,
+        "tokens": 9360,
+        "resident": 585
+      },
+      {
+        "name": "_commit_paged_context",
+        "allocated_bytes": 90234388992,
+        "peak_allocated_bytes": 91827760128,
+        "free": 22543,
+        "capacity": 23421,
+        "cross": 1,
+        "adapters": 1,
+        "tokens": 14040,
+        "resident": 878
+      },
+      {
+        "name": "_release_session",
+        "allocated_bytes": 85079071232,
+        "peak_allocated_bytes": 91827760128,
+        "free": 23421,
+        "capacity": 23421,
+        "cross": 0,
+        "adapters": 0,
+        "reason": "close",
+        "active": 0,
+        "encoder": false,
+        "decoder": false
+      }
+    ],
+    "decoded_rgb_sha256": "3bdfbb4684ff4d94686c973452be6aef0f91fe2d84f772adb1b83f2523c54fed",
+    "mp4_sha256": "757bd62f98e18ae83468707de865719c99ab369152fcdfed38da5313bea325b2",
+    "file": "after-abort.mp4"
+  }
+}

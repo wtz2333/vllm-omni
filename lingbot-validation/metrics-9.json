@@ -1,0 +1,53 @@
+{
+  "reference": {
+    "codec_name": "h264",
+    "width": 832,
+    "height": 464,
+    "pix_fmt": "yuv420p",
+    "r_frame_rate": "16/1",
+    "duration": "0.562500",
+    "nb_read_frames": "9",
+    "sha256": "9863f9367c3d4f6abeb5eb8e34993818859c4e5f87abca1d7cd37476ff2c2532"
+  },
+  "candidate": {
+    "codec_name": "h264",
+    "width": 832,
+    "height": 464,
+    "pix_fmt": "yuv420p",
+    "r_frame_rate": "16/1",
+    "duration": "0.562500",
+    "nb_read_frames": "9",
+    "sha256": "bfc3b4975c64ae345bfa5078e724f6241201a8130401dabefad2bb6f19e1363d"
+  },
+  "psnr": {
+    "overall": 36.622517,
+    "worst_frame": 8,
+    "min": 35.67
+  },
+  "ssim": {
+    "overall": 0.952923,
+    "worst_frame": 5,
+    "min": 0.946494
+  },
+  "lpips": {
+    "avg": 0.05201083173354467,
+    "max": 0.06478651612997055,
+    "max_frame": 8
+  },
+  "rgb_mae": {
+    "avg": 3.944653352101644,
+    "max": 4.347567081451416,
+    "max_frame": 7
+  },
+  "ref_delta": {
+    "avg": 12.261563539505005,
+    "max": 21.62723731994629,
+    "max_frame": 7
+  },
+  "cand_delta": {
+    "avg": 11.872622191905975,
+    "max": 21.246707916259766,
+    "max_frame": 7
+  },
+  "pass_numeric": true
+}
