@@ -72,9 +72,11 @@ class ConditioningKVStorage(Protocol):
     dtype: torch.dtype
 
     def is_cross_attention_populated(self, session_id: str, cache_name: str, kv_branch: str) -> bool: ...
+
     def read_cross_attention_kv(
         self, session_id: str, cache_name: str, layer_idx: int, kv_branch: str
     ) -> dict[str, torch.Tensor | bool]: ...
+
     def populate_cross_attention(
         self,
         session_id: str,
@@ -108,7 +110,7 @@ class TensorConditioningKVStorage:
         return dict(self._entries[(session_id, cache_name, kv_branch)][layer_idx])
 
     def populate_cross_attention(self, session_id, cache_name, kv_branch, layer_kv, *, publish_guard=None):
-        layers = []
+        layers: list[dict[str, torch.Tensor | bool]] = []
         for k, v in layer_kv:
             if len(layers) >= self.num_layers:
                 raise ValueError("Too many conditioning K/V layers")
@@ -194,6 +196,7 @@ class ConditioningKVScope:
         self._identities: dict[tuple[str, str], ConditioningKVIdentity] = {}
         self._ready_events: dict[tuple[str, str], torch.Event] = {}
         self._closed = False
+        self._released = False
 
     def _ensure_open(self) -> None:
         if self._closed:
@@ -337,9 +340,14 @@ class ConditioningKVScope:
 
     def close(self) -> None:
         with self._lock:
-            if self._closed:
+            if self._released:
                 return
             self._closed = True
             self._identities.clear()
             self._ready_events.clear()
             self.kv_cache.release_cross_attention(self._storage_session_id)
+            if any(
+                self.kv_cache.is_cross_attention_populated(self._storage_session_id, *key) for key in self._generations
+            ):
+                raise RuntimeError("Conditioning storage retained cross-attention KV")
+            self._released = True

@@ -450,6 +450,7 @@ def test_attention_reads_only_valid_version_pages(stages, ordering, chunk, chunk
             torch.cat(values).transpose(0, 1),
         ).transpose(0, 1)
         inputs = context.to_layer_inputs()
+        assert inputs.visible_seq_len == (len(sources) + 1) * chunk_tokens
         actual = paged_write_attn(inputs, query, current_key, current_value, None, None, cache.spec.head_size**-0.5)
         torch.testing.assert_close(actual, expected)
 
@@ -593,3 +594,52 @@ def test_same_step_all_live_history_versions_fit_capacity(groups):
     for rank, state in enumerate(states):
         assert not state.cache.pool.keys
         assert all(peak > 0 for peak in peaks[rank])
+
+
+def test_noisy_kv_transport_does_not_double_wait_shared_work_handles(monkeypatch):
+    from types import SimpleNamespace
+
+    import torch.distributed as dist
+
+    from vllm_omni.diffusion.distributed.noisy_pipeline_parallel.noisy_pp_plan import RequestKVTransfer
+
+    cache = _cache()
+    # Alloc one local send key and allow one recv key on the same rank.
+    send_key = ("A", 0, 0, 0)
+    recv_cell_1 = (1, 0, 0)
+    recv_cell_2 = (2, 0, 0)
+    cache.pool.alloc(send_key)
+
+    class _SpyWork:
+        def __init__(self) -> None:
+            self.wait_calls = 0
+
+        def wait(self) -> None:
+            self.wait_calls += 1
+
+    spy_work = _SpyWork()
+    monkeypatch.setattr(dist, "P2POp", lambda op, tensor, peer, group: (op, peer, group, tensor.shape))
+    monkeypatch.setattr(dist, "batch_isend_irecv", lambda ops: [spy_work])
+
+    pp_group = SimpleNamespace(world_size=2, ranks=[0, 1], cpu_group="cpu", device_group="dev")
+    transfers = (
+        RequestKVTransfer(req="A", version=(0, 0, 0), src=0, dst=1),
+        RequestKVTransfer(req="A", version=recv_cell_1, src=1, dst=0),
+        RequestKVTransfer(req="A", version=recv_cell_2, src=1, dst=0),
+    )
+    handles = cache.transport.exchange(
+        transfers,
+        rank=0,
+        pp_group=pp_group,
+        chunk_tokens_by_request={"A": 4},
+    )
+    assert cache.transport._send_keepalives == []
+    assert len(handles) == 1
+    handles[0].wait()
+    assert spy_work.wait_calls == 1
+
+    # Both recv keys shared the exact same batch_isend_irecv Work handle.
+    # Neither await_ready nor drain_all may wait it a second time.
+    cache.transport.await_ready(frozenset({("A", *recv_cell_1)}))
+    cache.transport.drain_all()
+    assert spy_work.wait_calls == 1

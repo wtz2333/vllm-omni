@@ -38,7 +38,10 @@ def kv_request_binding(request: OmniDiffusionRequest) -> KVRequestBinding:
     explicit = raw_session is not None and str(raw_session) != ""
     close = bool(extra.get("close_session", False))
     owner = str(raw_session) if explicit else str(getattr(request, "request_id", None) or "default")
-    chunk_base = int(extra.get("chunk_base", 0) or 0)
+    raw_chunk_base = extra.get("chunk_base", 0)
+    if isinstance(raw_chunk_base, bool):
+        raise ValueError("chunk_base must be an integer, not bool")
+    chunk_base = int(raw_chunk_base or 0)
     if chunk_base < 0:
         raise ValueError("chunk_base must be non-negative")
     return KVRequestBinding(owner, explicit and not close, bool(extra.get("reset", False)), close, chunk_base)

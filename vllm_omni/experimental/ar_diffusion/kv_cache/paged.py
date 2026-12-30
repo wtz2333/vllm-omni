@@ -19,8 +19,10 @@ Cosmos port) reuses unchanged. Three concerns live here:
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
+from typing import Any
 
 import torch
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
@@ -160,13 +162,6 @@ def pool_write_chunk(
     v_pool[slot_mapping] = new_v[0]
 
 
-def _drop_batch(t: torch.Tensor) -> torch.Tensor:
-    """``(1, L, n_heads, head_dim)`` -> ``(L, n_heads, head_dim)``; pass 3-D through."""
-    if t.dim() == 4 and t.shape[0] == 1:
-        return t[0]
-    return t
-
-
 # ── Chunk-window eviction (spec + manager) ──────────────────────────────────
 
 
@@ -197,6 +192,34 @@ def chunk_window_skipped_tokens(
     return (skipped // chunk_size) * chunk_size
 
 
+def chunk_window_compacted_tokens(
+    total_tokens: int,
+    *,
+    chunk_size: int,
+    block_size: int,
+    sliding_window: int,
+    sink_chunks: int,
+    reset_at_boundary: bool,
+) -> int:
+    """Deterministic compacted token count after ``ChunkWindowManager`` eviction."""
+    skipped = chunk_window_skipped_tokens(
+        total_tokens,
+        chunk_size=chunk_size,
+        sliding_window=sliding_window,
+        sink_chunks=sink_chunks,
+        reset_at_boundary=reset_at_boundary,
+    )
+    if skipped <= 0:
+        return 0
+    sink_tokens = sink_chunks * chunk_size
+    first_live_block = -(-sink_tokens // block_size)
+    last_freed_block = (sink_tokens + skipped) // block_size
+    freed_blocks = max(0, last_freed_block - first_live_block)
+    blocks_per_step = chunk_size // math.gcd(chunk_size, block_size)
+    compacted_blocks = (freed_blocks // blocks_per_step) * blocks_per_step
+    return compacted_blocks * block_size
+
+
 def visible_window_blocks(*, chunk_size: int, block_size: int, sink_tokens: int, window_tokens: int) -> int:
     """Most blocks a sink plus a recent window can span; see ``max_video_blocks``.
 
@@ -208,6 +231,35 @@ def visible_window_blocks(*, chunk_size: int, block_size: int, sink_tokens: int,
     sink_blocks = -(-sink_tokens // block_size)
     recent_blocks = -(-(window_tokens + worst_start_offset) // block_size)
     return sink_blocks + recent_blocks
+
+
+@dataclass
+class StagedWindowBlocks:
+    """Prepared replacement block table awaiting atomic commit or abort."""
+
+    _manager: ChunkWindowManager
+    request_id: str
+    _blocks: list[Any]
+    _replacement: list[Any]
+    table_ids: list[int]
+    _committed: bool = False
+    _aborted: bool = False
+
+    def commit(self) -> None:
+        if self._committed:
+            return
+        if self._aborted:
+            raise RuntimeError("Cannot commit an aborted window block staging")
+        self._manager.free(self.request_id)
+        self._manager.req_to_blocks[self.request_id] = self._replacement
+        self._manager.num_cached_block[self.request_id] = 0
+        self._committed = True
+
+    def abort(self) -> None:
+        if self._committed or self._aborted:
+            return
+        self._manager.block_pool.free_blocks(self._blocks)
+        self._aborted = True
 
 
 class ChunkWindowManager(SlidingWindowManager):
@@ -236,6 +288,44 @@ class ChunkWindowManager(SlidingWindowManager):
             sink_chunks=spec.sink_chunks,
             reset_at_boundary=spec.reset_at_boundary,
         )
+
+    def prepare_window_blocks(
+        self, request_id: str, block_count: int, resident_indices: tuple[int, ...]
+    ) -> StagedWindowBlocks:
+        """Allocate a replacement block table without mutating or freeing the existing window."""
+        if self.enable_caching:
+            raise RuntimeError("AR-Diffusion window restore requires prefix caching to be disabled")
+        needed = len(resident_indices)
+        free_blocks = self.block_pool.get_num_free_blocks()
+        if needed > free_blocks:
+            raise RuntimeError(
+                f"Insufficient free KV blocks for atomic warm window restore: "
+                f"need {needed} swap blocks, have {free_blocks} free"
+            )
+        blocks = self.block_pool.get_new_blocks(needed)
+        replacement = [self._null_block] * block_count
+        for index, block in zip(resident_indices, blocks, strict=True):
+            replacement[index] = block
+        return StagedWindowBlocks(
+            _manager=self,
+            request_id=request_id,
+            _blocks=blocks,
+            _replacement=replacement,
+            table_ids=[block.block_id for block in replacement],
+        )
+
+    @contextmanager
+    def stage_window_blocks(
+        self, request_id: str, block_count: int, resident_indices: tuple[int, ...]
+    ) -> Iterator[list[int]]:
+        """Allocate and fill a replacement table before releasing the previous window."""
+        staged = self.prepare_window_blocks(request_id, block_count, resident_indices)
+        try:
+            yield staged.table_ids
+        except BaseException:
+            staged.abort()
+            raise
+        staged.commit()
 
     def compact_block_table(self, request_id: str) -> int:
         """Remove the evicted gap after the sink; return its size in tokens.

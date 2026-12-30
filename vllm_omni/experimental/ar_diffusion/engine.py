@@ -1,13 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """The AR-Diffusion Engine (AR-Diffusion)."""
 
 from __future__ import annotations
 
-from vllm.logger import init_logger
-
 from vllm_omni.diffusion.diffusion_engine import DiffusionEngine
-
-logger = init_logger(__name__)
 
 #: Import path of the runner the AR-Diffusion engine routes its workers to.
 AR_DIFFUSION_MODEL_RUNNER_CLS = "vllm_omni.experimental.ar_diffusion.runner.ARDiffusionModelRunner"

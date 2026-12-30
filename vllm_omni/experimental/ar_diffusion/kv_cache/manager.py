@@ -70,6 +70,7 @@ def _required_managed_blocks(
     resident_frames: int,
     blocks_per_frame: int,
     frames_per_block: int,
+    reserve_warm_restore_headroom: bool = False,
 ) -> int:
     """Managed blocks needed to hold ``capacity`` resident sessions.
 
@@ -92,7 +93,8 @@ def _required_managed_blocks(
     per_session_blocks = resident_frames * blocks_per_frame
     in_flight_blocks = frames_per_block * blocks_per_frame
     headroom_blocks = 2 * blocks_per_frame
-    return num_local_kv_branches * (capacity * per_session_blocks + in_flight_blocks) + headroom_blocks
+    swap_blocks = per_session_blocks if reserve_warm_restore_headroom else 0
+    return num_local_kv_branches * (capacity * per_session_blocks + in_flight_blocks + swap_blocks) + headroom_blocks
 
 
 def _session_required_bytes(
@@ -276,7 +278,9 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
         model_owned_state_bytes_per_session: int = 0,
         segmented: ARDiffusionSegmentedKVSpec | None = None,
         agree_staging_allocation: Callable[[bool], bool] | None = None,
+        agree_init_allocation: bool = True,
         visibility_block_size: int | None = None,
+        reserve_warm_restore_headroom: bool = False,
     ) -> None:
         if not config.enable:
             raise ValueError("ARDiffusionKVCache built with a disabled ARDiffusionKVConfig")
@@ -429,6 +433,9 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
         )
 
         resident_frames = config.sink_chunks + config.window_chunks
+        self._warm_restore_headroom_blocks = (
+            self.num_local_kv_branches * resident_frames * self.blocks_per_frame if segmented is None else 0
+        )
         required_managed_blocks = partial(
             _required_managed_blocks,
             num_local_kv_branches=self.num_local_kv_branches,
@@ -437,6 +444,7 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
             resident_frames=resident_frames,
             blocks_per_frame=self.blocks_per_frame,
             frames_per_block=self.frames_per_block,
+            reserve_warm_restore_headroom=reserve_warm_restore_headroom,
         )
 
         # reuse_history_staging keeps one contiguous K and V buffer per layer,
@@ -583,15 +591,23 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
         try:
             self._allocate_storage()
         except Exception as exc:
-            if segmented is None:
+            if segmented is None or not agree_init_allocation:
                 raise
             error = exc
-        if segmented is not None and not self.agree_segmented_allocation(error is None):
+        if segmented is not None and agree_init_allocation and not self.agree_segmented_allocation(error is None):
             self._kv_pools.clear()
             self._k_pools.clear()
             self._v_pools.clear()
             self.segmented_staging.clear()
             raise RuntimeError("AR-Diffusion segmented KV pool allocation failed on a worker") from error
+
+    def warm_restore_headroom_blocks(self) -> int:
+        """Managed blocks needed for in-place atomic warm window restore swap headroom."""
+        return self._warm_restore_headroom_blocks
+
+    def has_window_restore_headroom(self, resident_blocks: int) -> bool:
+        """Whether the block pool currently has enough free blocks for atomic warm restore."""
+        return self.manager.block_pool.get_num_free_blocks() >= resident_blocks
 
     def _allocate_storage(self) -> None:
         if not self._allocate_tensors:

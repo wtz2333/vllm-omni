@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any, ClassVar
@@ -228,6 +228,7 @@ class NoisyLayerContext:
             seq_lens=self.seq_lens,
             max_query_len=self.max_query_len,
             max_seq_len=self.max_seq_len,
+            visible_seq_len=self.seq_len,
         )
         return self._inputs
 
@@ -236,10 +237,42 @@ def _payload_bytes(payload: dict[str, torch.Tensor]) -> int:
     return sum(tensor.numel() * tensor.element_size() for key, tensor in payload.items() if key in ("k", "v"))
 
 
+class _OnceWork:
+    """Ensure a distributed Work handle is waited at most once after succeeding."""
+
+    def __init__(self, work: Any) -> None:
+        self._work = work
+        self._waited = False
+        self._on_wait: list[Callable[[], None]] = []
+
+    def add_on_wait(self, callback: Callable[[], None]) -> None:
+        if self._waited:
+            callback()
+        else:
+            self._on_wait.append(callback)
+
+    def wait(self) -> Any:
+        if self._waited:
+            return None
+        result = self._work.wait()
+        self._waited = True
+        callbacks = self._on_wait
+        self._on_wait = []
+        for callback in callbacks:
+            callback()
+        return result
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._work, name)
+
+
 def _wait_handles(handles: list[Any] | None) -> None:
+    seen: set[int] = set()
     for handle in handles or ():
-        if handle is not None:
-            handle.wait()
+        if handle is None or id(handle) in seen:
+            continue
+        handle.wait()
+        seen.add(id(handle))
 
 
 def kv_comm_stream_enabled() -> bool:
@@ -290,8 +323,7 @@ class NoisyKVTransport:
         chunk_tokens_by_request: dict[str, int],
     ) -> list[Any]:
         """Post transfers. Returns send handles, or ``[]`` when deferred to ``wait_sends``."""
-        self._send_handles = []
-        self._send_keepalives = []
+        self.wait_sends()
         if pp_group is None or getattr(pp_group, "world_size", 1) <= 1:
             return []
         if kv_use_tensor_dict():
@@ -310,8 +342,29 @@ class NoisyKVTransport:
             return []
         # Caller owns waiting these handles (cell_executor / tests). Clear so
         # wait_sends/end_request do not wait again — gloo double-wait hangs.
-        handles = list(self._send_handles)
+        return self._transfer_send_handles()
+
+    def _transfer_send_handles(self) -> list[Any]:
+        """Hand outbound handles and keepalive buffers to the caller."""
+        handles = [
+            handle if isinstance(handle, _OnceWork) else _OnceWork(handle)
+            for handle in self._send_handles
+            if handle is not None
+        ]
         self._send_handles = []
+        keepalives = self._send_keepalives
+        self._send_keepalives = []
+        if handles and keepalives:
+            remaining = len(handles)
+
+            def _release_keepalives() -> None:
+                nonlocal remaining
+                remaining -= 1
+                if remaining <= 0:
+                    keepalives.clear()
+
+            for handle in handles:
+                handle.add_on_wait(_release_keepalives)
         return handles
 
     def _exchange_tensor_dict(
@@ -404,7 +457,8 @@ class NoisyKVTransport:
 
         ctx = torch.cuda.stream(stream) if stream is not None else nullcontext()
         with ctx:
-            works = list(dist.batch_isend_irecv(ops)) if ops else []
+            raw_works = list(dist.batch_isend_irecv(ops)) if ops else []
+        works = [work if work is None or isinstance(work, _OnceWork) else _OnceWork(work) for work in raw_works]
         if n_send:
             self._send_handles.extend(works)
             self._send_keepalives.extend(send_kept)

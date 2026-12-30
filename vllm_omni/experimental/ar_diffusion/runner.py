@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from functools import partial
@@ -114,6 +114,22 @@ def resolve_ar_diffusion_kv_config(od_config: OmniDiffusionConfig) -> ARDiffusio
 _SP_FAST_PATH_PAGE = 160
 
 
+@dataclasses.dataclass
+class _DanglingSessionRelease:
+    """Incomplete session cleanup retained for retry before session ID reuse."""
+
+    state: ARDiffusionKVState | None
+    reset_model: bool
+    capability: SupportsARDiffusionPipeline | None
+    history_released: bool = False
+    model_released: bool = False
+    noisy_released: bool = False
+
+    @property
+    def completed(self) -> bool:
+        return self.history_released and self.model_released and self.noisy_released
+
+
 def _require_sp_fast_path_page(od_config: OmniDiffusionConfig, *, block_size: int, superpage_tokens: int) -> None:
     """Refuse to serve an SP fast path whose KV pages its kernel will not take.
 
@@ -161,8 +177,9 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
         self._ar_diffusion_noisy_kv_capability: SupportsARDiffusionNoisyKV | None = None
         self._ar_diffusion_kv_cache_spec: ARDiffusionKVCacheSpec | None = None
         self._sessions: OrderedDict[str, ARDiffusionKVState] = OrderedDict()
+        self._dangling_releases: dict[str, _DanglingSessionRelease] = {}
         self._session_capacity = 0
-        self._perf_e2e_times: list[float] = []
+        self._perf_e2e_times: deque[float] = deque(maxlen=1024)
         # Wall-clock start of each request's in-flight stepwise chunk, so
         # ``_perf_e2e_times`` keeps one entry per AR block in both execution
         # modes instead of one entry per denoise step.
@@ -181,12 +198,28 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
             )
         return pipeline
 
+    def _record_perf_e2e_time(self, elapsed: float) -> None:
+        times = getattr(self, "_perf_e2e_times", None)
+        if not isinstance(times, deque) or times.maxlen != 1024:
+            times = deque(times or (), maxlen=1024)
+            self._perf_e2e_times = times
+        times.append(elapsed)
+
+    def _reset_perf_e2e_times(self) -> None:
+        times = getattr(self, "_perf_e2e_times", None)
+        if isinstance(times, deque) and times.maxlen == 1024:
+            times.clear()
+        else:
+            self._perf_e2e_times = deque(maxlen=1024)
+
     def close_weight_runtime(self) -> None:
         """Release sessions while the old pipeline and its KV pools are still available."""
+        dangling_releases = self.__dict__.setdefault("_dangling_releases", {})
         try:
-            for session_id in tuple(self._sessions):
+            for session_id in tuple(dict.fromkeys((*self._sessions, *dangling_releases))):
                 self._release_session(session_id, reset_model=False, reason="unload", suppress_errors=True)
         finally:
+            dangling_releases.clear()
             self._ar_diffusion_capability = None
             self._ar_diffusion_noisy_kv_capability = None
             self._ar_diffusion_kv_cache_spec = None
@@ -195,6 +228,7 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
             self._session_capacity = 0
             self._active_stepwise_request_id = None
             self._stepwise_chunk_started.clear()
+            self._reset_perf_e2e_times()
             super().close_weight_runtime()
 
     def load_model(
@@ -228,18 +262,56 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
         return current_omni_platform.get_free_memory(torch.device(self.device))
 
     @staticmethod
-    def _segmented_all_rank_min(value: int) -> int:
-        """Agree on segmented allocation admission before a model collective."""
+    def _all_rank_min(value: int) -> int:
+        """Agree on a minimum integer across SP/TP (and world when PP=1) ranks."""
         if not torch.distributed.is_initialized():
             return value
-        from vllm_omni.diffusion.distributed.parallel_state import get_sp_group
+        from vllm.distributed import parallel_state as vllm_parallel_state
 
-        group = get_sp_group()
-        if group.world_size == 1:
+        from vllm_omni.diffusion.distributed import parallel_state as omni_parallel_state
+
+        groups: list[Any] = []
+        seen_group_ids: set[int] = set()
+
+        def _add_group(group: Any) -> None:
+            if group is None or getattr(group, "world_size", 1) <= 1:
+                return
+            cpu_group = getattr(group, "cpu_group", None)
+            if cpu_group is not None and id(cpu_group) not in seen_group_ids:
+                seen_group_ids.add(id(cpu_group))
+                groups.append(cpu_group)
+
+        try:
+            _add_group(omni_parallel_state.get_sp_group())
+        except AssertionError:
+            pass
+        try:
+            _add_group(vllm_parallel_state.get_tp_group())
+        except AssertionError:
+            pass
+        try:
+            pp_size = int(getattr(omni_parallel_state.get_pp_group(), "world_size", 1) or 1)
+        except AssertionError:
+            pp_size = 1
+        if not groups and pp_size == 1:
+            try:
+                _add_group(omni_parallel_state.get_world_group())
+            except AssertionError:
+                pass
+        if not groups:
             return value
         vote = torch.tensor(value, dtype=torch.int64, device="cpu")
-        torch.distributed.all_reduce(vote, op=torch.distributed.ReduceOp.MIN, group=group.cpu_group)
+        for cpu_group in groups:
+            torch.distributed.all_reduce(vote, op=torch.distributed.ReduceOp.MIN, group=cpu_group)
         return int(vote.item())
+
+    def _all_rank_min_bytes(self, value: int) -> int:
+        return self._all_rank_min(value)
+
+    @classmethod
+    def _segmented_all_rank_min(cls, value: int) -> int:
+        """Agree on segmented allocation admission before a model collective."""
+        return cls._all_rank_min(value)
 
     def _agree_segmented_allocation(self, successful: bool) -> bool:
         return bool(self._segmented_all_rank_min(int(successful)))
@@ -335,8 +407,7 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
         self._ar_diffusion_capability = capability
         self._ar_diffusion_kv_cache_spec = spec
         memory_bytes = self._available_memory_bytes() if available_bytes is None else available_bytes
-        if spec.segmented is not None:
-            memory_bytes = self._segmented_all_rank_min(memory_bytes)
+        memory_bytes = self._all_rank_min_bytes(memory_bytes)
         block_size = paging_block_size(spec.segmented.block_size if spec.segmented else spec.tokens_per_frame)
         visibility_block_size = block_size
         if config.superpage_tokens:
@@ -357,28 +428,47 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
                 config = dataclasses.replace(config, superpage_tokens=0)
                 self.ar_diffusion_kv_config = config
         _require_sp_fast_path_page(self.od_config, block_size=block_size, superpage_tokens=config.superpage_tokens)
-        self.kv_cache = ARDiffusionKVCache(
-            config,
-            num_layers=spec.num_layers,
-            num_kv_heads=spec.num_kv_heads,
-            head_size=spec.head_size,
-            dtype=self.od_config.dtype,
-            block_size=block_size,
-            visibility_block_size=visibility_block_size,
-            max_model_len=spec.max_model_len,
-            available_bytes=memory_bytes,
-            kv_branches=spec.kv_branches,
-            session_capacity=spec.session_capacity,
-            cross_attention_lengths=spec.cross_attention_lengths,
-            cross_attention_kv_heads=spec.cross_attention_kv_heads,
-            frames_per_block=spec.frames_per_block,
-            max_scratch_frames_per_branch=spec.max_scratch_frames_per_branch,
-            max_scratch_tokens_per_branch=spec.max_scratch_tokens_per_branch,
-            model_owned_state_bytes_per_session=spec.model_owned_state_bytes_per_session,
-            segmented=spec.segmented,
-            agree_staging_allocation=self._agree_segmented_allocation,
-            device=self.device,
-        )
+        alloc_error: Exception | None = None
+        kv_cache: ARDiffusionKVCache | None = None
+        try:
+            kv_cache = ARDiffusionKVCache(
+                config,
+                num_layers=spec.num_layers,
+                num_kv_heads=spec.num_kv_heads,
+                head_size=spec.head_size,
+                dtype=self.od_config.dtype,
+                block_size=block_size,
+                visibility_block_size=visibility_block_size,
+                max_model_len=spec.max_model_len,
+                available_bytes=memory_bytes,
+                kv_branches=spec.kv_branches,
+                session_capacity=spec.session_capacity,
+                cross_attention_lengths=spec.cross_attention_lengths,
+                cross_attention_kv_heads=spec.cross_attention_kv_heads,
+                frames_per_block=spec.frames_per_block,
+                max_scratch_frames_per_branch=spec.max_scratch_frames_per_branch,
+                max_scratch_tokens_per_branch=spec.max_scratch_tokens_per_branch,
+                model_owned_state_bytes_per_session=spec.model_owned_state_bytes_per_session,
+                segmented=spec.segmented,
+                agree_staging_allocation=self._agree_segmented_allocation,
+                agree_init_allocation=False,
+                device=self.device,
+            )
+        except Exception as exc:
+            alloc_error = exc
+        if not self._agree_segmented_allocation(alloc_error is None):
+            if kv_cache is not None:
+                kv_cache._kv_pools.clear()
+                kv_cache._k_pools.clear()
+                kv_cache._v_pools.clear()
+                kv_cache.segmented_staging.clear()
+            self.kv_cache = None
+            del kv_cache
+            if alloc_error is not None:
+                raise alloc_error
+            raise RuntimeError("AR-Diffusion KV pool allocation failed on a worker")
+        assert kv_cache is not None
+        self.kv_cache = kv_cache
         self._session_capacity = self.kv_cache.session_capacity
         logger.info(
             "AR-Diffusion KV cache: blocks=%d layers=%d local_kv_heads=%d head_size=%d "
@@ -402,9 +492,58 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
             spec.session_capacity,
         )
 
+    def _run_release_record(
+        self,
+        session_id: str,
+        record: _DanglingSessionRelease,
+        *,
+        reset_model: bool | None = None,
+    ) -> list[Exception]:
+        errors: list[Exception] = []
+        effective_reset = record.reset_model if reset_model is None else reset_model
+        if not record.history_released:
+            if record.state is not None:
+                try:
+                    record.state.release_history(session_id)
+                    record.history_released = True
+                except Exception as exc:  # noqa: BLE001 - notify the pipeline even if pool cleanup fails
+                    errors.append(exc)
+            else:
+                record.history_released = True
+        if not record.model_released:
+            capability = record.capability if record.capability is not None else self._ar_diffusion_capability
+            if capability is not None:
+                try:
+                    if effective_reset:
+                        capability.reset_ar_diffusion_session(session_id)
+                    else:
+                        capability.close_ar_diffusion_session(session_id)
+                    record.model_released = True
+                except Exception as exc:  # noqa: BLE001 - preserve all lifecycle cleanup attempts
+                    errors.append(exc)
+            else:
+                record.model_released = True
+        if not record.noisy_released:
+            # Noisy PP sessions share the same outer session_id; reset/close must drop them too.
+            try:
+                self.release_noisy_kv(session_id)
+                record.noisy_released = True
+            except Exception as exc:  # noqa: BLE001 - preserve all lifecycle cleanup attempts
+                errors.append(exc)
+        return errors
+
     def _new_session_state(self, session_id: str) -> ARDiffusionKVState:
         if self.kv_cache is None or self._ar_diffusion_kv_cache_spec is None:
             raise RuntimeError("AR-Diffusion session requested before KV cache initialization")
+        dangling_releases: dict[str, _DanglingSessionRelease] = self.__dict__.setdefault("_dangling_releases", {})
+        dangling = dangling_releases.get(session_id)
+        if dangling is not None:
+            errors = self._run_release_record(session_id, dangling)
+            if not dangling.completed:
+                raise errors[0]
+            dangling_releases.pop(session_id, None)
+        if session_id in self.kv_cache._cross_sessions:
+            self.kv_cache.release_cross_attention(session_id)
         adapters = {
             kv_branch.name: self.kv_cache.begin_request(f"ar::{session_id}::{kv_branch.name}")
             for kv_branch in self._ar_diffusion_kv_cache_spec.kv_branches
@@ -425,27 +564,42 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
         suppress_errors: bool = False,
     ) -> None:
         """One release path for reset, close, eviction, and failed forwards."""
+        dangling_releases: dict[str, _DanglingSessionRelease] = self.__dict__.setdefault("_dangling_releases", {})
         state = self._sessions.pop(session_id, None)
-        errors: list[Exception] = []
         if state is not None:
-            try:
-                state.release_history(session_id)
-            except Exception as exc:  # noqa: BLE001 - notify the pipeline even if pool cleanup fails
-                errors.append(exc)
-        capability = self._ar_diffusion_capability
-        if capability is not None:
-            try:
-                if reset_model:
-                    capability.reset_ar_diffusion_session(session_id)
-                else:
-                    capability.close_ar_diffusion_session(session_id)
-            except Exception as exc:  # noqa: BLE001 - preserve all lifecycle cleanup attempts
-                errors.append(exc)
-        # Noisy PP sessions share the same outer session_id; reset/close must drop them too.
-        try:
-            self.release_noisy_kv(session_id)
-        except Exception as exc:  # noqa: BLE001 - preserve all lifecycle cleanup attempts
-            errors.append(exc)
+            record = _DanglingSessionRelease(
+                state=state,
+                reset_model=reset_model,
+                capability=self._ar_diffusion_capability,
+            )
+        elif session_id in dangling_releases:
+            record = dangling_releases[session_id]
+        else:
+            record = _DanglingSessionRelease(
+                state=None,
+                reset_model=reset_model,
+                capability=self._ar_diffusion_capability,
+                history_released=True,
+            )
+        errors = self._run_release_record(session_id, record, reset_model=reset_model)
+        if session_id != getattr(self, "_active_stepwise_request_id", None):
+            stepwise_started = getattr(self, "_stepwise_chunk_started", None)
+            if isinstance(stepwise_started, dict):
+                stepwise_started.pop(session_id, None)
+            state_cache = getattr(self, "state_cache", None)
+            if isinstance(state_cache, dict):
+                step_state = state_cache.pop(session_id, None)
+                if step_state is not None:
+                    self._release_step_state(step_state)
+            batch = getattr(self, "input_batch", None)
+            if batch is not None and session_id in getattr(batch, "request_ids", ()):
+                self.input_batch = None
+        if record.state is not None:
+            record.state.release_errors = tuple(f"{type(exc).__name__}: {exc}" for exc in errors)
+        if record.completed:
+            dangling_releases.pop(session_id, None)
+        else:
+            dangling_releases[session_id] = record
         logger.debug("AR-Diffusion released session=%s reason=%s", session_id, reason)
         if errors:
             if suppress_errors:
@@ -466,6 +620,29 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
     def close_session(self, session_id: str) -> None:
         """Release KV and notify the pipeline to drop model-owned state."""
         self._release_session(session_id, reset_model=False, reason="close")
+
+    def is_request_released(self, request_id: str) -> bool:
+        """Return whether every runner-owned KV, model, and step resource for ``request_id`` is freed."""
+        dangling_releases: dict[str, _DanglingSessionRelease] = self.__dict__.setdefault("_dangling_releases", {})
+        dangling = dangling_releases.get(request_id)
+        if dangling is not None:
+            errors = self._run_release_record(request_id, dangling)
+            if dangling.completed:
+                dangling_releases.pop(request_id, None)
+            elif errors:
+                logger.warning(
+                    "AR-Diffusion dangling cleanup retry for session=%s failed with %d error(s): %s",
+                    request_id,
+                    len(errors),
+                    errors,
+                )
+        if request_id == getattr(self, "_active_stepwise_request_id", None):
+            return False
+        state_cache = getattr(self, "state_cache", None)
+        in_state_cache = isinstance(state_cache, dict) and request_id in state_cache
+        in_sessions = request_id in getattr(self, "_sessions", {})
+        in_dangling = request_id in dangling_releases
+        return not (in_sessions or in_dangling or in_state_cache)
 
     def undo_last_segment(self, session_id: str, expected_chunk_index: int) -> int | None:
         undo = getattr(self._ar_diffusion_capability, "undo_last_ar_diffusion_segment", None)
@@ -568,11 +745,12 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
         super().release_step_requests(request_ids)
         if self.kv_cache is None:
             return
+        dangling_releases = self.__dict__.setdefault("_dangling_releases", {})
         for request_id in request_ids:
             if request_id == getattr(self, "_active_stepwise_request_id", None):
                 continue
             self._stepwise_chunk_started.pop(request_id, None)
-            if request_id in self._sessions:
+            if request_id in self._sessions or request_id in dangling_releases:
                 self._release_session(request_id, reset_model=False, reason="close", suppress_errors=True)
 
     def _release_scheduler_finished_sessions(self, scheduler_output: DiffusionSchedulerOutput) -> None:
@@ -604,24 +782,31 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
         self.noisy_kv_cache.release_session(kv_id)
         logger.debug("AR-Diffusion released noisy KV id=%s", kv_id)
 
-    def _bound_noisy_kv(self) -> AbstractContextManager[None]:
+    @contextmanager
+    def _bound_noisy_kv(self) -> Iterator[None]:
         """Bind the already-built Noisy KV pool for one mainline invocation."""
         capability = self._ar_diffusion_noisy_kv_capability
         if capability is None or self.noisy_kv_cache is None:
             raise RuntimeError("Noisy KV capability missing after initialization")
-        return capability.bind_ar_diffusion_noisy_kv(NoisyKVState(self.noisy_kv_cache))
+        state = NoisyKVState(self.noisy_kv_cache)
+        try:
+            with capability.bind_ar_diffusion_noisy_kv(state):
+                yield
+        finally:
+            state._clear_prepare_caches()
 
-    def _scheduled_noisy_kv_lifecycles(
+    def _scheduled_noisy_kv_requests(
         self, scheduler_output: DiffusionSchedulerOutput
-    ) -> list[tuple[str, bool, bool, bool]]:
-        """Collect ``(kv_id, persist, reset, close)`` for each scheduled new request."""
-        entries: list[tuple[str, bool, bool, bool]] = []
+    ) -> list[tuple[str | None, tuple[str, bool, bool, bool]]]:
+        """Collect ``(request_id, (kv_id, persist, reset, close))`` per scheduled new request."""
+        items: list[tuple[str | None, tuple[str, bool, bool, bool]]] = []
         for new_req in getattr(scheduler_output, "scheduled_new_reqs", ()) or ():
             req = getattr(new_req, "req", None)
             if req is None:
                 continue
-            entries.append(self._noisy_kv_id(req))
-        return entries
+            req_id = getattr(new_req, "request_id", None) or getattr(req, "request_id", None)
+            items.append((req_id, self._noisy_kv_id(req)))
+        return items
 
     @staticmethod
     def _reject_duplicate_noisy_kv_sessions(entries: Sequence[tuple[str, bool, bool, bool]]) -> None:
@@ -694,10 +879,18 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
                     entries[0][0],
                 )
                 raise
-            # Ephemeral requests and explicit close drop the pool key; a
-            # persistent session_id leaves retained history for the outer owner.
-            self._finalize_noisy_kv_lifecycles(entries, fail_closed=False)
-            self._perf_e2e_times.append(time.perf_counter() - started)
+            if getattr(output, "error", None):
+                self._finalize_noisy_kv_lifecycles(entries, fail_closed=True)
+                logger.warning(
+                    "AR-Diffusion chunk forward returned error for kv_id=%s; "
+                    "NoisyKV versions were released fail-closed",
+                    entries[0][0],
+                )
+            else:
+                # Ephemeral requests and explicit close drop the pool key; a
+                # persistent session_id leaves retained history for the outer owner.
+                self._finalize_noisy_kv_lifecycles(entries, fail_closed=False)
+            self._record_perf_e2e_time(time.perf_counter() - started)
             return output
         if self.kv_cache is None:
             return super().execute_model(
@@ -734,7 +927,7 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
             output = super().execute_model(
                 req, kv_prefetch_job=kv_prefetch_job, diffusion_kv_metadata=diffusion_kv_metadata
             )
-        self._perf_e2e_times.append(time.perf_counter() - started)
+        self._record_perf_e2e_time(time.perf_counter() - started)
         if not admitted:
             return output
         if getattr(output, "error", None):
@@ -761,7 +954,8 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
         """
         if self._ar_diffusion_noisy_kv_capability is not None:
             # Fail-closed only for this wave's pool keys — never wipe unrelated sessions.
-            entries = self._scheduled_noisy_kv_lifecycles(scheduler_output)
+            scheduled_items = self._scheduled_noisy_kv_requests(scheduler_output)
+            entries = [entry for _, entry in scheduled_items]
             # Reject before any batch-wide reset so a later same-session reset
             # cannot erase history needed by an earlier request in this wave.
             self._reject_duplicate_noisy_kv_sessions(entries)
@@ -776,7 +970,26 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
                     list(dict.fromkeys(kv_id for kv_id, *_ in entries if kv_id)),
                 )
                 raise
-            self._finalize_noisy_kv_lifecycles(entries, fail_closed=False)
+            if getattr(output, "error", None):
+                self._finalize_noisy_kv_lifecycles(entries, fail_closed=True)
+            else:
+                get_request_output = getattr(output, "get_request_output", None)
+                if callable(get_request_output):
+                    errored_entries: list[tuple[str, bool, bool, bool]] = []
+                    healthy_entries: list[tuple[str, bool, bool, bool]] = []
+                    for req_id, entry in scheduled_items:
+                        runner_out = get_request_output(req_id) if req_id is not None else None
+                        result = getattr(runner_out, "result", None) if runner_out is not None else None
+                        if runner_out is not None and getattr(result, "error", None):
+                            errored_entries.append(entry)
+                        else:
+                            healthy_entries.append(entry)
+                    if errored_entries:
+                        self._finalize_noisy_kv_lifecycles(errored_entries, fail_closed=True)
+                    if healthy_entries:
+                        self._finalize_noisy_kv_lifecycles(healthy_entries, fail_closed=False)
+                else:
+                    self._finalize_noisy_kv_lifecycles(entries, fail_closed=False)
             return output
         raise RuntimeError(
             "ARDiffusionModelRunner does not support request-batch execution; use request mode with max_num_seqs=1."
@@ -847,7 +1060,7 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
         # One entry per emitted AR block keeps ``_perf_e2e_times`` comparable
         # with request mode, where one execute_model() is one block.
         if chunk_emitted:
-            self._perf_e2e_times.append(time.perf_counter() - chunk_started)
+            self._record_perf_e2e_time(time.perf_counter() - chunk_started)
             self._stepwise_chunk_started.pop(request_id, None)
         if finished or errored:
             self._release_session(
@@ -897,7 +1110,7 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
                 reason="warmup_complete",
                 suppress_errors=True,
             )
-            self._perf_e2e_times.clear()
+            self._reset_perf_e2e_times()
             free_after = self.kv_cache.manager.block_pool.get_num_free_blocks()
             if free_after != free_before:
                 logger.warning(

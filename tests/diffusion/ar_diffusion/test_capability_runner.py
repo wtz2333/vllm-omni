@@ -4,25 +4,28 @@
 
 from __future__ import annotations
 
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
-from vllm_omni.diffusion.data import DiffusionOutput
+from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.sched.interface import CachedRequestData, DiffusionSchedulerOutput, NewRequestData
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
-from vllm_omni.diffusion.worker.utils import BatchRunnerOutput, RunnerOutput
+from vllm_omni.diffusion.worker.input_batch import InputBatch
+from vllm_omni.diffusion.worker.utils import BatchRunnerOutput, RunnerOutput, StepRequestState
 from vllm_omni.experimental.ar_diffusion.capability import (
     ARDiffusionCrossAttentionKVSpec,
     ARDiffusionKVBranchSpec,
     ARDiffusionKVCacheSpec,
     ARDiffusionRequestRejectedError,
+    SupportsARDiffusionNoisyKV,
 )
 from vllm_omni.experimental.ar_diffusion.kv_cache import ARDiffusionKVConfig
 from vllm_omni.experimental.ar_diffusion.kv_cache.state import ARDiffusionKVState
@@ -205,8 +208,9 @@ def make_runner(
     runner._ar_diffusion_noisy_kv_capability = None
     runner._ar_diffusion_kv_cache_spec = None
     runner._sessions = OrderedDict()
+    runner._dangling_releases = {}
     runner._session_capacity = 0
-    runner._perf_e2e_times = []
+    runner._perf_e2e_times = deque(maxlen=1024)
     runner._stepwise_chunk_started = {}
     runner._active_stepwise_request_id = None
     runner.state_cache = {}
@@ -308,6 +312,71 @@ def test_lingbot_like_single_branch_session_reuse_reset_and_close():
     runner.close_session("s1")
     assert "s1" not in runner._sessions
     assert pipeline.closes == ["s1"]
+
+
+@pytest.mark.parametrize("failure", [None, "model", "model_retry", "cross"])
+def test_repeated_close_preserves_reused_session_after_release(monkeypatch, failure):
+    pipeline = CapablePipeline(lingbot_like_spec())
+    runner = make_runner(pipeline)
+    cache = runner.kv_cache
+    assert cache is not None
+    old = commit_one_frame(runner, "s1", "main")
+    key = old.adapter("main").request_id
+    text = torch.ones(1, 8, 4, 64)
+    old.populate_cross_attention("main", "text", [(text, text)] * old.num_layers)
+    release = cache.release_cross_attention
+
+    def fail_close(session_id):
+        if session_id == "s1":
+            raise RuntimeError("close failed")
+        release(session_id)
+
+    if failure is None:
+        runner.close_session("s1")
+    else:
+        with monkeypatch.context() as patcher:
+            if failure == "cross":
+                patcher.setattr(cache, "release_cross_attention", fail_close)
+            else:
+                patcher.setattr(pipeline, "close_ar_diffusion_session", fail_close)
+            with pytest.raises(RuntimeError, match="close failed"):
+                runner.close_session("s1")
+            if failure == "model":
+                assert "s1" in runner._dangling_releases
+                with pytest.raises(RuntimeError, match="close failed"):
+                    commit_one_frame(runner, "s1", "main")
+                assert "s1" not in runner._sessions
+        assert old.release_errors == ("RuntimeError: close failed",)
+        if failure == "model_retry":
+            old.release_history("s1")
+            runner.close_session("s1")
+    assert "s1" not in runner._sessions and key not in cache._adapters
+    assert not any(cache.manager.get_block_ids(key))
+    assert ("s1" in cache._cross_sessions) == (failure == "cross")
+
+    new = commit_one_frame(runner, "s1", "main")
+    if failure == "model":
+        assert "s1" in pipeline.closes
+    assert "s1" not in runner._dangling_releases
+    assert new is not old
+    assert not new.is_cross_attention_populated("main", "text")
+    adapter = new.adapter("main")
+    pages = tuple(tuple(group) for group in cache.manager.get_block_ids(key))
+    assert any(pages)
+    expected = 2 * text
+    new.populate_cross_attention("main", "text", [(expected, expected)] * new.num_layers)
+    receipt = old.release_errors
+    old.close()
+    old.close()
+    assert old.release_errors == receipt
+    assert runner._sessions["s1"] is new
+    assert cache._adapters[key] is adapter
+    assert tuple(tuple(group) for group in cache.manager.get_block_ids(key)) == pages
+    assert new.is_cross_attention_populated("main", "text")
+    for layer in new.get_cross_attention_kv("main", "text"):
+        assert torch.equal(layer["k"], expected)
+        assert torch.equal(layer["v"], expected)
+    runner.close_session("s1")
 
 
 def test_lingbot_like_interleaved_sessions_keep_independent_kv_partitions():
@@ -938,9 +1007,25 @@ def test_worker_release_held_request_closes_segmented_kv_without_another_wave():
     segments.prepare_layer_views(6, 0)
     segments.begin_commit((2, 4))
     assert cache.manager.block_pool.get_num_free_blocks() < free
-    runner.state_cache["held"] = SimpleNamespace(extra={"taomate_held": True})
+    runner.state_cache["held"] = StepRequestState(
+        request_id="held",
+        sampling=OmniDiffusionSamplingParams(),
+        extra={"taomate_held": True},
+    )
     runner._stepwise_chunk_started["held"] = 0.0
-    runner.input_batch = SimpleNamespace(request_ids=["held"])
+    runner.input_batch = InputBatch(
+        request_ids=["held"],
+        num_reqs=1,
+        num_reqs_after_padding=1,
+        idx_mapping=torch.zeros(1, dtype=torch.int32),
+        idx_mapping_np=np.zeros(1, dtype=np.int32),
+        latents=torch.zeros(1),
+        timesteps=torch.zeros(1),
+        prompt_embeds=None,
+        prompt_embeds_mask=None,
+        negative_prompt_embeds=None,
+        negative_prompt_embeds_mask=None,
+    )
     worker = object.__new__(DiffusionWorker)
     worker.model_runner = runner
     worker._step_lora_state = {"held": object()}
@@ -1320,3 +1405,300 @@ def test_reload_uses_replacement_pipeline_kv_window():
     runner.pipeline = CapablePipeline(replace(spec, window_frames=6, sink_frames=0))
     runner._preallocate_kv_cache(available_bytes=1 << 28)
     assert (runner.kv_cache.spec.window_chunks, runner.kv_cache.spec.sink_chunks) == (6, 0)
+
+
+def test_preallocate_kv_cache_synchronizes_unsegmented_budget_and_sp_tp_min(monkeypatch):
+    from vllm.distributed import parallel_state as vllm_parallel_state
+
+    from vllm_omni.diffusion.distributed import parallel_state as omni_parallel_state
+
+    seen_budgets: list[int] = []
+    runner = make_runner(CapablePipeline(lingbot_like_spec()), preallocate=False)
+
+    def _record_budget(value: int) -> int:
+        seen_budgets.append(value)
+        return 1 << 24
+
+    monkeypatch.setattr(runner, "_all_rank_min_bytes", _record_budget)
+    runner._preallocate_kv_cache(available_bytes=1 << 28)
+    assert seen_budgets == [1 << 28]
+    assert runner.kv_cache is not None
+    assert runner.kv_cache.available_memory_bytes == 1 << 24
+
+    # Verify _all_rank_min reduces with ReduceOp.MIN across SP and TP CPU groups.
+    sp_cpu_group = object()
+    tp_cpu_group = object()
+    reduced_groups: list[tuple[object, object]] = []
+
+    def fake_all_reduce(tensor, op=None, group=None):
+        reduced_groups.append((op, group))
+        if group is sp_cpu_group:
+            tensor.fill_(min(int(tensor.item()), 500))
+        elif group is tp_cpu_group:
+            tensor.fill_(min(int(tensor.item()), 300))
+
+    @dataclass(frozen=True)
+    class _FakeParallelGroup:
+        world_size: int
+        cpu_group: object | None = None
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch.distributed, "is_initialized", lambda: True)
+        patch.setattr(
+            omni_parallel_state,
+            "get_sp_group",
+            lambda: _FakeParallelGroup(world_size=2, cpu_group=sp_cpu_group),
+        )
+        patch.setattr(
+            vllm_parallel_state,
+            "get_tp_group",
+            lambda: _FakeParallelGroup(world_size=2, cpu_group=tp_cpu_group),
+        )
+        patch.setattr(
+            omni_parallel_state,
+            "get_pp_group",
+            lambda: _FakeParallelGroup(world_size=1),
+        )
+        patch.setattr(torch.distributed, "all_reduce", fake_all_reduce)
+        assert ARDiffusionModelRunner._all_rank_min(1000) == 300
+    assert reduced_groups == [
+        (torch.distributed.ReduceOp.MIN, sp_cpu_group),
+        (torch.distributed.ReduceOp.MIN, tp_cpu_group),
+    ]
+
+    # Verify peer allocation disagreement cleans up kv_cache and fails uniformly.
+    runner2 = make_runner(CapablePipeline(lingbot_like_spec()), preallocate=False)
+    monkeypatch.setattr(runner2, "_agree_segmented_allocation", lambda ok: False)
+    with pytest.raises(RuntimeError, match="KV pool allocation failed"):
+        runner2._preallocate_kv_cache(available_bytes=1 << 28)
+    assert runner2.kv_cache is None
+
+    # Verify segmented preallocation executes exactly one post-construction consensus vote.
+    from vllm_omni.experimental.ar_diffusion.capability import ARDiffusionSegmentedKVSpec
+
+    seg_spec = replace(
+        lingbot_like_spec(),
+        segmented=ARDiffusionSegmentedKVSpec(
+            block_size=BLOCK,
+            max_retained_tokens=64,
+            max_retained_segments=4,
+            max_pending_tokens=32,
+            max_pending_segments=2,
+            initial_staging_tokens=96,
+        ),
+    )
+    runner3 = make_runner(CapablePipeline(seg_spec), preallocate=False)
+    votes: list[bool] = []
+
+    def _record_vote(ok: bool) -> bool:
+        votes.append(ok)
+        return ok
+
+    monkeypatch.setattr(runner3, "_agree_segmented_allocation", _record_vote)
+    runner3._preallocate_kv_cache(available_bytes=1 << 28)
+    assert votes == [True]
+
+
+def test_close_session_retries_dangling_release_and_clears_step_state(monkeypatch):
+    pipeline = CapablePipeline(lingbot_like_spec())
+    runner = make_runner(pipeline)
+    kv = runner.kv_cache
+    assert kv is not None
+    free_total = kv.manager.block_pool.get_num_free_blocks()
+
+    state = commit_one_frame(runner, "s-retry", "main")
+    runner.state_cache["s-retry"] = StepRequestState(
+        request_id="s-retry",
+        sampling=OmniDiffusionSamplingParams(),
+    )
+    runner._stepwise_chunk_started["s-retry"] = 123.0
+    runner.input_batch = InputBatch(
+        request_ids=["s-retry"],
+        num_reqs=1,
+        num_reqs_after_padding=1,
+        idx_mapping=torch.zeros(1, dtype=torch.int32),
+        idx_mapping_np=np.zeros(1, dtype=np.int32),
+        latents=torch.zeros(1),
+        timesteps=torch.zeros(1),
+        prompt_embeds=None,
+        prompt_embeds_mask=None,
+        negative_prompt_embeds=None,
+        negative_prompt_embeds_mask=None,
+    )
+
+    calls = {"count": 0}
+    orig_release_history = state.release_history
+
+    def flaky_release_history(owner: str) -> None:
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise RuntimeError("transient release error")
+        orig_release_history(owner)
+
+    monkeypatch.setattr(state, "release_history", flaky_release_history)
+    with pytest.raises(RuntimeError, match="transient release error"):
+        runner.close_session("s-retry")
+
+    assert "s-retry" not in runner._sessions
+    assert runner._dangling_releases["s-retry"].state is state
+    assert not runner._dangling_releases["s-retry"].history_released
+    assert "s-retry" not in runner.state_cache
+    assert "s-retry" not in runner._stepwise_chunk_started
+    assert runner.input_batch is None
+
+    # Repeated direct close_session (or release_step_requests) retries dangling cleanup and frees blocks.
+    runner.release_step_requests(["s-retry"])
+    assert calls["count"] == 2
+    assert "s-retry" not in runner._dangling_releases
+    assert kv.manager.block_pool.get_num_free_blocks() == free_total
+
+
+def test_perf_e2e_times_is_bounded_deque():
+    runner = make_runner(CapablePipeline(lingbot_like_spec()))
+    assert runner._perf_e2e_times.maxlen == 1024
+    runner._perf_e2e_times = []
+    runner._record_perf_e2e_time(0.25)
+    assert isinstance(runner._perf_e2e_times, deque)
+    assert runner._perf_e2e_times.maxlen == 1024
+    assert list(runner._perf_e2e_times) == [0.25]
+
+
+def test_noisy_kv_execute_model_and_batch_fail_closed_on_error_output(monkeypatch, tmp_path):
+    from vllm_omni.experimental.ar_diffusion.kv_cache.noisy import ARDiffusionNoisyKVSpec, NoisyKVCache, NoisyKVState
+
+    spec = ARDiffusionNoisyKVSpec(
+        num_layers=1,
+        num_kv_heads=1,
+        head_size=4,
+        block_size=4,
+        max_chunk_tokens=4,
+        max_history_chunks=2,
+    )
+    cache = NoisyKVCache(
+        spec,
+        dtype=torch.float32,
+        device=torch.device("cpu"),
+        layer_groups=1,
+        max_batch_size=2,
+        step_replicas=1,
+    )
+    bound_states: list[NoisyKVState] = []
+
+    class _NoisyKVCapablePipeline:
+        def __init__(self, noisy_spec: ARDiffusionNoisyKVSpec) -> None:
+            self._spec = noisy_spec
+
+        def ar_diffusion_noisy_kv_spec(self) -> ARDiffusionNoisyKVSpec:
+            return self._spec
+
+        @contextmanager
+        def bind_ar_diffusion_noisy_kv(self, state: NoisyKVState):
+            bound_states.append(state)
+            state._write_slots_cache[(0, 4)] = torch.tensor([0, 1, 2, 3])
+            state._query_start_cache[4] = torch.tensor([0, 4], dtype=torch.int32)
+            yield
+
+    noisy_pipeline = _NoisyKVCapablePipeline(spec)
+    assert isinstance(noisy_pipeline, SupportsARDiffusionNoisyKV)
+
+    runner = make_runner(CapablePipeline(lingbot_like_spec()), preallocate=False)
+    runner.noisy_kv_cache = cache
+    runner._ar_diffusion_noisy_kv_capability = noisy_pipeline
+
+    # Reject bool chunk_base in request_binding via _noisy_kv_id.
+    bad_req = OmniDiffusionRequest(
+        prompt="x",
+        request_id="req-bool",
+        sampling_params=OmniDiffusionSamplingParams(extra_args={"session_id": "s", "chunk_base": True}),
+    )
+    with pytest.raises(ValueError, match="not bool"):
+        runner._noisy_kv_id(bad_req)
+
+    # Single execute_model: serialized DiffusionOutput.error triggers fail-closed cleanup
+    # and _bound_noisy_kv clears prepare caches on exit.
+    cache.pool.alloc(("persisted", 0, 1, 0))
+    cache.pool.alloc(("other", 0, 1, 0))
+    monkeypatch.setattr(
+        DiffusionModelRunner,
+        "execute_model",
+        lambda self, req, kv_prefetch_job=None, diffusion_kv_metadata=None: DiffusionOutput(error="model error"),
+    )
+    err_req = OmniDiffusionRequest(
+        prompt="x",
+        request_id="req-err",
+        sampling_params=OmniDiffusionSamplingParams(extra_args={"session_id": "persisted"}),
+    )
+    out = runner.execute_model(err_req)
+    assert out.error == "model error"
+    assert not cache.pool.has(("persisted", 0, 1, 0))
+    assert cache.pool.has(("other", 0, 1, 0))
+    assert bound_states[-1]._write_slots_cache == {}
+    assert bound_states[-1]._query_start_cache == {}
+
+    # Batch execute_model_batch: releases only errored entry fail-closed; healthy persisted entry stays.
+    cache.pool.alloc(("healthy-s", 0, 1, 0))
+    cache.pool.alloc(("broken-s", 0, 1, 0))
+    req_ok = OmniDiffusionRequest(
+        prompt="x",
+        request_id="r-ok",
+        sampling_params=OmniDiffusionSamplingParams(extra_args={"session_id": "healthy-s"}),
+    )
+    req_bad = OmniDiffusionRequest(
+        prompt="x",
+        request_id="r-bad",
+        sampling_params=OmniDiffusionSamplingParams(extra_args={"session_id": "broken-s"}),
+    )
+    sched = DiffusionSchedulerOutput(
+        step_id=0,
+        scheduled_new_reqs=[
+            NewRequestData(request_id="r-ok", req=req_ok),
+            NewRequestData(request_id="r-bad", req=req_bad),
+        ],
+        scheduled_cached_reqs=CachedRequestData.make_empty(),
+        finished_req_ids=set(),
+        num_running_reqs=2,
+        num_waiting_reqs=0,
+    )
+    batch_out = BatchRunnerOutput.from_list(
+        [
+            RunnerOutput(request_id="r-ok", finished=True, result=DiffusionOutput()),
+            RunnerOutput(request_id="r-bad", finished=True, result=DiffusionOutput(error="bad request")),
+        ]
+    )
+    monkeypatch.setattr(DiffusionModelRunner, "execute_model_batch", lambda self, s, cfg: batch_out)
+    assert runner.execute_model_batch(sched, OmniDiffusionConfig(model=str(tmp_path))) is batch_out
+    assert cache.pool.has(("healthy-s", 0, 1, 0))
+    assert not cache.pool.has(("broken-s", 0, 1, 0))
+    assert cache.pool.has(("other", 0, 1, 0))
+
+
+def test_is_request_released_tracks_dangling_and_retries(monkeypatch):
+    pipeline = CapablePipeline(lingbot_like_spec())
+    runner = make_runner(pipeline)
+    kv = runner.kv_cache
+    assert kv is not None
+    free_total = kv.manager.block_pool.get_num_free_blocks()
+
+    state = commit_one_frame(runner, "req-rel", "main")
+    assert not runner.is_request_released("req-rel")
+
+    calls = {"count": 0}
+    orig_release_history = state.release_history
+
+    def flaky_release_history(owner: str) -> None:
+        calls["count"] += 1
+        if calls["count"] <= 2:
+            raise RuntimeError("release blocked")
+        orig_release_history(owner)
+
+    monkeypatch.setattr(state, "release_history", flaky_release_history)
+    # release_step_requests suppresses errors, but must still retain dangling release.
+    runner.release_step_requests(["req-rel"])
+    assert "req-rel" in runner._dangling_releases
+    assert not runner.is_request_released("req-rel")
+
+    # Once transient failure clears, is_request_released retries and completes cleanup.
+    assert runner.is_request_released("req-rel")
+    assert calls["count"] == 3
+    assert "req-rel" not in runner._dangling_releases
+    assert kv.manager.block_pool.get_num_free_blocks() == free_total
