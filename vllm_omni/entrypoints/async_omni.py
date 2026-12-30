@@ -11,6 +11,7 @@ StageEngineCoreClient instances) instead of OmniStage with worker processes.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import math
 import os
 import time
@@ -33,6 +34,7 @@ from vllm.pooling_params import PoolingParams
 from vllm.renderers.inputs.preprocess import extract_prompt_components
 from vllm.sampling_params import RequestOutputKind, SamplingParams
 from vllm.tasks import SupportedTask
+from vllm.v1.engine.exceptions import EngineDeadError
 
 from vllm_omni.diffusion.data import CuMemTag, OmniACK, OmniSleepTask, OmniWakeTask
 from vllm_omni.engine.async_omni_engine import AsyncOmniEngine
@@ -610,9 +612,14 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                         "release_streaming_output", stage_ids=[0], args=(request_id, chunk_index)
                     )
 
+            req_state.abort_error = None
             logger.debug(f"[AsyncOmni] Request {request_id} completed")
 
         except (asyncio.CancelledError, GeneratorExit):
+            detached_state = self.request_states.get(request_id)
+            if detached_state is not None and detached_state.pause_detached:
+                logger.info(f"[AsyncOmni] Request {request_id} detached on pause.")
+                raise
             self._record_request_failure_once(request_id, reason="client_disconnect")
             # ASGI cancellation also affects subsequent awaits. Shield the
             # bounded engine abort before removing the local request state.
@@ -628,18 +635,22 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
             logger.info(f"[AsyncOmni] Request {request_id} failed (input error): {e}")
             raise
         finally:
-            self._cancel_input_pump(input_stream_task)
-            if admitting:
-                await self._release_generate_admission()
-            reservations = getattr(self, "_interaction_reservations", {})
-            for key in [key for key in reservations if key[0] == request_id]:
-                reservations.pop(key, None)
             finished_state = self.request_states.get(request_id)
-            if finished_state is not None:
-                with anyio.CancelScope(shield=True):
-                    await self._drain_interaction_error_tasks(finished_state)
-            self._log_summary_and_cleanup(request_id)
-            self._arm_idle_sleep()
+            if finished_state is not None and finished_state.pause_detached:
+                if admitting:
+                    await self._release_generate_admission()
+            else:
+                self._cancel_input_pump(input_stream_task)
+                if admitting:
+                    await self._release_generate_admission()
+                reservations = getattr(self, "_interaction_reservations", {})
+                for key in [key for key in reservations if key[0] == request_id]:
+                    reservations.pop(key, None)
+                if finished_state is not None:
+                    with anyio.CancelScope(shield=True):
+                        await self._drain_interaction_error_tasks(finished_state)
+                self._log_summary_and_cleanup(request_id)
+                self._arm_idle_sleep()
 
     def _begin_admission_pause(self) -> None:
         """Close generate() admission and take ownership of the pause."""
@@ -1156,10 +1167,209 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         # NOTE: If the user request_id matches multiple requests, all of them will be
         # aborted. This is also what happens in this case in vLLM's output processor.
         internal_ids = [s.request_id for s in self.request_states.values() if s.external_request_id in request_ids]
+        states = [self.request_states[rid] for rid in internal_ids]
         # A submit parked on a full request queue would be admitted after this
         # abort returned; revoke it before delegating to the Orchestrator.
         await self._settle_pending_submits(internal_ids)
-        await self._abort(internal_ids, timeout=timeout)
+        try:
+            await self._abort(internal_ids, timeout=timeout)
+        except TimeoutError:
+            for state in states:
+                state.abort_error = f"Engine abort timed out after {timeout}s"
+            raise
+        except Exception as exc:
+            for state in states:
+                state.abort_error = f"{type(exc).__name__}: {exc}"
+            raise
+        detached_cleaned = False
+        for state in states:
+            if getattr(state, "pause_detached", False) is True:
+                released = await self._verify_detached_request_released(state.request_id, timeout=timeout)
+                if released is False:
+                    state.abort_error = f"Worker still holds aborted request {state.request_id}"
+                    raise RuntimeError(state.abort_error)
+            state.abort_error = None
+            if getattr(state, "pause_detached", False) is True:
+                state.pause_detached = False
+                self._log_summary_and_cleanup(state.request_id, reason="client_abort")
+                detached_cleaned = True
+        if detached_cleaned and not self.request_states:
+            arm_idle_sleep = getattr(self, "_arm_idle_sleep", None)
+            if callable(arm_idle_sleep):
+                arm_idle_sleep()
+
+    async def fence_pause(
+        self,
+        request_id: str,
+        *,
+        commit_epoch: int | None = None,
+        timeout: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Fence diffusion scheduling at the next clean step boundary for a paused request."""
+        diffusion_stage_ids = [
+            sid for sid, cfg in enumerate(self.engine.stage_configs) if cfg.stage_type == "diffusion"
+        ]
+        if not diffusion_stage_ids:
+            return None
+        internal_ids = [
+            s.request_id
+            for s in self.request_states.values()
+            if s.external_request_id == request_id or s.request_id == request_id
+        ]
+        if not internal_ids:
+            return {"fenced": False, "commit_epoch": commit_epoch, "reason": "request_not_found"}
+        effective_deadline = None if timeout is None else time.monotonic() + max(timeout, 0.0)
+        for internal_id in internal_ids:
+            args: tuple[Any, ...] = (internal_id,) if commit_epoch is None else (internal_id, commit_epoch)
+            stage_batches: list[Any]
+            if len(diffusion_stage_ids) > 1:
+                stage_batches = []
+                for sid in diffusion_stage_ids:
+                    call_timeout = (
+                        None if effective_deadline is None else max(effective_deadline - time.monotonic(), 0.001)
+                    )
+                    stage_batches.append(
+                        await self._engine_core_rpc("fence_pause", stage_ids=[sid], args=args, timeout=call_timeout)
+                    )
+            else:
+                call_timeout = None if effective_deadline is None else max(effective_deadline - time.monotonic(), 0.001)
+                stage_batches = [
+                    await self._engine_core_rpc(
+                        "fence_pause", stage_ids=diffusion_stage_ids, args=args, timeout=call_timeout
+                    )
+                ]
+            for results in stage_batches:
+                if not isinstance(results, list) or not results:
+                    return {"fenced": False, "commit_epoch": commit_epoch}
+                active_entries: list[Mapping[str, Any]] = []
+                for item in results:
+                    entries = item if isinstance(item, list) else [item]
+                    for entry in entries:
+                        if not isinstance(entry, Mapping):
+                            return {"fenced": False}
+                        if entry.get("request_not_found") is True:
+                            continue
+                        active_entries.append(entry)
+                if not active_entries:
+                    return {"fenced": False, "commit_epoch": commit_epoch, "reason": "request_not_found"}
+                for entry in active_entries:
+                    if (
+                        entry.get("fenced") is not True
+                        or "error" in entry
+                        or (commit_epoch is not None and entry.get("commit_epoch") != commit_epoch)
+                    ):
+                        awaiting_next = entry.get("awaiting_next_boundary") is True
+                        out: dict[str, Any] = {"fenced": False}
+                        if "commit_epoch" in entry:
+                            out["commit_epoch"] = entry["commit_epoch"]
+                        if awaiting_next:
+                            out["awaiting_next_boundary"] = True
+                        return out
+        return {"fenced": True, "commit_epoch": commit_epoch}
+
+    async def unfence_pause(
+        self,
+        request_id: str,
+        *,
+        complete_publish: bool = False,
+        timeout: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Release any pause fence held for request_id."""
+        diffusion_stage_ids = [
+            sid for sid, cfg in enumerate(self.engine.stage_configs) if cfg.stage_type == "diffusion"
+        ]
+        if not diffusion_stage_ids:
+            return None
+        internal_ids = [
+            s.request_id
+            for s in self.request_states.values()
+            if s.external_request_id == request_id or s.request_id == request_id
+        ]
+        rpc_kwargs = {"complete_publish": True} if complete_publish else None
+        for internal_id in internal_ids:
+            await self._engine_core_rpc(
+                "unfence_pause",
+                stage_ids=diffusion_stage_ids,
+                args=(internal_id,),
+                kwargs=rpc_kwargs,
+                timeout=timeout,
+            )
+        if complete_publish and internal_ids:
+            effective_timeout = ABORT_TIMEOUT_S if timeout is None else max(timeout, 0.0)
+            deadline = time.monotonic() + effective_timeout
+            for internal_id in internal_ids:
+                remaining = max(deadline - time.monotonic(), 0.001)
+                released = await self._verify_detached_request_released(internal_id, timeout=remaining)
+                if released is False:
+                    raise RuntimeError(f"Worker still holds published pause request {internal_id}")
+            for internal_id in internal_ids:
+                state = self.request_states.get(internal_id)
+                metrics = getattr(state, "metrics", None)
+                e2e_done = getattr(metrics, "e2e_done", None)
+                if isinstance(e2e_done, set):
+                    e2e_done.add(str(internal_id))
+            await self._abort(internal_ids, timeout=timeout)
+            return {"unfenced": True, "released": True}
+        return {"unfenced": True}
+
+    async def _verify_detached_request_released(self, internal_id: str, *, timeout: float | None = None) -> bool | None:
+        collective_rpc = getattr(self, "collective_rpc", None)
+        if not callable(collective_rpc):
+            return None
+        diffusion_stage_ids = [
+            sid for sid, cfg in enumerate(self.engine.stage_configs) if cfg.stage_type == "diffusion"
+        ]
+        if not diffusion_stage_ids:
+            return None
+        effective_timeout = ABORT_TIMEOUT_S if timeout is None else max(timeout, 0.0)
+        deadline = time.monotonic() + effective_timeout
+        stage_batches = (
+            [diffusion_stage_ids] if len(diffusion_stage_ids) == 1 else [[sid] for sid in diffusion_stage_ids]
+        )
+        while True:
+            released = True
+            for target_stages in stage_batches:
+                remaining = max(deadline - time.monotonic(), 0.001)
+                try:
+                    call = collective_rpc(
+                        "check_request_released",
+                        timeout=remaining,
+                        args=(internal_id,),
+                        stage_ids=target_stages,
+                    )
+                    if not inspect.isawaitable(call):
+                        return None
+                    results = await asyncio.wait_for(call, timeout=remaining)
+                except (EngineDeadError, OmniEngineDeadError):
+                    raise
+                except Exception:
+                    return False
+                if not isinstance(results, list) or not results:
+                    released = False
+                    break
+                for item in results:
+                    entries = item if isinstance(item, list) else [item]
+                    if not entries:
+                        released = False
+                        break
+                    for entry in entries:
+                        if (
+                            not isinstance(entry, Mapping)
+                            or "error" in entry
+                            or entry.get("request_id") != internal_id
+                            or entry.get("released") is not True
+                        ):
+                            released = False
+                            break
+                    if not released:
+                        break
+                if not released:
+                    break
+            if released:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            await asyncio.sleep(min(0.02, max(deadline - time.monotonic(), 0.0)))
 
     async def append_text(self, request_id: str, token_ids: list[int], *, final: bool = False) -> None:
         """Append body IDs to exactly one submitted external request."""

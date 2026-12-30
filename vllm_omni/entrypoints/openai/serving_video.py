@@ -4,9 +4,10 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import math
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from functools import cached_property
 from http import HTTPStatus
@@ -19,6 +20,7 @@ from fastapi import HTTPException
 from PIL import Image
 from vllm.engine.protocol import EngineClient
 from vllm.logger import init_logger
+from vllm.v1.engine.exceptions import EngineDeadError
 
 from vllm_omni.diffusion.data import is_diffusion_request_started_output
 from vllm_omni.diffusion.model_metadata import DiffusionModelMetadata, get_diffusion_model_metadata
@@ -70,6 +72,133 @@ from vllm_omni.outputs.output_metadata import (
 logger = init_logger(__name__)
 
 _VIDEO_RESPONSE_FRAME_CONVERSION_WORKERS = 8
+
+
+def _diffusion_stage_ids(engine_client: Any) -> list[int] | None:
+    stage_configs = getattr(engine_client, "stage_configs", None)
+    if stage_configs is None:
+        engine = getattr(engine_client, "engine", None)
+        stage_configs = getattr(engine, "stage_configs", None)
+    if not isinstance(stage_configs, (list, tuple)):
+        return None
+    return [sid for sid, cfg in enumerate(stage_configs) if _config_value(cfg, "stage_type") == "diffusion"]
+
+
+def _parse_release_results(results: Any, request_id: str) -> bool:
+    if not isinstance(results, list) or not results:
+        return False
+
+    def _walk(item: Any) -> bool:
+        if isinstance(item, list):
+            return bool(item) and all(_walk(entry) for entry in item)
+        if not isinstance(item, Mapping):
+            return False
+        if "error" in item:
+            return False
+        return item.get("request_id") == request_id and item.get("released") is True
+
+    return _walk(results)
+
+
+async def _verify_request_released(engine_client: EngineClient, request_id: str, *, timeout: float) -> bool | None:
+    collective_rpc = getattr(engine_client, "collective_rpc", None)
+    if not callable(collective_rpc):
+        return None
+    diffusion_stage_ids = _diffusion_stage_ids(engine_client)
+    if diffusion_stage_ids == []:
+        return None
+    stage_batches: list[list[int] | None]
+    if diffusion_stage_ids is None:
+        stage_batches = [None]
+    elif len(diffusion_stage_ids) == 1:
+        stage_batches = [diffusion_stage_ids]
+    else:
+        stage_batches = [[sid] for sid in diffusion_stage_ids]
+    deadline = time.monotonic() + max(timeout, 0.0)
+    while True:
+        all_released = True
+        for target_stages in stage_batches:
+            remaining = max(deadline - time.monotonic(), 0.0)
+            call_timeout = max(remaining, 0.001)
+            try:
+                rpc_kwargs: dict[str, Any] = {"timeout": call_timeout, "args": (request_id,)}
+                if target_stages is not None:
+                    rpc_kwargs["stage_ids"] = target_stages
+                call = collective_rpc("check_request_released", **rpc_kwargs)
+            except EngineDeadError:
+                raise
+            except Exception:
+                return False
+            if not inspect.isawaitable(call):
+                return None
+            try:
+                results = await asyncio.wait_for(call, timeout=call_timeout)
+            except EngineDeadError:
+                raise
+            except Exception:
+                return False
+            if not _parse_release_results(results, request_id):
+                all_released = False
+                break
+        if all_released:
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        await asyncio.sleep(min(0.02, remaining))
+
+
+async def abort_video_request(
+    engine_client: EngineClient,
+    request_id: str,
+    *,
+    timeout: float,
+    client_states: Iterable[Any] = (),
+    internal_request_ids: Iterable[str] = (),
+) -> None:
+    """Bound both the RPC waiter and the caller waiting for an abort acknowledgement."""
+    tracked_states = list(client_states)
+    request_states = getattr(engine_client, "request_states", None)
+    if isinstance(request_states, Mapping):
+        for state in list(request_states.values()):
+            if (
+                getattr(state, "external_request_id", None) == request_id
+                or getattr(state, "request_id", None) == request_id
+            ) and state not in tracked_states:
+                tracked_states.append(state)
+
+    tracked_items: list[tuple[str, Any]] = []
+    seen_ids: set[str] = set()
+    for state in tracked_states:
+        internal_id = getattr(state, "request_id", request_id)
+        if isinstance(internal_id, str) and internal_id not in seen_ids:
+            seen_ids.add(internal_id)
+            tracked_items.append((internal_id, state))
+    for internal_id in internal_request_ids:
+        if isinstance(internal_id, str) and internal_id not in seen_ids:
+            seen_ids.add(internal_id)
+            state = request_states.get(internal_id) if isinstance(request_states, Mapping) else None
+            tracked_items.append((internal_id, state))
+    if not tracked_items:
+        tracked_items.append((request_id, None))
+
+    deadline = time.monotonic() + max(timeout, 0.0)
+    await asyncio.wait_for(engine_client.abort(request_id, timeout=timeout), timeout=timeout)
+
+    for internal_id, state in tracked_items:
+        abort_error = getattr(state, "abort_error", None) if state is not None else None
+        if not isinstance(abort_error, str):
+            abort_error = None
+        remaining = max(deadline - time.monotonic(), 0.05)
+        released = await _verify_request_released(engine_client, internal_id, timeout=remaining)
+        if released is True:
+            if state is not None:
+                state.abort_error = None
+            continue
+        if released is False:
+            raise RuntimeError(abort_error or f"Worker still holds aborted request {internal_id}")
+        if abort_error is not None:
+            raise RuntimeError(abort_error)
 
 
 def _config_value(config: Any, key: str, default: Any = None) -> Any:
@@ -511,7 +640,7 @@ class OmniOpenAIServingVideo:
         self._video_frame_converter.shutdown()
 
     async def abort_request(self, request_id: str) -> None:
-        await self._engine_client.abort(request_id, timeout=ABORT_TIMEOUT_S)
+        await abort_video_request(self._engine_client, request_id, timeout=ABORT_TIMEOUT_S)
 
     async def _run_and_extract(
         self,

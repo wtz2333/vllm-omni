@@ -15,6 +15,9 @@ Protocol:
         }
         {"type": "session.playback", "position_seconds": 1.25}  # opt-in playback feedback
         {"type": "session.stop"}
+        {"type": "session.pause", "drain": true, "ack_timeout_s": 30}
+        {"type": "client.present_ack", "last_frame_index": 114, "rgba_sha256": "..."}
+        {"type": "session.reconnect", "world_id": "...", "session_token": "..."}
         {"type": "session.ping"}  # optional; refreshes stall clock
 
     Server -> Client:
@@ -30,30 +33,37 @@ Protocol:
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import inspect
+import io
 import json
 import math
+import secrets
 import time
 import uuid
-from collections.abc import AsyncGenerator, Iterator
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import aclosing, suppress
 from http import HTTPStatus
+from itertools import accumulate
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Protocol, cast
 
 import anyio
 import numpy as np
+import regex as re
 import torch
 from fastapi import HTTPException, WebSocket, WebSocketDisconnect
 from PIL import Image
 from starlette.websockets import WebSocketState
 from vllm.logger import init_logger
 
-from vllm_omni.diffusion.interaction.proxy import ProxyStreamSpec
+from vllm_omni.diffusion.interaction.proxy import ProxyPacket, ProxyStreamSpec
 from vllm_omni.entrypoints.async_omni import AsyncOmni
 from vllm_omni.entrypoints.async_omni_base import ABORT_TIMEOUT_S
 from vllm_omni.entrypoints.openai.errors import InvalidInputReferenceError
 from vllm_omni.entrypoints.openai.protocol.videos import VideoGenerationRequest, VideoParams
+from vllm_omni.entrypoints.openai.serving_video import _verify_request_released, abort_video_request
 from vllm_omni.entrypoints.openai.stage_params import (
     build_stage_sampling_params_list,
     get_default_sampling_params_list,
@@ -89,6 +99,411 @@ _MAX_CONTROL_MESSAGE_SIZE = 128 * 1024
 _MAX_INTERACTION_QUEUE_SIZE = 64
 _MAX_INTERACTION_HISTORY_SIZE = 4096
 _MAX_CONTROL_RESPONSE_QUEUE_SIZE = 64
+_DEFAULT_PAUSE_TTL = 300.0
+_MAX_PENDING_PAUSES = 128
+
+
+class PauseBackend(Protocol):
+    """Application-owned staging and publication, separate from transport teardown."""
+
+    def restore_boundary(self, world_id: str) -> dict[str, int]: ...
+
+    async def start_controls(self, world: str) -> None: ...
+
+    async def validate_controls(self, world: str, cursor: int, *, frame_start: int, frame_sha256: str) -> None: ...
+
+    async def commit_controls(self, world: str, cursor: int, *, frame_start: int, frame_sha256: str) -> None: ...
+
+    async def stage(self, world_id: str, request_id: str, boundary: dict[str, Any]) -> Any: ...
+
+    async def publish(self, ticket: Any, receipt: dict[str, Any]) -> None: ...
+
+    async def discard(self, ticket: Any) -> None: ...
+
+
+def _extract_fmp4_init_segment(data: bytes) -> bytes | None:
+    pos = 0
+    saw_moov = False
+    while pos + 8 <= len(data):
+        size = int.from_bytes(data[pos : pos + 4], "big")
+        box_type = data[pos + 4 : pos + 8]
+        if size == 1:
+            if pos + 16 > len(data):
+                return None
+            size = int.from_bytes(data[pos + 8 : pos + 16], "big")
+        if size < 8 or pos + size > len(data):
+            return None
+        if box_type == b"moov":
+            saw_moov = True
+            pos += size
+            continue
+        if box_type in (b"ftyp", b"free", b"skip"):
+            pos += size
+            continue
+        return data[:pos] if saw_moov else None
+    return data[:pos] if saw_moov else None
+
+
+class _IncrementalM4SDecoder:
+    """Incrementally decode fMP4 fragments using a cached init segment and CodecContext."""
+
+    def __init__(self) -> None:
+        self._init_segment: bytes | None = None
+        self._init_buffer = bytearray()
+        self._codec_ctx: Any = None
+
+    def decode(self, chunk: bytes, *, flush: bool = False) -> list[str]:
+        import av
+
+        if self._init_segment is None:
+            self._init_buffer.extend(chunk)
+            init_seg = _extract_fmp4_init_segment(bytes(self._init_buffer))
+            if init_seg is None:
+                return []
+            self._init_segment = init_seg
+            payload = bytes(self._init_buffer)
+            self._init_buffer.clear()
+        else:
+            payload = self._init_segment + chunk
+
+        digests: list[str] = []
+        with av.open(io.BytesIO(payload), format="mp4") as container:
+            if not container.streams.video:
+                return []
+            stream = container.streams.video[0]
+            if self._codec_ctx is None:
+                ctx = av.CodecContext.create(stream.codec_context.name, "r")
+                ctx.extradata = stream.codec_context.extradata
+                ctx.open()
+                self._codec_ctx = ctx
+            for packet in container.demux(stream):
+                if packet.dts is None:
+                    continue
+                for frame in self._codec_ctx.decode(packet):
+                    digests.append(hashlib.sha256(frame.to_ndarray(format="rgba").tobytes()).hexdigest())
+        if flush and self._codec_ctx is not None:
+            for frame in self._codec_ctx.decode(None):
+                digests.append(hashlib.sha256(frame.to_ndarray(format="rgba").tobytes()).hexdigest())
+        return digests
+
+    def close(self) -> None:
+        if self._codec_ctx is not None:
+            try:
+                self._codec_ctx.close()
+            except Exception:
+                pass
+            self._codec_ctx = None
+        self._init_buffer.clear()
+
+
+def _rgba_digests(
+    fragments: list[tuple[dict[str, Any], bytes]],
+    skip: int,
+    *,
+    decoder: _IncrementalM4SDecoder | None = None,
+    flush: bool = False,
+) -> list[str]:
+    if decoder is not None:
+        return decoder.decode(fragments[-1][1], flush=flush)
+    import av
+
+    data = b"".join(part for _, part in fragments)
+    with av.open(io.BytesIO(data), format="mp4") as container:
+        return [
+            hashlib.sha256(frame.to_ndarray(format="rgba").tobytes()).hexdigest()
+            for i, frame in enumerate(container.decode(video=0))
+            if i >= skip
+        ]
+
+
+class _PauseSession:
+    """All cursors are exclusive. Replays include the initialization segment for a fresh decoder."""
+
+    def __init__(
+        self,
+        backend: PauseBackend,
+        world: str,
+        request_id: str,
+        *,
+        backend_timeout: float = _DEFAULT_STALL_TIMEOUT,
+    ):
+        self.backend = backend
+        self.world = world
+        self.request_id = request_id
+        self.backend_timeout = backend_timeout
+        self.token = secrets.token_urlsafe(32)
+        self.requested = asyncio.Event()
+        self.wake = asyncio.Event()
+        self.disconnected = False
+        self.timeout = 30.0
+        self.pending = False
+        self.attached = True
+        self.detached_at: float | None = None
+        self.abort_task: asyncio.Task[None] | None = None
+        self.ticket: Any = None
+        self.fragments: list[tuple[dict[str, Any], bytes]] = []
+        self.boundary: dict[str, Any] = {}
+        self.offset = self.committed = self.submitted = self.flushed = self.presented = 0
+        self.control_offset = 0
+        self.digest: str | None = None
+        self.sent = 0
+        self.rgba: dict[int, str] = {}
+        self._detached_outputs: AsyncGenerator[OmniRequestOutput, None] | None = None
+        self._engine_client_ref: Any = None
+        self._client_states: list[Any] = []
+        self._internal_request_ids: list[str] = []
+        self.discard_error: str | None = None
+        self.stopped: bool = False
+        self.reaping: bool = False
+        self.publishing: bool = False
+        self.published_unfence_pending: bool = False
+        self.published_receipt: dict[str, Any] | None = None
+        self.flush_before_stage: Callable[[], Awaitable[None]] | None = None
+        self._pre_recorded_trailer: dict[str, Any] | None = None
+        self._decoder = _IncrementalM4SDecoder()
+
+    def capture_client_states(self, client: Any) -> None:
+        if client is not None:
+            self._engine_client_ref = client
+        request_states = getattr(client, "request_states", None)
+        if request_states is not None and hasattr(request_states, "values"):
+            for state in list(request_states.values()):
+                if (
+                    getattr(state, "external_request_id", None) == self.request_id
+                    or getattr(state, "request_id", None) == self.request_id
+                ):
+                    if state not in self._client_states:
+                        self._client_states.append(state)
+                    internal_id = getattr(state, "request_id", None)
+                    if isinstance(internal_id, str) and internal_id not in self._internal_request_ids:
+                        self._internal_request_ids.append(internal_id)
+
+    def detach(self, outputs: AsyncGenerator[OmniRequestOutput, None], client: Any) -> None:
+        self._detached_outputs = outputs
+        self.capture_client_states(client)
+        pause_detach = getattr(client, "pause_detach", None)
+        if callable(pause_detach):
+            pause_detach(self.request_id, True)
+
+    async def unfence(self, *, complete_publish: bool = True) -> None:
+        if self._engine_client_ref is None:
+            self.published_unfence_pending = False
+            return
+        unfence = getattr(self._engine_client_ref, "unfence_pause", None)
+        unfence_res: Any = None
+        if callable(unfence):
+            sig = inspect.signature(unfence)
+            accepts_complete = "complete_publish" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+            if accepts_complete:
+                res = unfence(self.request_id, complete_publish=complete_publish, timeout=ABORT_TIMEOUT_S)
+            else:
+                res = unfence(self.request_id, timeout=ABORT_TIMEOUT_S)
+            if inspect.isawaitable(res):
+                unfence_res = await res
+            else:
+                unfence_res = res
+        already_verified = isinstance(unfence_res, Mapping) and unfence_res.get("released") is True
+        if (
+            complete_publish
+            and not already_verified
+            and callable(getattr(self._engine_client_ref, "collective_rpc", None))
+        ):
+            verify_ids = list(dict.fromkeys(self._internal_request_ids)) or [self.request_id]
+            for internal_id in verify_ids:
+                released = await _verify_request_released(
+                    self._engine_client_ref,
+                    internal_id,
+                    timeout=self.backend_timeout,
+                )
+                if released is False:
+                    raise RuntimeError(f"Worker still holds published pause request {internal_id}")
+        complete = getattr(self._engine_client_ref, "complete_pause_detach", None)
+        if callable(complete):
+            complete(self.request_id)
+        self.published_unfence_pending = False
+
+    async def close_detached(self, *, complete_publish: bool = False) -> None:
+        outputs = self._detached_outputs
+        self._detached_outputs = None
+        self._decoder.close()
+        if outputs is not None:
+            await outputs.aclose()
+        if complete_publish:
+            await self.unfence(complete_publish=True)
+
+    def needs_proxy_input(self, proxy: ProxyIngress) -> bool:
+        packets = proxy.spec.continuation_packet_frames
+        if not packets:
+            return False
+        bootstrap = proxy.spec.bootstrap_packets * proxy.spec.packet_frames
+        phase = (self.control_offset + proxy.sequence.accepted - bootstrap) % sum(packets)
+        return phase not in accumulate(packets, initial=0)
+
+    async def commit_packet(self, proxy: ProxyIngress, header: dict[str, Any], rgb: bytes) -> None:
+        packet = ProxyPacket.parse(header, rgb, spec=proxy.spec)
+        if packet.frame_start != proxy.sequence.accepted:
+            raise ValueError("Proxy packet is out of sequence")
+        proxy.sequence.validate(packet)
+        first = self.control_offset + packet.frame_start
+        end = first + packet.frame_count
+        digest = hashlib.sha256(rgb).hexdigest()
+        await self.backend.validate_controls(self.world, end, frame_start=first, frame_sha256=digest)
+        try:
+            await self.backend.commit_controls(self.world, end, frame_start=first, frame_sha256=digest)
+        except (ValueError, OverflowError) as exc:
+            raise RuntimeError(f"Control commit failed: {exc}") from exc
+
+    def cursors(self) -> dict[str, Any]:
+        return dict(
+            model_commit_cursor=self.committed,
+            encoder_submitted_cursor=self.submitted,
+            encoder_flushed_cursor=self.flushed,
+            client_sent_cursor=self.sent,
+            client_presented_cursor=self.presented,
+            accepted_control_cursor=self.boundary.get("accepted_control_cursor", 0),
+        )
+
+    async def record(self, metadata: dict[str, Any], chunk: bytes) -> None:
+        if self._pre_recorded_trailer is not None and metadata is self._pre_recorded_trailer:
+            self._pre_recorded_trailer = None
+            metadata.update(self.cursors())
+            return
+        if metadata["kind"] == "media":
+            start = metadata["source_frame_start"]
+            if start != self.submitted or metadata["source_frame_count"] != metadata["num_frames"]:
+                raise ValueError("Discontinuous model frame range")
+            self.submitted += metadata["num_frames"]
+            if metadata.get("model_commit_cursor") != self.submitted:
+                raise ValueError("Missing clean commit or mismatched decoder cursor")
+            self.committed = self.submitted
+            self.boundary = metadata.copy()
+        self.fragments.append((metadata, chunk))
+        if chunk:
+            digests = await asyncio.to_thread(
+                _rgba_digests,
+                self.fragments,
+                self.flushed - self.offset,
+                decoder=self._decoder,
+                flush=metadata["kind"] == "trailer",
+            )
+            flushed = self.flushed + len(digests)
+            if not self.flushed <= flushed <= self.submitted:
+                raise ValueError("Invalid M4S frame count")
+            self.rgba.update(enumerate(digests, self.flushed))
+            self.flushed = flushed
+        metadata.update(self.cursors())
+
+    def acknowledge(self, msg: dict[str, Any]) -> None:
+        index, digest = msg.get("last_frame_index"), msg.get("rgba_sha256")
+        if (
+            type(index) is not int
+            or msg.get("world_id", self.world) != self.world
+            or msg.get("session_token", self.token) != self.token
+            or not self.offset <= index < self.sent
+            or self.rgba.get(index) != digest
+            or index + 1 < self.presented
+            or not isinstance(digest, str)
+            or not re.fullmatch("[0-9a-f]{64}", digest)
+            or (index + 1 == self.presented and self.digest != digest)
+        ):
+            raise ValueError("Invalid presentation receipt")
+        self.presented, self.digest = index + 1, digest
+        for frame_idx in [frame_idx for frame_idx in self.rgba if frame_idx < self.presented - 1]:
+            del self.rgba[frame_idx]
+        if self.pending and self.presented == self.committed:
+            self.wake.set()
+
+    def disconnect(self) -> None:
+        self.disconnected = True
+        self.requested.set()
+        self.wake.set()
+
+    def request_stop(self, client: AsyncOmni, stop: asyncio.Event) -> asyncio.Task[None]:
+        stop.set()
+        self.stopped = True
+        self.wake.set()
+        self.requested.set()
+        self.capture_client_states(client)
+        if self.abort_task is None or (
+            self.abort_task.done() and not self.abort_task.cancelled() and self.abort_task.exception() is not None
+        ):
+            self.abort_task = asyncio.create_task(
+                abort_video_request(
+                    client,
+                    self.request_id,
+                    timeout=ABORT_TIMEOUT_S,
+                    client_states=self._client_states,
+                    internal_request_ids=self._internal_request_ids,
+                )
+            )
+        return self.abort_task
+
+    async def stage_if_ready(
+        self,
+        proxy: ProxyIngress | None,
+        *,
+        stop_event: asyncio.Event | None = None,
+    ) -> bool:
+        if (
+            self.abort_task is not None
+            or self.stopped
+            or (stop_event is not None and stop_event.is_set())
+            or not self.requested.is_set()
+            or self.committed == self.offset
+        ):
+            return False
+        if proxy is not None:
+            if proxy.sequence.consumed != proxy.sequence.accepted or proxy.sequence.ended:
+                return False
+            if self.boundary.get("proxy_packet_incomplete"):
+                raise ValueError("Cannot pause inside a paired proxy packet")
+        if not self.boundary.get("pause_boundary"):
+            return False
+        if self.flush_before_stage is not None:
+            await self.flush_before_stage()
+        if (stop_event is not None and stop_event.is_set()) or self.abort_task is not None or self.stopped:
+            return False
+        boundary = dict(
+            self.boundary,
+            rgba_by_frame=dict(self.rgba),
+            session_sha256=hashlib.sha256(self.token.encode()).hexdigest(),
+        )
+        ticket = await asyncio.wait_for(
+            self.backend.stage(self.world, self.request_id, boundary),
+            timeout=self.backend_timeout,
+        )
+        if ticket is None:
+            raise RuntimeError("Checkpoint staging returned no ticket")
+        self.ticket = ticket
+        if (stop_event is not None and stop_event.is_set()) or self.abort_task is not None or self.stopped:
+            try:
+                await asyncio.wait_for(self.backend.discard(self.ticket), timeout=self.backend_timeout)
+            except Exception as exc:
+                self.discard_error = str(exc) or type(exc).__name__
+                self.stopped = True
+                raise
+            self.ticket = None
+            return False
+        return True
+
+    def validate_drained(self) -> None:
+        if self.ticket is None or self.flushed != self.committed or self.flushed == self.offset:
+            raise RuntimeError("Incomplete checkpoint or encoder drain")
+
+    def drained(self) -> dict[str, Any]:
+        self.validate_drained()
+        self.pending = True
+        if self.presented == self.committed and self.digest is not None:
+            self.wake.set()
+        return dict(
+            type="pause_drained_pending_ack",
+            world_id=self.world,
+            request_id=self.request_id,
+            worker_resident=True,
+            **self.cursors(),
+        )
 
 
 class _SessionProgress:
@@ -96,6 +511,27 @@ class _SessionProgress:
 
     def __init__(self) -> None:
         self._last_at = time.monotonic()
+        self.pause: _PauseSession | None = None
+        self.abort_error: Exception | None = None
+        self.abort_succeeded: bool = False
+        self.abort_task: asyncio.Task[None] | None = None
+        self.internal_request_ids: list[str] = []
+
+    def capture_internal_request_ids(self, client: Any, external_request_id: str) -> None:
+        request_states = getattr(client, "request_states", None)
+        if isinstance(request_states, Mapping):
+            for state in list(request_states.values()):
+                if (
+                    getattr(state, "external_request_id", None) == external_request_id
+                    or getattr(state, "request_id", None) == external_request_id
+                ):
+                    internal_id = getattr(state, "request_id", None)
+                    if isinstance(internal_id, str) and internal_id not in self.internal_request_ids:
+                        self.internal_request_ids.append(internal_id)
+        if self.pause is not None:
+            for internal_id in self.pause._internal_request_ids:
+                if internal_id not in self.internal_request_ids:
+                    self.internal_request_ids.append(internal_id)
 
     def touch(self) -> None:
         self._last_at = time.monotonic()
@@ -117,7 +553,11 @@ class OmniStreamingVideoOutputHandler:
         *,
         allowed_local_media_path: str = "",
         proxy_spec: ProxyStreamSpec | None = None,
+        pause_backend: PauseBackend | None = None,
+        pause_ttl_s: float = _DEFAULT_PAUSE_TTL,
     ) -> None:
+        if not math.isfinite(pause_ttl_s) or pause_ttl_s <= 0:
+            raise ValueError("pause_ttl_s must be finite and positive")
         self._engine_client = engine_client
         self._model_name = model_name
         self._stage_configs = stage_configs
@@ -125,6 +565,118 @@ class OmniStreamingVideoOutputHandler:
         self._start_timeout = start_timeout
         self._proxy_spec = proxy_spec
         self._local_media_root = Path(allowed_local_media_path).resolve() if allowed_local_media_path else None
+        self._pause_backend = pause_backend
+        self._pause_ttl_s = pause_ttl_s
+        self._pending: dict[tuple[str, str], _PauseSession] = {}
+        self._active: dict[str, _PauseSession] = {}
+        self._reap_tasks: dict[tuple[str, str], asyncio.Task[None]] = {}
+
+    def _cancel_pending_reap(self, key: tuple[str, str]) -> None:
+        task = self._reap_tasks.pop(key, None)
+        try:
+            current = asyncio.current_task()
+        except RuntimeError:
+            current = None
+        if task is not None and task is not current and not task.done():
+            task.cancel()
+
+    def _schedule_pending_reap(self, key: tuple[str, str], pause: _PauseSession) -> None:
+        self._cancel_pending_reap(key)
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _reap_after_ttl() -> None:
+            try:
+                while key in self._pending and self._pending.get(key) is pause:
+                    if pause.attached or pause.detached_at is None:
+                        return
+                    remaining = self._pause_ttl_s - (time.monotonic() - pause.detached_at)
+                    if remaining > 0:
+                        await asyncio.sleep(remaining)
+                    if key not in self._pending or self._pending.get(key) is not pause or pause.attached:
+                        return
+                    await self._reap_expired_pauses()
+                    if key not in self._pending:
+                        return
+                    await asyncio.sleep(self._pause_ttl_s)
+            except asyncio.CancelledError:
+                return
+            finally:
+                if self._reap_tasks.get(key) is asyncio.current_task():
+                    self._reap_tasks.pop(key, None)
+
+        self._reap_tasks[key] = loop.create_task(_reap_after_ttl())
+
+    async def close(self) -> None:
+        tasks = list(self._reap_tasks.values())
+        self._reap_tasks.clear()
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    def is_draining(self, world_id: str) -> bool:
+        session = self._active.get(world_id)
+        return bool(session and session.requested.is_set()) or any(
+            key[0] == world_id and (pause.ticket is not None or pause.published_unfence_pending)
+            for key, pause in self._pending.items()
+        )
+
+    async def _reap_expired_pauses(self) -> None:
+        now = time.monotonic()
+        expired = [
+            (key, pause)
+            for key, pause in list(self._pending.items())
+            if (
+                not pause.attached
+                and not pause.reaping
+                and pause.detached_at is not None
+                and now - pause.detached_at >= self._pause_ttl_s
+            )
+        ]
+        for key, pause in expired:
+            if pause.attached or pause.reaping:
+                continue
+            pause.reaping = True
+            pause.stopped = True
+            abort_ok = False
+            discard_ok = False
+            try:
+                try:
+                    await abort_video_request(
+                        self._engine_client,
+                        pause.request_id,
+                        timeout=ABORT_TIMEOUT_S,
+                        client_states=pause._client_states,
+                        internal_request_ids=pause._internal_request_ids,
+                    )
+                    abort_ok = True
+                except Exception:
+                    logger.warning("Failed to abort expired paused request %s", pause.request_id, exc_info=True)
+                try:
+                    await pause.close_detached()
+                except Exception:
+                    logger.debug("Failed to close detached stream for %s", pause.request_id, exc_info=True)
+                if pause.ticket is not None:
+                    try:
+                        await asyncio.wait_for(pause.backend.discard(pause.ticket), timeout=self._stall_timeout)
+                    except Exception:
+                        logger.warning("Failed to discard expired pause ticket for %s", pause.world, exc_info=True)
+                    else:
+                        pause.ticket = None
+                        discard_ok = True
+                else:
+                    discard_ok = True
+            finally:
+                if abort_ok and discard_ok:
+                    self._pending.pop(key, None)
+                    self._cancel_pending_reap(key)
+                else:
+                    pause.reaping = False
+                    pause.detached_at = time.monotonic()
 
     async def warmup(self, request_path: str, *, timeout: float = 180.0) -> None:
         """Drain a configured generation and its encoder before HTTP admission.
@@ -174,6 +726,348 @@ class OmniStreamingVideoOutputHandler:
                     await self._abort_request(request_id)
         logger.info("Streaming video startup warmup completed in %.2f seconds", time.monotonic() - started)
 
+    async def _finish_pause(
+        self,
+        websocket: WebSocketTransport,
+        pause: _PauseSession,
+        send_lock: asyncio.Lock,
+        stop: asyncio.Event,
+        *,
+        replay: bool = False,
+        first_chunk: int = 0,
+        reconnected: bool = False,
+    ) -> None:
+        key = pause.world, pause.token
+        drained: dict[str, Any] | None = None
+        recv_task: asyncio.Task[None] | None = None
+
+        async def _receive_replay_commands() -> None:
+            while not stop.is_set():
+                try:
+                    raw = await websocket.receive_text()
+                except WebSocketDisconnect:
+                    pause.disconnect()
+                    return
+                if len(raw) > _MAX_CONTROL_MESSAGE_SIZE:
+                    raise ValueError("control message too large")
+                msg = json.loads(raw)
+                if not isinstance(msg, dict):
+                    raise ValueError("Expected a presentation receipt")
+                if msg.get("type") == "session.stop":
+                    stop.set()
+                    pause.stopped = True
+                    pause.wake.set()
+                    return
+                if msg.get("type") != "client.present_ack":
+                    raise ValueError("Expected client.present_ack")
+                if pause.published_unfence_pending or pause.wake.is_set():
+                    continue
+                pause.acknowledge(msg)
+
+        async def _ensure_recv_task() -> None:
+            nonlocal recv_task
+            if (replay or reconnected) and not stop.is_set() and recv_task is None:
+                recv_task = asyncio.create_task(_receive_replay_commands())
+                await asyncio.sleep(0)
+                if recv_task.done() and not stop.is_set():
+                    exc = recv_task.exception()
+                    if exc is not None:
+                        raise exc
+
+        async def _run_stop() -> None:
+            pause.stopped = True
+            abort_exc: BaseException | None = None
+            discard_exc: BaseException | None = None
+            try:
+                try:
+                    await asyncio.shield(pause.request_stop(self._engine_client, stop))
+                except BaseException as exc:
+                    abort_exc = exc
+            finally:
+                try:
+                    await pause.close_detached()
+                except BaseException as exc:
+                    if abort_exc is None:
+                        abort_exc = exc
+                if pause.ticket is not None:
+                    try:
+                        await asyncio.wait_for(
+                            pause.backend.discard(pause.ticket),
+                            timeout=self._stall_timeout,
+                        )
+                    except BaseException as exc:
+                        pause.discard_error = str(exc) or type(exc).__name__
+                        discard_exc = exc
+                    else:
+                        pause.ticket = None
+            if abort_exc is not None:
+                raise abort_exc
+            if discard_exc is not None:
+                raise discard_exc
+            self._pending.pop(key, None)
+            self._cancel_pending_reap(key)
+            with suppress(asyncio.TimeoutError, WebSocketDisconnect, OSError):
+                await asyncio.wait_for(
+                    self._send_json(websocket, {"type": "session.done", "stopped": True}, send_lock),
+                    timeout=1.0,
+                )
+
+        try:
+            if pause.stopped:
+                stop.set()
+            elif pause.published_unfence_pending:
+                self._pending[key] = pause
+                await _ensure_recv_task()
+                pause.publishing = True
+                try:
+                    await pause.close_detached(complete_publish=True)
+                finally:
+                    pause.publishing = False
+                if stop.is_set() or pause.stopped:
+                    stop.set()
+                    await _run_stop()
+                    return
+                self._pending.pop(key, None)
+                self._cancel_pending_reap(key)
+                receipt = pause.published_receipt or pause.cursors()
+                with suppress(asyncio.TimeoutError, WebSocketDisconnect, OSError):
+                    await asyncio.wait_for(
+                        self._send_json(
+                            websocket,
+                            dict(
+                                type="session.done",
+                                paused=True,
+                                stopped=False,
+                                request_id=pause.request_id,
+                                **receipt,
+                            ),
+                            send_lock,
+                        ),
+                        timeout=1.0,
+                    )
+                return
+            if pause.ticket is None and not stop.is_set():
+                self._pending[key] = pause
+                try:
+                    with anyio.fail_after(pause.timeout):
+                        while not stop.is_set():
+                            raw = await websocket.receive_text()
+                            if len(raw) > _MAX_CONTROL_MESSAGE_SIZE:
+                                raise ValueError("control message too large")
+                            msg = json.loads(raw)
+                            if not isinstance(msg, dict) or msg.get("type") != "session.stop":
+                                raise ValueError("Checkpoint was discarded; only session.stop is valid")
+                            stop.set()
+                except asyncio.TimeoutError:
+                    with suppress(asyncio.TimeoutError, WebSocketDisconnect, OSError):
+                        await asyncio.wait_for(
+                            self._send_json(
+                                websocket,
+                                {"type": "error", "message": "Timed out waiting for session.stop"},
+                                send_lock,
+                            ),
+                            timeout=1.0,
+                        )
+                    return
+
+            if pause.ticket is not None:
+                pause.validate_drained()
+            if key not in self._pending:
+                await self._reap_expired_pauses()
+            self._pending[key] = pause
+            if pause.disconnected and not stop.is_set():
+                pause.drained()
+                return
+
+            if replay and not stop.is_set():
+                await _ensure_recv_task()
+                deadline = time.monotonic() + pause.timeout
+
+                async def _send_replay_fragment(meta: dict[str, Any], data: bytes, timeout: float) -> None:
+                    replay_meta = {**meta, "replay": True}
+                    frag_deadline = time.monotonic() + timeout
+                    await asyncio.wait_for(websocket.send_json(replay_meta), timeout=timeout)
+                    rem = max(0.0, frag_deadline - time.monotonic())
+                    if rem <= 0:
+                        raise asyncio.TimeoutError()
+                    await asyncio.wait_for(websocket.send_bytes(data), timeout=rem)
+
+                async def _send_replay() -> None:
+                    nonlocal drained
+
+                    def _remaining() -> float:
+                        rem = max(0.0, deadline - time.monotonic())
+                        if rem <= 0:
+                            raise asyncio.TimeoutError()
+                        return rem
+
+                    await asyncio.wait_for(
+                        websocket.send_json(
+                            dict(
+                                type="video.resume",
+                                request_id=pause.request_id,
+                                world_id=pause.world,
+                                worker_resident=True,
+                                first_chunk=first_chunk,
+                                **pause.cursors(),
+                            ),
+                        ),
+                        timeout=_remaining(),
+                    )
+                    for metadata, chunk in pause.fragments[first_chunk:]:
+                        if stop.is_set():
+                            return
+                        await _send_replay_fragment(metadata, chunk, _remaining())
+                        pause.sent = max(pause.sent, metadata["encoder_flushed_cursor"])
+                    if not stop.is_set():
+                        drained_payload = pause.drained()
+                        drained = drained_payload
+                        await asyncio.wait_for(
+                            websocket.send_json(drained_payload),
+                            timeout=_remaining(),
+                        )
+
+                if not stop.is_set():
+                    replay_task = asyncio.create_task(_send_replay())
+                    stop_waiter = asyncio.create_task(stop.wait())
+                    replay_timed_out = False
+                    try:
+                        while not replay_task.done() and not stop.is_set():
+                            assert recv_task is not None
+                            done, _ = await asyncio.wait(
+                                {replay_task, recv_task, stop_waiter},
+                                return_when=asyncio.FIRST_COMPLETED,
+                            )
+                            if stop.is_set():
+                                break
+                            if recv_task in done:
+                                exc = recv_task.exception()
+                                if exc is not None:
+                                    raise exc
+                                if pause.disconnected:
+                                    break
+                                await asyncio.wait({replay_task, stop_waiter}, return_when=asyncio.FIRST_COMPLETED)
+                                break
+                        if replay_task.done() and not stop.is_set():
+                            await replay_task
+                        await asyncio.sleep(0)
+                    except asyncio.TimeoutError:
+                        replay_timed_out = True
+                    finally:
+                        stop_waiter.cancel()
+                        if not replay_task.done():
+                            replay_task.cancel()
+                        await asyncio.gather(stop_waiter, replay_task, return_exceptions=True)
+                    if replay_timed_out:
+                        timeout_payload = drained if drained is not None else pause.drained()
+                        with suppress(asyncio.TimeoutError, WebSocketDisconnect, OSError):
+                            await asyncio.wait_for(
+                                self._send_json(websocket, {**timeout_payload, "ack_timeout": True}, send_lock),
+                                timeout=1.0,
+                            )
+                        return
+            elif not replay and not stop.is_set():
+                await _ensure_recv_task()
+                drained = pause.drained()
+                try:
+                    await asyncio.wait_for(self._send_json(websocket, drained, send_lock), timeout=pause.timeout)
+                except asyncio.TimeoutError:
+                    with suppress(asyncio.TimeoutError, WebSocketDisconnect, OSError):
+                        await asyncio.wait_for(
+                            self._send_json(websocket, {**drained, "ack_timeout": True}, send_lock),
+                            timeout=1.0,
+                        )
+                    return
+
+            if not stop.is_set() and not pause.disconnected:
+                try:
+                    with anyio.fail_after(pause.timeout):
+                        if recv_task is not None:
+                            if not pause.wake.is_set():
+                                wake_waiter = asyncio.create_task(pause.wake.wait())
+                                try:
+                                    done, _ = await asyncio.wait(
+                                        {recv_task, wake_waiter},
+                                        return_when=asyncio.FIRST_COMPLETED,
+                                    )
+                                    if recv_task in done and not stop.is_set():
+                                        exc = recv_task.exception()
+                                        if exc is not None:
+                                            raise exc
+                                finally:
+                                    wake_waiter.cancel()
+                                    await asyncio.gather(wake_waiter, return_exceptions=True)
+                        else:
+                            await pause.wake.wait()
+                except asyncio.TimeoutError:
+                    timeout_payload = drained if drained is not None else pause.drained()
+                    with suppress(asyncio.TimeoutError, WebSocketDisconnect, OSError):
+                        await asyncio.wait_for(
+                            self._send_json(websocket, {**timeout_payload, "ack_timeout": True}, send_lock),
+                            timeout=1.0,
+                        )
+                    return
+
+            if stop.is_set() or pause.stopped:
+                await _run_stop()
+            elif not pause.disconnected and pause.presented == pause.committed and pause.digest:
+                receipt = dict(
+                    **pause.cursors(),
+                    rgba_sha256=pause.digest,
+                    last_frame_index=pause.presented - 1,
+                    world_id=pause.world,
+                    session_sha256=hashlib.sha256(pause.token.encode()).hexdigest(),
+                    worker_resident=True,
+                )
+                pause.publishing = True
+                try:
+                    await asyncio.wait_for(
+                        pause.backend.publish(pause.ticket, receipt),
+                        timeout=self._stall_timeout,
+                    )
+                    if stop.is_set() or pause.stopped:
+                        stop.set()
+                        await _run_stop()
+                        return
+                    pause.ticket = None
+                    pause.published_receipt = receipt
+                    pause.published_unfence_pending = True
+                    await pause.close_detached(complete_publish=True)
+                    if stop.is_set() or pause.stopped:
+                        stop.set()
+                        await _run_stop()
+                        return
+                finally:
+                    pause.publishing = False
+                self._pending.pop(key, None)
+                self._cancel_pending_reap(key)
+                with suppress(asyncio.TimeoutError, WebSocketDisconnect, OSError):
+                    await asyncio.wait_for(
+                        self._send_json(
+                            websocket,
+                            dict(
+                                type="session.done",
+                                paused=True,
+                                stopped=False,
+                                request_id=pause.request_id,
+                                **receipt,
+                            ),
+                            send_lock,
+                        ),
+                        timeout=1.0,
+                    )
+        except WebSocketDisconnect:
+            pause.disconnect()
+        finally:
+            if recv_task is not None and not recv_task.done():
+                recv_task.cancel()
+            pause.attached = False
+            pause.detached_at = time.monotonic()
+            if key in self._pending:
+                self._schedule_pending_reap(key, pause)
+            if recv_task is not None:
+                await asyncio.gather(recv_task, return_exceptions=True)
+
     async def handle_session(self, websocket: WebSocket) -> None:
         transport = WebSocketTransport(websocket)
         if "vllm.video.timeline.v1" in getattr(websocket, "scope", {}).get("subprotocols", ()):
@@ -210,8 +1104,11 @@ class OmniStreamingVideoOutputHandler:
         # Single-slot stamp shared with the control loop: when session.stop was
         # received, so session.done can report the cancellation response latency.
         stop_received_at: list[float] = []
+        pause = None
+        progress: _SessionProgress | None = None
 
         try:
+            await self._reap_expired_pauses()
             start = await self._receive_start(transport)
             if start is None:
                 return
@@ -246,6 +1143,36 @@ class OmniStreamingVideoOutputHandler:
 
             request_id = f"video_stream-{uuid.uuid4().hex}"
             progress = _SessionProgress()
+            if self._pause_backend is not None:
+                extra = dict(request.extra_params or {})
+                world = extra.get("world_id", request_id)
+                if not isinstance(world, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", world):
+                    raise ValueError("Invalid world_id")
+                if self.is_draining(world):
+                    raise ValueError("World has a pending drain. Use session.reconnect")
+                if world in self._active:
+                    raise ValueError("World already has an active session")
+                if len(self._pending) >= _MAX_PENDING_PAUSES:
+                    raise ValueError("Too many pending paused worlds")
+                pause = progress.pause = _PauseSession(
+                    self._pause_backend, world, request_id, backend_timeout=self._stall_timeout
+                )
+                self._active[world] = pause
+                if type(extra.get("restore", False)) is not bool:
+                    raise ValueError("restore must be boolean")
+                if extra.get("restore"):
+                    saved = self._pause_backend.restore_boundary(world)
+                    for key in ("generation", "commit_epoch"):
+                        if extra.setdefault(key, saved[key]) != saved[key]:
+                            raise ValueError("Stale restore boundary")
+                    pause.offset = pause.presented = saved["client_presented_cursor"]
+                    pause.sent = pause.presented
+                    pause.control_offset = saved["accepted_control_cursor"]
+                    pause.committed = pause.submitted = pause.flushed = pause.offset
+                    pause.boundary = saved
+                else:
+                    await asyncio.wait_for(self._pause_backend.start_controls(world), timeout=self._stall_timeout)
+                request.extra_params = dict(extra, world_id=world, stream_request_id=request_id)
             await asyncio.wait_for(
                 self._send_json(
                     transport,
@@ -254,6 +1181,7 @@ class OmniStreamingVideoOutputHandler:
                         "request_id": request_id,
                         "format": output_format,
                         "config": self._public_start_config(request),
+                        **({"world_id": pause.world, "session_token": pause.token, **pause.cursors()} if pause else {}),
                         **({"proxy": proxy.start_metadata()} if proxy is not None else {}),
                     },
                     send_lock,
@@ -263,7 +1191,16 @@ class OmniStreamingVideoOutputHandler:
             progress.touch()
 
             response_task = asyncio.create_task(
-                self._control_response_loop(transport, response_queue, send_lock, stop_event, request_id, idle_timeout)
+                self._control_response_loop(
+                    transport,
+                    response_queue,
+                    send_lock,
+                    stop_event,
+                    request_id,
+                    idle_timeout,
+                    pause=pause,
+                    progress=progress,
+                )
             )
             interaction_delivery_task = asyncio.create_task(
                 self._interaction_delivery_loop(
@@ -305,19 +1242,65 @@ class OmniStreamingVideoOutputHandler:
                         stopped = True
                         break
 
+                    metadata["transport_chunk_index"] = chunks_sent
+                    if pause is not None:
+                        await pause.record(metadata, chunk)
+
                     async def send_chunk() -> None:
                         async with send_lock:
-                            metadata["transport_chunk_index"] = chunks_sent
                             await transport.send_json(metadata)
                             await transport.send_bytes(chunk)
+                            if pause is not None:
+                                pause.sent = max(pause.sent, pause.flushed)
 
-                    await asyncio.wait_for(send_chunk(), timeout=idle_timeout)
+                    if pause is None or not pause.disconnected:
+                        try:
+                            await asyncio.wait_for(
+                                send_chunk(), timeout=idle_timeout or (self._stall_timeout if pause else None)
+                            )
+                        except (WebSocketDisconnect, OSError, asyncio.TimeoutError):
+                            if pause is not None and pause.requested.is_set():
+                                pause.disconnect()
+                            else:
+                                stop_event.set()
+                                await self._abort_request(
+                                    request_id,
+                                    progress=progress,
+                                    client_states=pause._client_states if pause else (),
+                                )
+                                raise
                     chunks_sent += 1
                     progress.touch()
                     if proxy is not None and "source_frames_consumed" in metadata:
-                        if proxy.sequence.consume(metadata["source_frames_consumed"]):
+                        if proxy.sequence.consume(metadata["source_frames_consumed"]) and not (
+                            pause and pause.requested.is_set()
+                        ):
                             response_queue.put_nowait(proxy.credit_message())
 
+            if pause is not None and pause.abort_task is not None:
+                await asyncio.shield(pause.abort_task)
+            if pause is not None and pause.ticket is not None:
+                if stop_event.is_set():
+                    pause.stopped = True
+                    try:
+                        await pause.close_detached()
+                    finally:
+                        try:
+                            await asyncio.wait_for(pause.backend.discard(pause.ticket), timeout=self._stall_timeout)
+                        except Exception as exc:
+                            pause.discard_error = str(exc) or type(exc).__name__
+                            raise
+                        else:
+                            pause.ticket = None
+                            if progress.abort_error is None and (
+                                pause.abort_task is None
+                                or (pause.abort_task.done() and pause.abort_task.exception() is None)
+                            ):
+                                self._pending.pop((pause.world, pause.token), None)
+                else:
+                    await self._finish_pause(transport, pause, send_lock, stop_event)
+                    generation_done = True
+                    return
             if not stop_event.is_set():
 
                 async def drain_controls() -> None:
@@ -340,6 +1323,14 @@ class OmniStreamingVideoOutputHandler:
                     drain_task.cancel()
                     stop_task.cancel()
                     await asyncio.gather(drain_task, stop_task, return_exceptions=True)
+            if pause is not None and pause.discard_error is not None:
+                await self._send_error(transport, f"Checkpoint discard failed: {pause.discard_error}")
+                return
+            if progress.abort_task is not None:
+                await asyncio.shield(progress.abort_task)
+            if (stopped or stop_event.is_set()) and progress.abort_error is not None:
+                await self._send_error(transport, f"Video abort failed: {progress.abort_error}")
+                return
             generation_done = True
             await asyncio.wait_for(
                 self._send_json(
@@ -349,6 +1340,7 @@ class OmniStreamingVideoOutputHandler:
                         "request_id": request_id,
                         "chunks": chunks_sent,
                         "stopped": stopped or stop_event.is_set(),
+                        **(pause.cursors() if pause else {}),
                         **({"stop_latency_s": time.monotonic() - stop_received_at[0]} if stop_received_at else {}),
                     },
                     send_lock,
@@ -358,7 +1350,19 @@ class OmniStreamingVideoOutputHandler:
         except WebSocketDisconnect:
             logger.info("Streaming video output: client disconnected")
         except Exception as e:
+            if pause is not None and pause.abort_task is not None and pause.abort_task.done():
+                if pause.abort_task.exception() is not None:
+                    await self._send_error(transport, f"Video abort failed: {pause.abort_task.exception()}")
+                    return
             if stop_event.is_set():
+                if pause is not None and pause.discard_error is not None:
+                    await self._send_error(transport, f"Checkpoint discard failed: {pause.discard_error}")
+                    return
+                if progress is not None and progress.abort_task is not None:
+                    await asyncio.shield(progress.abort_task)
+                if request_id is not None and progress is not None and progress.abort_error is not None:
+                    await self._send_error(transport, f"Video abort failed: {progress.abort_error}")
+                    return
                 try:
                     await asyncio.wait_for(
                         self._send_json(
@@ -404,8 +1408,59 @@ class OmniStreamingVideoOutputHandler:
                 if response_task is not None:
                     response_task.cancel()
                     await asyncio.gather(response_task, return_exceptions=True)
-                if request_id is not None and not generation_done:
-                    await self._abort_request(request_id)
+                if progress is not None and progress.abort_task is not None:
+                    await asyncio.gather(progress.abort_task, return_exceptions=True)
+                if pause is not None and pause.abort_task is not None:
+                    await asyncio.gather(pause.abort_task, return_exceptions=True)
+                elif (
+                    request_id is not None
+                    and not generation_done
+                    and progress is not None
+                    and not progress.abort_succeeded
+                    and progress.abort_error is None
+                    and not (pause and pause.pending)
+                ):
+                    await self._abort_request(
+                        request_id,
+                        progress=progress,
+                        client_states=pause._client_states if pause else (),
+                    )
+                if pause is not None:
+                    self._active.pop(pause.world, None)
+                    abort_failed = (progress is not None and progress.abort_error is not None) or (
+                        pause.abort_task is not None
+                        and pause.abort_task.done()
+                        and not pause.abort_task.cancelled()
+                        and pause.abort_task.exception() is not None
+                    )
+                    if not pause.pending and pause.ticket is not None:
+                        pause.stopped = True
+                        try:
+                            await pause.close_detached()
+                        finally:
+                            try:
+                                await asyncio.wait_for(pause.backend.discard(pause.ticket), timeout=self._stall_timeout)
+                            except Exception as exc:
+                                pause.discard_error = str(exc) or type(exc).__name__
+                            else:
+                                pause.ticket = None
+                                if not abort_failed:
+                                    self._pending.pop((pause.world, pause.token), None)
+                                    self._cancel_pending_reap((pause.world, pause.token))
+                        if (pause.world, pause.token) in self._pending:
+                            pause.attached = False
+                            pause.detached_at = time.monotonic()
+                            self._schedule_pending_reap((pause.world, pause.token), pause)
+                    elif not pause.pending:
+                        await pause.close_detached()
+                        if abort_failed and (pause.world, pause.token) in self._pending:
+                            pause.stopped = True
+                            pause.attached = False
+                            pause.detached_at = time.monotonic()
+                            self._schedule_pending_reap((pause.world, pause.token), pause)
+                        elif not abort_failed:
+                            self._pending.pop((pause.world, pause.token), None)
+                            self._cancel_pending_reap((pause.world, pause.token))
 
     async def _handle_timeline(self, websocket: WebSocket, request: VideoGenerationRequest) -> None:
         from vllm_omni.diffusion.models.hy_nomas.processing_hy_nomas import normalize_request
@@ -514,6 +1569,35 @@ class OmniStreamingVideoOutputHandler:
             await self._send_error(websocket, "session.start must be a JSON object")
             return None
 
+        if msg.get("type") == "session.reconnect":
+            world, token = msg.get("world_id"), msg.get("session_token")
+            pause = self._pending.get((world, token)) if isinstance(world, str) and isinstance(token, str) else None
+            if pause is None or pause.attached or pause.reaping or pause.stopped:
+                await self._send_error(websocket, "No detached pending pause for this world and token")
+                return None
+            first = msg.get("first_chunk", 0)
+            if (
+                type(first) is not int
+                or not 0 <= first <= len(pause.fragments)
+                or (first and pause.fragments[first - 1][0]["encoder_flushed_cursor"] > pause.presented)
+            ):
+                await self._send_error(websocket, "Invalid replay cursor")
+                return None
+            pause.sent = pause.presented
+            pause.attached = True
+            pause.disconnected = False
+            pause.wake.clear()
+            self._cancel_pending_reap((pause.world, pause.token))
+            await self._finish_pause(
+                websocket,
+                pause,
+                asyncio.Lock(),
+                asyncio.Event(),
+                replay=pause.ticket is not None,
+                first_chunk=first,
+                reconnected=True,
+            )
+            return None
         if msg.get("type") != "session.start":
             await self._send_error(websocket, f"Expected session.start, got: {msg.get('type')}")
             return None
@@ -524,6 +1608,8 @@ class OmniStreamingVideoOutputHandler:
             await self._send_error(websocket, str(e))
             return None
 
+        if self._pause_backend is not None and "world_id" in msg:
+            msg["extra_params"] = dict(msg.get("extra_params") or {}, world_id=msg.pop("world_id"))
         request_data = self._coerce_request_data(msg)
         try:
             request = VideoGenerationRequest(**request_data)
@@ -616,6 +1702,8 @@ class OmniStreamingVideoOutputHandler:
         stop_event: asyncio.Event,
         request_id: str,
         timeout: float | None,
+        pause: _PauseSession | None = None,
+        progress: _SessionProgress | None = None,
     ) -> None:
         try:
             while True:
@@ -624,9 +1712,24 @@ class OmniStreamingVideoOutputHandler:
                     await asyncio.wait_for(self._send_json(websocket, payload, send_lock), timeout=timeout)
                 finally:
                     response_queue.task_done()
+        except (WebSocketDisconnect, OSError, asyncio.TimeoutError):
+            if pause is not None and pause.requested.is_set():
+                pause.disconnect()
+                return
+            stop_event.set()
+            await self._abort_request(
+                request_id,
+                progress=progress,
+                client_states=pause._client_states if pause else (),
+            )
         except Exception:
             stop_event.set()
-            await self._abort_request(request_id)
+            await self._abort_request(
+                request_id,
+                progress=progress,
+                client_states=pause._client_states if pause else (),
+            )
+            raise
 
     @staticmethod
     async def _send_json(
@@ -655,9 +1758,14 @@ class OmniStreamingVideoOutputHandler:
     ) -> None:
         try:
             while not stop_event.is_set():
-                if progress.stalled_for(self._stall_timeout):
+                pause = progress.pause
+                if progress.stalled_for(self._stall_timeout) and not (pause and pause.requested.is_set()):
                     stop_event.set()
-                    await self._abort_request(request_id)
+                    await self._abort_request(
+                        request_id,
+                        progress=progress,
+                        client_states=pause._client_states if pause else (),
+                    )
                     await self._send_error(
                         websocket,
                         "Stall timeout: no generation progress",
@@ -672,8 +1780,15 @@ class OmniStreamingVideoOutputHandler:
                 except (WebSocketDisconnect, KeyError) as exc:
                     if isinstance(exc, KeyError):
                         await self._send_error(websocket, "Expected a JSON control message", send_lock=send_lock)
+                    elif pause is not None and pause.requested.is_set():
+                        pause.disconnect()
+                        return
                     stop_event.set()
-                    await self._abort_request(request_id)
+                    await self._abort_request(
+                        request_id,
+                        progress=progress,
+                        client_states=pause._client_states if pause else (),
+                    )
                     return
 
                 if raw is None:
@@ -706,23 +1821,81 @@ class OmniStreamingVideoOutputHandler:
                 if msg_type == "session.stop":
                     if not stop_received_at:
                         stop_received_at.append(time.monotonic())
-                    await self._abort_request(request_id)
+                    if pause is not None:
+                        pause.request_stop(self._engine_client, stop_event)
+                        return
                     stop_event.set()
+                    if progress.abort_task is None:
+                        progress.abort_task = asyncio.create_task(self._abort_request(request_id, progress=progress))
+                    await asyncio.shield(progress.abort_task)
                     return
+                if msg_type == "session.pause":
+                    timeout = msg.get("ack_timeout_s", 30)
+                    if (
+                        pause is None
+                        or (proxy is not None and (not proxy.bootstrap_ready.is_set() or proxy.sequence.ended))
+                        or msg.get("drain") is not True
+                        or type(timeout) not in (int, float)
+                        or not 0 < timeout < math.inf
+                    ):
+                        response_queue.put_nowait({"type": "error", "message": "Invalid or unsupported drain pause"})
+                        continue
+                    if not pause.requested.is_set():
+                        if proxy is not None and pause.needs_proxy_input(proxy):
+                            response_queue.put_nowait(
+                                {
+                                    "type": "error",
+                                    "message": "Append more proxy frames before pausing a partial paired packet",
+                                }
+                            )
+                            continue
+                        pause.timeout = timeout
+                        pause.requested.set()
+                        progress.touch()
+                    continue
+                if msg_type == "client.present_ack" and pause is not None:
+                    try:
+                        pause.acknowledge(msg)
+                    except ValueError as exc:
+                        response_queue.put_nowait({"type": "error", "message": str(exc)})
+                    continue
                 if msg_type == "session.ping":
                     progress.touch()
                     response_queue.put_nowait({"type": "session.pong"})
                     continue
+                if pause is not None and pause.requested.is_set():
+                    if msg_type == "session.proxy.append":
+                        await asyncio.wait_for(websocket.receive_bytes(), timeout=self._start_timeout)
+                    response_queue.put_nowait({"type": "error", "message": "Session is draining"})
+                    continue
                 if msg_type == "session.proxy.append" and proxy is not None:
                     try:
                         rgb = await asyncio.wait_for(websocket.receive_bytes(), timeout=self._start_timeout)
+                    except (asyncio.TimeoutError, WebSocketDisconnect, KeyError):
+                        stop_event.set()
+                        await self._abort_request(
+                            request_id,
+                            progress=progress,
+                            client_states=pause._client_states if pause else (),
+                        )
+                        return
+                    try:
+                        if pause is not None:
+                            with anyio.fail_after(self._stall_timeout):
+                                await pause.commit_packet(proxy, msg, rgb)
                         packet = proxy.receive(msg, rgb)
                     except (ValueError, OverflowError) as exc:
                         await self._send_error(websocket, str(exc), send_lock=send_lock, response_queue=response_queue)
                         continue
-                    except (asyncio.TimeoutError, WebSocketDisconnect, KeyError):
+                    except Exception as exc:
+                        logger.exception("Streaming control transaction failed for %s", request_id)
+                        await self._send_error(websocket, f"Control transaction failed: {exc}", send_lock=send_lock)
+                        await self._abort_request(
+                            request_id,
+                            progress=progress,
+                            client_states=pause._client_states if pause else (),
+                        )
                         stop_event.set()
-                        await self._abort_request(request_id)
                         return
                     if packet is not None:
                         interaction_queue.put_nowait(proxy.interaction_prompt(packet))
@@ -763,7 +1936,11 @@ class OmniStreamingVideoOutputHandler:
                             websocket, "Failed to update playback", send_lock=send_lock, response_queue=response_queue
                         )
                         stop_event.set()
-                        await self._abort_request(request_id)
+                        await self._abort_request(
+                            request_id,
+                            progress=progress,
+                            client_states=pause._client_states if pause else (),
+                        )
                         return
                     progress.touch()
                     continue
@@ -785,10 +1962,24 @@ class OmniStreamingVideoOutputHandler:
                     websocket, f"Unknown message type: {msg_type}", send_lock=send_lock, response_queue=response_queue
                 )
 
+        except (WebSocketDisconnect, OSError, asyncio.TimeoutError):
+            if progress.pause is not None and progress.pause.requested.is_set():
+                progress.pause.disconnect()
+                return
+            stop_event.set()
+            await self._abort_request(
+                request_id,
+                progress=progress,
+                client_states=progress.pause._client_states if progress.pause else (),
+            )
         except asyncio.QueueFull:
             if not stop_event.is_set():
                 stop_event.set()
-                await self._abort_request(request_id)
+                await self._abort_request(
+                    request_id,
+                    progress=progress,
+                    client_states=progress.pause._client_states if progress.pause else (),
+                )
             await self._send_error(
                 websocket, "control response queue is full", code="control_queue_full", send_lock=send_lock
             )
@@ -825,7 +2016,11 @@ class OmniStreamingVideoOutputHandler:
             )
             if proxy is not None:
                 stop_event.set()
-                await self._abort_request(request_id)
+                await self._abort_request(
+                    request_id,
+                    progress=progress,
+                    client_states=progress.pause._client_states if progress.pause else (),
+                )
 
         try:
             while True:
@@ -866,14 +2061,22 @@ class OmniStreamingVideoOutputHandler:
                         )
                         if proxy is not None:
                             stop_event.set()
-                            await self._abort_request(request_id)
+                            await self._abort_request(
+                                request_id,
+                                progress=progress,
+                                client_states=progress.pause._client_states if progress.pause else (),
+                            )
                             return
                 finally:
                     interaction_queue.task_done()
 
         except asyncio.QueueFull:
             stop_event.set()
-            await self._abort_request(request_id)
+            await self._abort_request(
+                request_id,
+                progress=progress,
+                client_states=progress.pause._client_states if progress.pause else (),
+            )
 
     async def _release_interaction_reservation(self, request_id: str, event_id: str, track_playback: bool) -> None:
         if not track_playback:
@@ -900,15 +2103,30 @@ class OmniStreamingVideoOutputHandler:
             await self._release_interaction_reservation(request_id, interaction["event_id"], track_playback)
             interaction_queue.task_done()
 
-    async def _abort_request(self, request_id: str) -> None:
+    async def _abort_request(
+        self,
+        request_id: str,
+        *,
+        progress: _SessionProgress | None = None,
+        client_states: Iterable[Any] = (),
+    ) -> None:
+        if progress is not None:
+            progress.capture_internal_request_ids(self._engine_client, request_id)
         try:
-            # Bound both the coroutine and the executor thread waiting for the
-            # orchestrator acknowledgement, including inside shielded cleanup.
-            await asyncio.wait_for(
-                self._engine_client.abort(request_id, timeout=ABORT_TIMEOUT_S),
+            await abort_video_request(
+                self._engine_client,
+                request_id,
                 timeout=ABORT_TIMEOUT_S,
+                client_states=client_states,
+                internal_request_ids=progress.internal_request_ids if progress is not None else (),
             )
-        except Exception:
+            if progress is not None:
+                progress.abort_error = None
+                progress.abort_succeeded = True
+        except Exception as exc:
+            if progress is not None:
+                progress.abort_error = exc
+                progress.abort_succeeded = False
             logger.debug("Failed to abort streaming video request %s", request_id, exc_info=True)
 
     async def _handle_interaction(
@@ -1090,7 +2308,11 @@ class OmniStreamingVideoOutputHandler:
             interaction_event_ids.discard(event_id)
             await self._release_interaction_reservation(request_id, event_id, reservation_attempted)
             stop_event.set()
-            await self._abort_request(request_id)
+            await self._abort_request(
+                request_id,
+                progress=progress,
+                client_states=progress.pause._client_states if progress.pause else (),
+            )
             await self._send_error(
                 websocket,
                 "interaction queue is full",
@@ -1121,6 +2343,187 @@ class OmniStreamingVideoOutputHandler:
             return
 
         progress.touch()
+
+    async def _until_stop(
+        self, outputs: AsyncGenerator[OmniRequestOutput, None], stop_event: asyncio.Event
+    ) -> AsyncGenerator[OmniRequestOutput, None]:
+        try:
+            while not stop_event.is_set():
+                next_output = asyncio.ensure_future(anext(outputs))
+                stop_waiter = asyncio.create_task(stop_event.wait())
+                try:
+                    await asyncio.wait({next_output, stop_waiter}, return_when=asyncio.FIRST_COMPLETED)
+                    if stop_event.is_set():
+                        return
+                    try:
+                        yield await next_output
+                    except StopAsyncIteration:
+                        return
+                finally:
+                    stop_waiter.cancel()
+                    next_output.cancel()
+                    await asyncio.gather(stop_waiter, next_output, return_exceptions=True)
+        finally:
+            await outputs.aclose()
+
+    async def _until_pause(
+        self,
+        outputs: AsyncGenerator[OmniRequestOutput, None],
+        pause: _PauseSession,
+        proxy: ProxyIngress | None,
+        stop_event: asyncio.Event | None = None,
+    ) -> AsyncGenerator[OmniRequestOutput, None]:
+        detached = False
+        fenced = False
+
+        async def _ensure_fenced() -> bool:
+            nonlocal fenced
+            if fenced:
+                return True
+            fence = getattr(self._engine_client, "fence_pause", None)
+            if callable(fence):
+                commit_epoch = pause.boundary.get("commit_epoch")
+                fence_res = fence(
+                    pause.request_id,
+                    commit_epoch=commit_epoch,
+                    timeout=min(self._stall_timeout, pause.timeout),
+                )
+                if inspect.isawaitable(fence_res):
+                    fence_res = await fence_res
+                if not isinstance(fence_res, Mapping):
+                    raise RuntimeError(f"fence_pause returned invalid response for commit_epoch={commit_epoch}")
+                if commit_epoch is not None and fence_res.get("commit_epoch") != commit_epoch:
+                    got_epoch = fence_res.get("commit_epoch")
+                    raise RuntimeError(f"fence_pause commit_epoch mismatch: expected {commit_epoch}, got {got_epoch}")
+                if fence_res.get("fenced") is False and fence_res.get("awaiting_next_boundary") is True:
+                    return False
+                if fence_res.get("fenced") is not True:
+                    raise RuntimeError(f"Worker did not pause cleanly at commit_epoch={commit_epoch}")
+            fenced = True
+            return True
+
+        async def _abort_staged_pause_if_stopped() -> bool:
+            nonlocal fenced
+            if not ((stop_event is not None and stop_event.is_set()) or pause.abort_task is not None or pause.stopped):
+                return False
+            if pause.ticket is not None:
+                try:
+                    await asyncio.wait_for(pause.backend.discard(pause.ticket), timeout=self._stall_timeout)
+                except Exception as exc:
+                    pause.discard_error = str(exc) or type(exc).__name__
+                    pause.stopped = True
+                else:
+                    pause.ticket = None
+            if fenced:
+                fenced = False
+                unfence = getattr(self._engine_client, "unfence_pause", None)
+                if callable(unfence):
+                    try:
+                        res = unfence(pause.request_id, timeout=ABORT_TIMEOUT_S)
+                        if inspect.isawaitable(res):
+                            await res
+                    except Exception:
+                        logger.debug("Failed to unfence cancelled pause %s", pause.request_id, exc_info=True)
+            return True
+
+        try:
+            while True:
+                if pause.abort_task is not None or pause.stopped or (stop_event is not None and stop_event.is_set()):
+                    return
+                if pause.requested.is_set() and pause.committed > pause.offset and pause.boundary.get("pause_boundary"):
+                    if await _ensure_fenced() and await pause.stage_if_ready(proxy, stop_event=stop_event):
+                        if await _abort_staged_pause_if_stopped():
+                            return
+                        pause.detach(outputs, self._engine_client)
+                        key = (pause.world, pause.token)
+                        self._pending[key] = pause
+                        pause.attached = True
+                        detached = True
+                        return
+                    if await _abort_staged_pause_if_stopped():
+                        return
+                next_output = asyncio.ensure_future(anext(outputs))
+                requested = asyncio.create_task(pause.requested.wait())
+                stop_waiter = asyncio.create_task(stop_event.wait()) if stop_event is not None else None
+                wait_tasks: set[asyncio.Task[Any]] = {next_output, requested}
+                if stop_waiter is not None:
+                    wait_tasks.add(stop_waiter)
+                try:
+                    await asyncio.wait(wait_tasks, return_when=asyncio.FIRST_COMPLETED)
+                    if (
+                        pause.abort_task is not None
+                        or pause.stopped
+                        or (stop_event is not None and stop_event.is_set())
+                    ):
+                        return
+                    if (
+                        not next_output.done()
+                        and pause.requested.is_set()
+                        and pause.committed > pause.offset
+                        and pause.boundary.get("pause_boundary")
+                    ):
+                        if await _ensure_fenced():
+                            await asyncio.sleep(0)
+                            staged_while_waiting = not next_output.done() and await pause.stage_if_ready(
+                                proxy,
+                                stop_event=stop_event,
+                            )
+                            if staged_while_waiting:
+                                if await _abort_staged_pause_if_stopped():
+                                    return
+                                pause.detach(outputs, self._engine_client)
+                                key = (pause.world, pause.token)
+                                self._pending[key] = pause
+                                pause.attached = True
+                                detached = True
+                                return
+                            if await _abort_staged_pause_if_stopped():
+                                return
+                    if not next_output.done():
+                        wait_more: set[asyncio.Task[Any]] = {next_output}
+                        if stop_waiter is not None:
+                            wait_more.add(stop_waiter)
+                        await asyncio.wait(
+                            wait_more,
+                            timeout=self._stall_timeout if pause.requested.is_set() else None,
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        if pause.abort_task is not None or (stop_event is not None and stop_event.is_set()):
+                            return
+                        if not next_output.done():
+                            raise asyncio.TimeoutError("Timed out waiting for streaming pause boundary")
+                    try:
+                        result = await next_output
+                    except StopAsyncIteration:
+                        return
+                finally:
+                    requested.cancel()
+                    if stop_waiter is not None:
+                        stop_waiter.cancel()
+                    next_output.cancel()
+                    to_gather: list[asyncio.Task[Any]] = [requested, next_output]
+                    if stop_waiter is not None:
+                        to_gather.append(stop_waiter)
+                    await asyncio.gather(*to_gather, return_exceptions=True)
+                yield result
+        finally:
+            if not detached:
+                if pause.ticket is not None:
+                    key = (pause.world, pause.token)
+                    self._pending[key] = pause
+                    pause.attached = False
+                    pause.detached_at = time.monotonic()
+                    self._schedule_pending_reap(key, pause)
+                if fenced:
+                    unfence = getattr(self._engine_client, "unfence_pause", None)
+                    if callable(unfence):
+                        try:
+                            res = unfence(pause.request_id, timeout=ABORT_TIMEOUT_S)
+                            if inspect.isawaitable(res):
+                                await res
+                        except Exception:
+                            logger.debug("Failed to unfence cancelled pause %s", pause.request_id, exc_info=True)
+                await outputs.aclose()
 
     async def _stream_video_bytes(
         self,
@@ -1181,8 +2584,58 @@ class OmniStreamingVideoOutputHandler:
                 logger.exception("Failed to close streaming video encoder for %s", request_id)
                 raise
 
+        pause = progress.pause
+        pending_trailer: tuple[bytes, dict[str, Any]] | None = None
+
+        async def _emit_close_trailer() -> tuple[bytes, dict[str, Any]] | None:
+            nonlocal close_future
+            if close_future is None:
+                close_future = executor.submit(close_encoder)
+            # Shield the queued close: cancelling the session must not cancel
+            # the cleanup operation before the encoder thread gets to it.
+            close_waiter = asyncio.wrap_future(close_future)
+            close_waiter.add_done_callback(lambda future: None if future.cancelled() else future.exception())
+            final_chunk = await asyncio.shield(close_waiter)
+            if max_output_bytes is not None and len(final_chunk or b"") > max_output_bytes:
+                raise ValueError("encoded streaming trailer exceeds streaming_pacing.max_output_bytes")
+            if not final_chunk:
+                return None
+            return (
+                final_chunk,
+                self._build_chunk_metadata(
+                    request_id=request_id,
+                    kind="trailer",
+                    byte_length=len(final_chunk),
+                    num_frames=0,
+                    stream_metadata={},
+                ),
+            )
+
+        if pause is not None:
+
+            async def flush_before_stage() -> None:
+                nonlocal pending_trailer
+                if close_future is not None:
+                    return
+                trailer = await _emit_close_trailer()
+                if trailer is not None:
+                    final_chunk, trailer_metadata = trailer
+                    await pause.record(trailer_metadata, final_chunk)
+                    pause._pre_recorded_trailer = trailer_metadata
+                    pending_trailer = trailer
+
+            pause.flush_before_stage = flush_before_stage
+
         try:
-            async for result in self._iter_generation_outputs(prompt, gen_params, request_id, progress):
+            outputs = self._iter_generation_outputs(prompt, gen_params, request_id, progress)
+            if pause is not None:
+                outputs = self._until_pause(outputs, pause, proxy, stop_event=stop_event)
+            elif stop_event is not None:
+                outputs = self._until_stop(outputs, stop_event)
+            async for result in outputs:
+                progress.capture_internal_request_ids(self._engine_client, request_id)
+                if pause is not None:
+                    pause.capture_client_states(self._engine_client)
                 if result.error:
                     raise RuntimeError(str(result.error))
                 if proxy is not None:
@@ -1195,26 +2648,15 @@ class OmniStreamingVideoOutputHandler:
                         raise ValueError("encoded streaming chunk exceeds streaming_pacing.max_output_bytes")
                     yield (chunk, metadata)
 
-            close_future = executor.submit(close_encoder)
-            # Shield the queued close: cancelling the session must not cancel
-            # the cleanup operation before the encoder thread gets to it.
-            close_waiter = asyncio.wrap_future(close_future)
-            close_waiter.add_done_callback(lambda future: None if future.cancelled() else future.exception())
-            final_chunk = await asyncio.shield(close_waiter)
-            if max_output_bytes is not None and len(final_chunk or b"") > max_output_bytes:
-                raise ValueError("encoded streaming trailer exceeds streaming_pacing.max_output_bytes")
-            if final_chunk:
-                yield (
-                    final_chunk,
-                    self._build_chunk_metadata(
-                        request_id=request_id,
-                        kind="trailer",
-                        byte_length=len(final_chunk),
-                        num_frames=0,
-                        stream_metadata={},
-                    ),
-                )
+            if pending_trailer is not None:
+                yield pending_trailer
+            elif close_future is None:
+                trailer = await _emit_close_trailer()
+                if trailer is not None:
+                    yield trailer
         finally:
+            if pause is not None:
+                pause.flush_before_stage = None
             if close_future is None:
                 executor.submit(close_encoder)
             # Do not join a running encode on the event-loop thread. The
@@ -1584,6 +3026,11 @@ class OmniStreamingVideoOutputHandler:
                     "source_frame_start",
                     "source_frame_count",
                     "source_frames_consumed",
+                    "accepted_control_cursor",
+                    "model_commit_cursor",
+                    "commit_epoch",
+                    "proxy_packet_incomplete",
+                    "pause_boundary",
                 )
                 if key in stream_metadata
             },

@@ -20,7 +20,8 @@ import os
 import shutil
 import threading
 import time as _time
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
+from collections import OrderedDict
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping
 from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass, field
 from http import HTTPStatus
@@ -562,6 +563,9 @@ class OrchestratorBase:
             self._pd_bootstrap_addr = pd_config.get("bootstrap_addr")
             self._pd_prefill_engine_id = pd_config.get("prefill_engine_id")
         self.request_states: dict[str, OrchestratorRequestState] = {}
+        self._released_replica_hints: OrderedDict[tuple[int, str], tuple[int, int | None]] = OrderedDict()
+        self._pending_release_replicas: OrderedDict[tuple[int, str], tuple[int, int | None]] = OrderedDict()
+        self._confirmed_released_hints: OrderedDict[tuple[int, str], None] = OrderedDict()
         self._init_metrics_state(
             stage_pools,
             running_counter,
@@ -1012,6 +1016,11 @@ class OrchestratorBase:
                             stage_submit_ts=req_state.stage_submit_ts.get(pool.stage_id),
                         )
                     )
+            self._remember_released_replicas(
+                pool,
+                request_ids,
+                pin_for_release=False,
+            )
             pool.release_bindings(request_ids)
         last_index_by_req: dict[str, int] = {}
         for index, output_msg in enumerate(abort_outputs):
@@ -1035,9 +1044,84 @@ class OrchestratorBase:
         for pool in self.stage_pools:
             pool.schedule_release_request_resources(request_ids)
 
+    def _release_tracking_maps(
+        self,
+    ) -> tuple[
+        OrderedDict[tuple[int, str], tuple[int, int | None]],
+        OrderedDict[tuple[int, str], tuple[int, int | None]],
+        OrderedDict[tuple[int, str], None],
+    ]:
+        released = getattr(self, "_released_replica_hints", None)
+        if not isinstance(released, OrderedDict):
+            released = OrderedDict()
+            self._released_replica_hints = released
+        pending = getattr(self, "_pending_release_replicas", None)
+        if not isinstance(pending, OrderedDict):
+            pending = OrderedDict()
+            self._pending_release_replicas = pending
+        confirmed = getattr(self, "_confirmed_released_hints", None)
+        if not isinstance(confirmed, OrderedDict):
+            confirmed = OrderedDict()
+            self._confirmed_released_hints = confirmed
+        return released, pending, confirmed
+
+    @staticmethod
+    def _coerce_replica_target(raw: Any) -> tuple[int, int | None] | None:
+        if isinstance(raw, tuple) and len(raw) == 2 and isinstance(raw[0], int):
+            return (raw[0], raw[1] if isinstance(raw[1], int) or raw[1] is None else None)
+        if isinstance(raw, int):
+            return (raw, None)
+        return None
+
+    def _remember_released_replicas(
+        self,
+        pool: StagePool,
+        request_ids: list[str],
+        *,
+        pin_for_release: bool = False,
+    ) -> None:
+        get_bound = getattr(pool, "get_bound_replica_id", None)
+        if not callable(get_bound):
+            return
+        get_inst = getattr(pool, "get_replica_instance_id", None)
+        pop_unregistered = getattr(pool, "pop_unregistered_replica_hint", None)
+        released, pending, confirmed = self._release_tracking_maps()
+        for rid in request_ids:
+            bound_replica_id = get_bound(rid)
+            if bound_replica_id is not None:
+                inst_id = get_inst(bound_replica_id) if callable(get_inst) else None
+                target: tuple[int, int | None] | None = (bound_replica_id, inst_id)
+            elif callable(pop_unregistered):
+                target = self._coerce_replica_target(pop_unregistered(rid))
+            else:
+                target = None
+            if target is None:
+                continue
+            key = (pool.stage_id, rid)
+            was_confirmed = key in confirmed
+            if was_confirmed:
+                confirmed.pop(key, None)
+            if was_confirmed:
+                pending.pop(key, None)
+                released[key] = target
+                released.move_to_end(key)
+                while len(released) > 4096:
+                    released.popitem(last=False)
+            elif pin_for_release or key in pending:
+                pending[key] = target
+                pending.move_to_end(key)
+                while len(pending) > 4096:
+                    pending.popitem(last=False)
+            else:
+                released[key] = target
+                released.move_to_end(key)
+                while len(released) > 4096:
+                    released.popitem(last=False)
+
     def _release_request_bindings(self, request_ids: list[str]) -> None:
         """Release all stage-local route bindings for the given request ids."""
         for pool in self.stage_pools:
+            self._remember_released_replicas(pool, request_ids, pin_for_release=False)
             pool.release_bindings(request_ids)
 
     async def _handle_collective_rpc(self, msg: CollectiveRPCRequestMessage) -> None:
@@ -1102,7 +1186,105 @@ class OrchestratorBase:
                 method in ("reset_mm_cache", "sleep", "release_kv_cache_memory")
                 or (method == "pause_scheduler" and kwargs.get("clear_cache", args[1] if len(args) > 1 else True))
             )
-            for replica_id in pool.live_replica_ids():
+            replica_ids = pool.live_replica_ids()
+            effective_stage_type = (
+                pool.stage_type or getattr(pool, "last_stage_type", None) or getattr(pool, "_last_stage_type", None)
+            )
+            is_pause_rpc = method in ("fence_pause", "unfence_pause", "check_request_released")
+            target_req_id: str | None = None
+            resolved_target: tuple[int, int | None] | None = None
+            get_inst = getattr(pool, "get_replica_instance_id", None)
+            if is_pause_rpc:
+                raw_req_id = args[0] if args else kwargs.get("request_id")
+                if isinstance(raw_req_id, str):
+                    target_req_id = raw_req_id
+                    released, pending, _confirmed = self._release_tracking_maps()
+                    key = (pool.stage_id, target_req_id)
+                    active_bound = (
+                        pool.get_bound_replica_id(target_req_id) if effective_stage_type == "diffusion" else None
+                    )
+                    if active_bound is not None:
+                        active_inst = get_inst(active_bound) if callable(get_inst) else None
+                        pinned_target = (active_bound, active_inst)
+                        pending[key] = pinned_target
+                        pending.move_to_end(key)
+                        while len(pending) > 4096:
+                            pending.popitem(last=False)
+                        resolved_target = pinned_target
+                    else:
+                        get_unregistered = getattr(pool, "get_unregistered_replica_hint", None)
+                        unreg_raw = get_unregistered(target_req_id) if callable(get_unregistered) else None
+                        resolved_target = self._coerce_replica_target(unreg_raw)
+                        if resolved_target is None:
+                            resolved_target = self._coerce_replica_target(pending.get(key))
+                        if resolved_target is None:
+                            resolved_target = self._coerce_replica_target(released.get(key))
+            is_diff_pause_rpc = is_pause_rpc and (
+                effective_stage_type == "diffusion" or resolved_target is not None or not replica_ids
+            )
+            if is_diff_pause_rpc:
+                if resolved_target is not None:
+                    bound_replica_id, expected_instance_id = resolved_target
+                    if bound_replica_id not in replica_ids:
+                        stage_ids.append(pool.stage_id)
+                        if method == "check_request_released":
+                            results.append(
+                                {
+                                    "request_id": target_req_id,
+                                    "released": False,
+                                    "error": f"Bound replica {bound_replica_id} is unavailable",
+                                }
+                            )
+                        else:
+                            results.append(
+                                {
+                                    "fenced": False,
+                                    "unfenced": False,
+                                    "error": f"Bound replica {bound_replica_id} is unavailable",
+                                }
+                            )
+                        continue
+                    current_instance_id = get_inst(bound_replica_id) if callable(get_inst) else None
+                    if expected_instance_id is not None and current_instance_id != expected_instance_id:
+                        stage_ids.append(pool.stage_id)
+                        if method == "check_request_released":
+                            results.append(
+                                {
+                                    "request_id": target_req_id,
+                                    "released": False,
+                                    "error": f"Bound replica {bound_replica_id} instance changed",
+                                }
+                            )
+                        else:
+                            results.append(
+                                {
+                                    "fenced": False,
+                                    "unfenced": False,
+                                    "error": f"Bound replica {bound_replica_id} instance changed",
+                                }
+                            )
+                        continue
+                    replica_ids = [bound_replica_id]
+                elif not replica_ids:
+                    stage_ids.append(pool.stage_id)
+                    if method == "check_request_released":
+                        results.append(
+                            {
+                                "request_id": target_req_id,
+                                "released": False,
+                                "error": f"Stage {pool.stage_id} has no live replicas",
+                            }
+                        )
+                    else:
+                        results.append(
+                            {
+                                "fenced": False,
+                                "unfenced": False,
+                                "error": f"Stage {pool.stage_id} has no live replicas",
+                            }
+                        )
+                    continue
+            for replica_id in replica_ids:
                 try:
                     if clear_sender:
                         processor = self._stage_input_processors.get(pool.stage_id)
@@ -1130,6 +1312,31 @@ class OrchestratorBase:
                     # terminating unrelated stages. _engine_core_rpc raises
                     # on this result; remaining replicas still receive the RPC.
                     stage_result = {"supported": False, "error": f"{type(exc).__name__}: {exc}"}
+                if (
+                    is_diff_pause_rpc
+                    and method == "check_request_released"
+                    and target_req_id is not None
+                    and isinstance(stage_result, Mapping)
+                    and stage_result.get("released") is True
+                    and "error" not in stage_result
+                ):
+                    released, pending, confirmed = self._release_tracking_maps()
+                    key = (pool.stage_id, target_req_id)
+                    if pool.get_bound_replica_id(target_req_id) is None:
+                        confirmed.pop(key, None)
+                        prev_replica = pending.pop(key, None)
+                        if prev_replica is not None:
+                            released[key] = prev_replica
+                            released.move_to_end(key)
+                            while len(released) > 4096:
+                                released.popitem(last=False)
+                        elif key in released:
+                            released.move_to_end(key)
+                    else:
+                        confirmed[key] = None
+                        confirmed.move_to_end(key)
+                        while len(confirmed) > 4096:
+                            confirmed.popitem(last=False)
                 stage_ids.append(pool.stage_id)
                 results.append(stage_result)
 

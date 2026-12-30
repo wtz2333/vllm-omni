@@ -134,30 +134,62 @@ def _inference_context(od_config: OmniDiffusionConfig) -> AbstractContextManager
     return torch.inference_mode()
 
 
+def _tp_group_world_size() -> int:
+    if not torch.distributed.is_initialized():
+        return 1
+    from vllm.distributed import get_tp_group
+
+    try:
+        return int(getattr(get_tp_group(), "world_size", 1) or 1)
+    except (AssertionError, AttributeError):
+        return 1
+
+
+def _active_model_parallel_coordinators() -> list[Any]:
+    from vllm.distributed import get_tp_group
+
+    from vllm_omni.diffusion.distributed import parallel_state
+
+    coordinators: list[Any] = []
+    for getter in (
+        parallel_state.get_sp_group,
+        get_tp_group,
+        parallel_state.get_pp_group,
+        parallel_state.get_cfg_group,
+    ):
+        try:
+            coordinators.append(getter())
+        except AssertionError:
+            pass
+    return coordinators
+
+
 def _dit_any_rank_failed(local_failed: bool) -> bool:
-    """All-reduce a per-request failure flag across the DiT process group.
+    """All-reduce a per-request failure flag across active DiT model-parallel groups.
 
     Every DiT rank must reach this point in lockstep; the caller wraps
-    ``pipeline.prepare_encode`` so both the success and the exception paths
-    call the helper. In single-rank execution this collapses to the local
-    flag with no collectives issued.
+    rank-local preparation/boundary calls so both the success and the exception
+    paths call this helper. In single-rank execution this collapses to the
+    local flag with no collectives issued.
     """
     if not torch.distributed.is_initialized():
         return local_failed
-    try:
-        from vllm_omni.diffusion.distributed import parallel_state
-
-        get_dit_group = getattr(parallel_state, "get_dit_group", None)
-        group = get_dit_group() if get_dit_group is not None else None
-    except (AssertionError, ImportError):
-        group = None
-    if group is None:
-        return local_failed
-    signal = torch.tensor(1 if local_failed else 0, dtype=torch.int32)
-    if current_omni_platform.is_available():
-        signal = signal.to(device=current_omni_platform.device_type)
-    torch.distributed.all_reduce(signal, op=torch.distributed.ReduceOp.MAX, group=group)
-    return bool(signal.item())
+    failed = local_failed
+    use_device = current_omni_platform.is_available()
+    for coordinator in _active_model_parallel_coordinators():
+        if coordinator is None or getattr(coordinator, "world_size", 1) <= 1:
+            continue
+        group = getattr(coordinator, "device_group" if use_device else "cpu_group", None)
+        if group is None:
+            group = getattr(coordinator, "cpu_group", None)
+        if group is None:
+            continue
+        is_gloo = isinstance(group, torch.distributed.ProcessGroup) and torch.distributed.get_backend(group) == "gloo"
+        tensor_device = torch.device("cpu") if (not use_device or is_gloo) else current_omni_platform.device_type
+        signal = torch.tensor(1 if failed else 0, dtype=torch.int32, device=tensor_device)
+        torch.distributed.all_reduce(signal, op=torch.distributed.ReduceOp.MAX, group=group)
+        failed = bool(signal.item())
+    return failed
 
 
 def _normalize_pipeline_outputs(
@@ -1590,6 +1622,36 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         if batch is not None and any(request_id in batch.request_ids for request_id in request_ids):
             self.input_batch = None
 
+    def check_request_released(self, request_id: str) -> bool:
+        """Return whether ``request_id`` has no resident runner state left behind."""
+        if request_id in getattr(self, "state_cache", ()):
+            return False
+        is_released = getattr(self, "is_request_released", None)
+        if callable(is_released):
+            return bool(is_released(request_id))
+        ar_runner = getattr(self, "_ar_diffusion_runner", None)
+        if ar_runner is not None:
+            ar_is_released = getattr(ar_runner, "is_request_released", None)
+            if callable(ar_is_released):
+                return bool(ar_is_released(request_id))
+        return True
+
+    def verify_pause_boundary(self, request_id: str, expected_commit_epoch: int) -> bool:
+        """Return whether ``request_id`` is cleanly paused at ``expected_commit_epoch``."""
+        state = self.state_cache.get(request_id)
+        if state is None or state.chunk_index != expected_commit_epoch:
+            return False
+        if not (
+            state.pending_chunk_boundary
+            or getattr(state.sampling, "streaming_buffer_seconds", None) is not None
+            or not self.od_config.streaming_output
+        ):
+            return False
+        has_clean = getattr(self.pipeline, "has_clean_pause_boundary", None)
+        if callable(has_clean):
+            return bool(has_clean(request_id, expected_commit_epoch))
+        return True
+
     def _cleanup_finished_step_requests(self, scheduler_output: DiffusionSchedulerOutput) -> None:
         """Retire state and paged-KV rows released by the scheduler wave."""
         finished_req_ids = scheduler_output.finished_req_ids
@@ -1688,7 +1750,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                     error_outputs,
                 )
 
-                per_req_exc: BaseException | None = None
+                pre_encode_exc: BaseException | None = None
                 try:
                     clear_pipeline_stage_durations(pipeline)
                     if state.request_id in new_request_ids:
@@ -1697,25 +1759,39 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                         ) is not None and not supports_interaction_apply(pipeline):
                             raise ValueError("playback feedback requires an interactive chunked pipeline")
                         self._initialize_generator(state.sampling)
-                        with track_prompt_embed_cache_stats(state.prompt_embed_cache_stats):
-                            pipeline.prepare_encode(state)
                 except Exception as exc:
-                    per_req_exc = exc
+                    pre_encode_exc = exc
+
+                per_req_exc: BaseException | None = None
+                if _tp_group_world_size() > 1 and torch.distributed.is_initialized():
+                    if _dit_any_rank_failed(pre_encode_exc is not None):
+                        _abort_prep_failure(pre_encode_exc)
+                        continue
+                elif pre_encode_exc is not None:
+                    per_req_exc = pre_encode_exc
+
+                if per_req_exc is None:
+                    try:
+                        if state.request_id in new_request_ids:
+                            with track_prompt_embed_cache_stats(state.prompt_embed_cache_stats):
+                                pipeline.prepare_encode(state)
+                    except Exception as exc:
+                        per_req_exc = exc
                 # Pipelines that do rank-0-only work (e.g. MiniMax H3
                 # reference-video prep) must broadcast per-request failures
                 # internally so downstream collectives stay in step; even so,
-                # cross-check that every DiT rank agrees so a rank-local error
-                # (or a future pipeline that omits the guard) does not leave
-                # the process group half-way through a new request.
-                if _dit_any_rank_failed(per_req_exc is not None):
+                # cross-check that every DiT rank agrees unless the pipeline
+                # already synchronized the exception across ranks.
+                if getattr(per_req_exc, "_lingbot_synced", False) or _dit_any_rank_failed(per_req_exc is not None):
                     _abort_prep_failure(per_req_exc)
                     continue
                 # If the pipeline supports interaction, the interaction session initialization also needs to call
-                # synchronized_monotonic_time(). Wrap in another try-block to not block on prepare_encode failures.
-                try:
-                    with track_prompt_embed_cache_stats(state.prompt_embed_cache_stats):
-                        if supports_interaction_apply(pipeline):
-                            pipe = cast(SupportsInteractionApply, pipeline)
+                # synchronized_monotonic_time(). Separate it from prepare_next_chunk so a failure in interaction
+                # setup never lets peers enter prepare_next_chunk's internal collectives alone.
+                if supports_interaction_apply(pipeline):
+                    pipe = cast(SupportsInteractionApply, pipeline)
+                    try:
+                        with track_prompt_embed_cache_stats(state.prompt_embed_cache_stats):
                             if state.pending_chunk_boundary:
                                 pipe.apply_interaction_at_chunk_boundary(state)
                                 state.pending_chunk_boundary = False
@@ -1726,19 +1802,31 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                                 state.interaction_chunk_metadata = (
                                     self._interaction_coordinator.maybe_prepare_initial_session(state, pipe)
                                 )
+                    except Exception as exc:
+                        per_req_exc = exc
+                    if getattr(per_req_exc, "_lingbot_synced", False) or _dit_any_rank_failed(per_req_exc is not None):
+                        _abort_prep_failure(per_req_exc)
+                        continue
+                    try:
+                        with track_prompt_embed_cache_stats(state.prompt_embed_cache_stats):
                             pipe.prepare_next_chunk(state)
                             buffer_seconds = getattr(state.sampling, "streaming_buffer_seconds", None)
                             if buffer_seconds is not None and pipe.peek_chunk_media(state).duration_s > buffer_seconds:
                                 raise ValueError("streaming_buffer_seconds must fit a complete media chunk")
+                        merge_stage_durations(
+                            state,
+                            consume_pipeline_stage_durations(pipeline),
+                        )
+                    except Exception as exc:
+                        per_req_exc = exc
+                    if getattr(per_req_exc, "_lingbot_synced", False) or _dit_any_rank_failed(per_req_exc is not None):
+                        _abort_prep_failure(per_req_exc)
+                        continue
+                else:
                     merge_stage_durations(
                         state,
                         consume_pipeline_stage_durations(pipeline),
                     )
-                except Exception as exc:
-                    per_req_exc = exc
-                if _dit_any_rank_failed(per_req_exc is not None):
-                    _abort_prep_failure(per_req_exc)
-                    continue
             prepared_states.append(state)
 
         if not prepared_states:
@@ -1933,28 +2021,79 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         """
         if not scheduler_output.step_resumes:
             return
-        resume = getattr(self.pipeline, "ar_diffusion_resume_step", None)
-        if not callable(resume):
-            raise RuntimeError("Pipeline requested a step wait without a resume hook")
-        for request_id, reason in scheduler_output.step_resumes.items():
-            resume(self.state_cache[request_id], reason)
+        local_exc: Exception | None = None
+        try:
+            resume = getattr(self.pipeline, "ar_diffusion_resume_step", None)
+            if not callable(resume):
+                raise RuntimeError("Pipeline requested a step wait without a resume hook")
+            for request_id, reason in scheduler_output.step_resumes.items():
+                resume(self.state_cache[request_id], reason)
+        except Exception as exc:
+            local_exc = exc
+        if _dit_any_rank_failed(local_exc is not None):
+            if local_exc is not None:
+                raise local_exc
+            raise RuntimeError("Stepwise resume failed on another DiT rank")
 
     def _apply_step_wait(self, scheduler_output: DiffusionSchedulerOutput, output: BatchRunnerOutput) -> None:
         """Ask the pipeline whether each request that emitted a clean chunk waits before the next one."""
         wait_hook = getattr(self.pipeline, "ar_diffusion_step_wait", None)
         if not callable(wait_hook):
             return
-        for request_id in scheduler_output.scheduled_request_ids:
-            state = self.state_cache.get(request_id)
-            request_output = output.get_request_output(request_id)
-            if (
-                state is not None
-                and request_output is not None
-                and not request_output.finished
-                and request_output.result is not None
-                and not request_output.result.error
-            ):
-                request_output.wait_for_interaction = wait_hook(state)
+        local_exc: Exception | None = None
+        decisions: list[tuple[RunnerOutput, Any]] = []
+        encoded: list[list[float]] = []
+        try:
+            for request_id in scheduler_output.scheduled_request_ids:
+                state = self.state_cache.get(request_id)
+                request_output = output.get_request_output(request_id)
+                if (
+                    state is not None
+                    and request_output is not None
+                    and not request_output.finished
+                    and request_output.result is not None
+                    and not request_output.result.error
+                ):
+                    wait = wait_hook(state)
+                    decisions.append((request_output, wait))
+                    if wait is None:
+                        encoded.append([0.0, 0.0, 2.0, -2.0])
+                    else:
+                        timeout = -1.0 if wait.timeout_seconds is None else float(wait.timeout_seconds)
+                        encoded.append([-1.0, 1.0, -timeout, timeout])
+                else:
+                    encoded.append([0.0, 0.0, 2.0, -2.0])
+        except Exception as exc:
+            local_exc = exc
+        if _dit_any_rank_failed(local_exc is not None):
+            if local_exc is not None:
+                raise local_exc
+            raise RuntimeError("Stepwise wait evaluation failed on another DiT rank")
+
+        if encoded and torch.distributed.is_initialized():
+            use_device = current_omni_platform.is_available()
+            for coordinator in _active_model_parallel_coordinators():
+                if coordinator is None or getattr(coordinator, "world_size", 1) <= 1:
+                    continue
+                group = getattr(coordinator, "device_group" if use_device else "cpu_group", None)
+                if group is None:
+                    group = getattr(coordinator, "cpu_group", None)
+                if group is None:
+                    continue
+                is_gloo = (
+                    isinstance(group, torch.distributed.ProcessGroup) and torch.distributed.get_backend(group) == "gloo"
+                )
+                tensor_device = (
+                    torch.device("cpu") if (not use_device or is_gloo) else current_omni_platform.device_type
+                )
+                bounds = torch.tensor(encoded, dtype=torch.float64, device=tensor_device)
+                torch.distributed.all_reduce(bounds, op=torch.distributed.ReduceOp.MAX, group=group)
+                encoded = bounds.tolist()
+            if any(row[0] + row[1] != 0.0 or row[2] + row[3] != 0.0 for row in encoded):
+                raise RuntimeError("Inconsistent step wait decision across DiT ranks")
+
+        for request_output, wait in decisions:
+            request_output.wait_for_interaction = wait
 
     def _groups_chunk_steps(self, scheduler_output: DiffusionSchedulerOutput) -> bool:
         """Policy: does this stepwise call run the scheduled request's chunk to its boundary?
@@ -2250,14 +2389,44 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
 
                                 if result is not None and result.error is None:
                                     if supports_interaction_apply(pipeline) and not req.request_denoise_completed:
-                                        if getattr(req.sampling, "streaming_buffer_seconds", None) is not None:
+                                        stream_meta = (
+                                            result.output.get("metadata", {}).get("stream", {})
+                                            if isinstance(result.output, dict)
+                                            and isinstance(result.output.get("metadata"), dict)
+                                            else {}
+                                        )
+                                        has_pause_boundary = isinstance(stream_meta, dict) and bool(
+                                            stream_meta.get("pause_boundary")
+                                        )
+                                        has_streaming_buffer = (
+                                            getattr(req.sampling, "streaming_buffer_seconds", None) is not None
+                                        )
+                                        defer_next_chunk = has_streaming_buffer or has_pause_boundary
+                                        if world_group is not None:
+                                            defer_next_chunk, _, _ = sync_chunk_step_decision(
+                                                world_group,
+                                                local_proceed=defer_next_chunk,
+                                                local_failed=False,
+                                            )
+                                        if defer_next_chunk:
                                             req.pending_chunk_boundary = True
-                                            pipe = cast(SupportsInteractionApply, pipeline)
-                                            streaming_next_media_duration = pipe.peek_chunk_media(req).duration_s
+                                            if has_streaming_buffer:
+                                                pipe = cast(SupportsInteractionApply, pipeline)
+                                                streaming_next_media_duration = pipe.peek_chunk_media(req).duration_s
                                         else:
                                             pipe = cast(SupportsInteractionApply, pipeline)
                                             with track_prompt_embed_cache_stats(req.prompt_embed_cache_stats):
-                                                pipe.apply_interaction_at_chunk_boundary(req)
+                                                apply_exc: Exception | None = None
+                                                try:
+                                                    pipe.apply_interaction_at_chunk_boundary(req)
+                                                except Exception as exc:
+                                                    apply_exc = exc
+                                                if _dit_any_rank_failed(apply_exc is not None):
+                                                    if apply_exc is not None:
+                                                        raise apply_exc
+                                                    raise RuntimeError(
+                                                        "Chunk-boundary interaction apply failed on another DiT rank"
+                                                    )
                                                 pipe.prepare_next_chunk(req)
                             # finished should be computed after post_decode() advanced chunk_index
                             finished = (

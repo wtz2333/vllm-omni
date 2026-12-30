@@ -1204,6 +1204,14 @@ class DiffusionWorker:
         """Close runner-owned AR state through the collective RPC boundary."""
         return self._run_ar_diffusion_session_lifecycle("close_session", session_id)
 
+    def check_request_released(self, request_id: str) -> bool:
+        assert self.model_runner is not None, "Model runner not initialized"
+        return bool(self.model_runner.check_request_released(request_id))
+
+    def verify_pause_boundary(self, request_id: str, expected_commit_epoch: int) -> bool:
+        assert self.model_runner is not None, "Model runner not initialized"
+        return bool(self.model_runner.verify_pause_boundary(request_id, expected_commit_epoch))
+
     def undo_last_ar_diffusion_segment(self, session_id: str, expected_chunk_index: int) -> dict[str, int | None]:
         if not isinstance(session_id, str) or not session_id.strip():
             raise ValueError("session_id must be a non-empty string.")

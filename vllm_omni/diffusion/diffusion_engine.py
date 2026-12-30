@@ -288,6 +288,8 @@ class DiffusionEngine:
     # don't hit AttributeError when _busy_loop accesses them.
     dp_concurrent: bool = False
     _scheduling_paused: bool = False
+    _fenced_pause_requests: set[str] | None = None
+    _pending_boundary_fences: set[str] | None = None
     # Disabled until runtime initialization resolves the pipeline capability.
     _request_cancellations: RequestCancellationRegistry | None = None
     _streaming_playback: dict[str, _StreamingPlayback] | None = None
@@ -523,6 +525,8 @@ class DiffusionEngine:
         self._rpc_queue: queue.Queue[_RpcTask] = queue.Queue()
         # pause_scheduler(mode="keep"): no new batch is scheduled while set.
         self._scheduling_paused = False
+        self._fenced_pause_requests = set()
+        self._pending_boundary_fences = set()
         self._streaming_playback = {}
         self._request_chunk_states: dict[str, RequestStreamState] = {}
         # Copied onto the existing output metrics payload so queue monitoring
@@ -749,13 +753,29 @@ class DiffusionEngine:
             postprocess_output=postprocess_output,
         )
 
+    def _has_active_pause_fence(self) -> bool:
+        with self._cv:
+            fenced = getattr(self, "_fenced_pause_requests", None)
+            if not fenced:
+                return False
+            for rid in list(fenced):
+                state = self.scheduler.get_request_state(rid)
+                if state is None or state.is_finished():
+                    fenced.discard(rid)
+            return bool(fenced)
+
     def _busy_loop(self):
         assert self.stop_event is not None
         while not self.stop_event.is_set():
             self._process_aborts_queue()
             self._process_rpc_queue()
             self._expire_streaming_idle()
-            if self._scheduling_paused or self._playback_blocked() or not self.scheduler.has_requests():
+            if (
+                self._scheduling_paused
+                or self._has_active_pause_fence()
+                or self._playback_blocked()
+                or not self.scheduler.has_requests()
+            ):
                 # A paused/idle engine has no next wave to deliver an abort.
                 # This also covers an abort of the last request when no later
                 # scheduler wave exists to surface its terminal output.
@@ -766,7 +786,12 @@ class DiffusionEngine:
             with self._cv:
                 if self._rpc_queue.empty() and self.abort_queue.empty() and not self.stop_event.is_set():
                     now = time.monotonic()
-                    if self._scheduling_paused or self._playback_blocked() or not self.scheduler.has_requests():
+                    if (
+                        self._scheduling_paused
+                        or self._has_active_pause_fence()
+                        or self._playback_blocked()
+                        or not self.scheduler.has_requests()
+                    ):
                         wait_timeout: float | None = 1.0
                     else:
                         wait_timeout = self.scheduler.get_execution_wait_timeout(now)
@@ -792,6 +817,7 @@ class DiffusionEngine:
 
                 if (
                     self._scheduling_paused
+                    or self._has_active_pause_fence()
                     or self._playback_blocked()
                     or not self.scheduler.has_requests()
                     or not self._rpc_queue.empty()
@@ -940,7 +966,7 @@ class DiffusionEngine:
         last_waiting = -1
         stable_since = start
 
-        while not self.stop_event.is_set() and not self._scheduling_paused:
+        while not self.stop_event.is_set() and not self._scheduling_paused and not self._has_active_pause_fence():
             waiting = self.scheduler.num_waiting_requests()
             now = time.monotonic()
 
@@ -974,7 +1000,11 @@ class DiffusionEngine:
         with self._cv:
             now = time.monotonic()
             blocked = False
-            for state in (self._streaming_playback or {}).values():
+            for request_id, state in (self._streaming_playback or {}).items():
+                if request_id in (getattr(self, "_fenced_pause_requests", None) or ()) or request_id in (
+                    getattr(self, "_pending_boundary_fences", None) or ()
+                ):
+                    state.idle_since = None
                 waiting = (
                     state.outstanding_chunk is not None
                     or (
@@ -998,7 +1028,11 @@ class DiffusionEngine:
                         and state.generated_seconds + state.next_media_duration - state.played_seconds
                         > state.buffer_seconds + 1e-9
                     )
-                    if client_blocked:
+                    if (
+                        client_blocked
+                        and request_id not in (getattr(self, "_fenced_pause_requests", None) or ())
+                        and request_id not in (getattr(self, "_pending_boundary_fences", None) or ())
+                    ):
                         if state.idle_since is None:
                             state.idle_since = now
                     else:
@@ -1101,6 +1135,7 @@ class DiffusionEngine:
             self.abort(request_id)
             return
         assert isinstance(payload, DiffusionOutput)
+        self._promote_pending_boundary_fence_if_clean(request_id, payload)
         self._put_stream_output(stream, payload)
 
     def _materialize_async_diffusion_output(self, out: DiffusionOutput) -> DiffusionOutput:
@@ -1142,21 +1177,53 @@ class DiffusionEngine:
             out = self._materialize_async_diffusion_output(out)
         return state.finish(out)
 
+    def _promote_pending_boundary_fence_if_clean(self, request_id: str, output: DiffusionOutput | None) -> None:
+        if output is None or output.error or output.aborted:
+            return
+        stream_meta: Any = None
+        if isinstance(output.output, Mapping):
+            out_meta = output.output.get("metadata")
+            if isinstance(out_meta, Mapping):
+                stream_meta = out_meta.get("stream")
+        if not isinstance(stream_meta, Mapping) and isinstance(output.custom_output, Mapping):
+            custom_meta = output.custom_output.get("metadata")
+            stream_meta = (
+                custom_meta.get("stream") if isinstance(custom_meta, Mapping) else output.custom_output.get("stream")
+            )
+        is_clean_boundary = isinstance(stream_meta, Mapping) and stream_meta.get("pause_boundary") is True
+        with self._cv:
+            pending = getattr(self, "_pending_boundary_fences", None)
+            if not pending or request_id not in pending:
+                return
+            if not is_clean_boundary:
+                playback = (self._streaming_playback or {}).get(request_id)
+                is_clean_boundary = playback is not None and playback.pending_boundary
+            if is_clean_boundary:
+                pending.discard(request_id)
+                if self._fenced_pause_requests is None:
+                    self._fenced_pause_requests = set()
+                self._fenced_pause_requests.add(request_id)
+                self._cv.notify_all()
+
     def _expire_streaming_idle(self) -> None:
         with self._cv:
             now = time.monotonic()
-            expired = [
-                request_id
-                for request_id, state in (self._streaming_playback or {}).items()
-                if state.idle_since is not None and now - state.idle_since >= state.idle_timeout_s
-            ]
+            fenced = getattr(self, "_fenced_pause_requests", None) or ()
+            pending_fences = getattr(self, "_pending_boundary_fences", None) or ()
+            expired = []
+            for request_id, playback in (self._streaming_playback or {}).items():
+                if request_id in fenced or request_id in pending_fences:
+                    playback.idle_since = None
+                    continue
+                if playback.idle_since is not None and now - playback.idle_since >= playback.idle_timeout_s:
+                    expired.append(request_id)
             for request_id in expired:
                 assert self._streaming_playback is not None
                 self._streaming_playback.pop(request_id, None)
-                state = self.scheduler.get_request_state(request_id)
-                if state is not None:
+                req_state = self.scheduler.get_request_state(request_id)
+                if req_state is not None:
                     self.scheduler.finish_requests(request_id, DiffusionRequestStatus.FINISHED_ERROR)
-                    state.error = "Streaming idle timeout: no playback or output consumption progress"
+                    req_state.error = "Streaming idle timeout: no playback or output consumption progress"
             if expired:
                 self._cv.notify_all()
 
@@ -1224,12 +1291,169 @@ class DiffusionEngine:
                     ):
                         self.track_streaming_interaction(request_id, interaction["event_id"], pending=False)
 
-            if task.method == "pause_scheduler":
+            if task.method in ("pause_scheduler", "fence_pause"):
                 # A dequeued pause ends this drain whatever became of it, so
                 # the batch that just ran is delivered before anything the
                 # caller queued behind the pause. The rest of the queue is
                 # picked up on the next pass of the busy loop.
                 return
+
+    def _clear_pause_fences_locked(self, request_id: str) -> None:
+        if self._fenced_pause_requests is not None:
+            self._fenced_pause_requests.discard(request_id)
+        pending = getattr(self, "_pending_boundary_fences", None)
+        if pending is not None:
+            pending.discard(request_id)
+        self._cv.notify_all()
+
+    def _run_fence_pause(
+        self,
+        request_id: str,
+        commit_epoch: int | None = None,
+        timeout: float | None = None,
+        *,
+        future: concurrent.futures.Future[Any] | None = None,
+    ) -> dict[str, Any]:
+        deadline = None if timeout is None else time.monotonic() + max(timeout, 0.0)
+
+        def _remaining() -> float | None:
+            if deadline is None:
+                return None
+            return max(0.0, deadline - time.monotonic())
+
+        with self._cv:
+            state = self.scheduler.get_request_state(request_id)
+            fenced = self._fenced_pause_requests is not None and request_id in self._fenced_pause_requests
+            pending_fence = (
+                getattr(self, "_pending_boundary_fences", None) is not None
+                and request_id in self._pending_boundary_fences  # type: ignore[operator]
+            )
+            if state is None and not fenced and not pending_fence:
+                return {"fenced": False, "request_not_found": True}
+
+        barrier_timeout = _remaining()
+        if barrier_timeout is not None and barrier_timeout <= 0:
+            with self._cv:
+                DiffusionEngine._clear_pause_fences_locked(self, request_id)
+            raise TimeoutError(f"fence_pause timed out before barrier for {request_id}")
+        try:
+            self._run_pause_barrier(barrier_timeout)
+        except BaseException:
+            with self._cv:
+                DiffusionEngine._clear_pause_fences_locked(self, request_id)
+            raise
+        if commit_epoch is not None:
+            verify_timeout = _remaining()
+            if verify_timeout is not None and verify_timeout <= 0:
+                with self._cv:
+                    DiffusionEngine._clear_pause_fences_locked(self, request_id)
+                raise TimeoutError(f"fence_pause timed out before boundary verification for {request_id}")
+            verified = False
+            explicit_mismatch = False
+            try:
+                worker_results = self.executor.collective_rpc(
+                    "verify_pause_boundary",
+                    timeout=verify_timeout,
+                    args=(request_id, commit_epoch),
+                )
+            except Exception:
+                worker_results = None
+            if isinstance(worker_results, bool):
+                verified = worker_results
+                explicit_mismatch = worker_results is False
+            elif isinstance(worker_results, list) and worker_results:
+                verified = all(
+                    entry is True or (isinstance(entry, Mapping) and entry.get("verified") is True)
+                    for entry in worker_results
+                )
+                explicit_mismatch = not verified and all(
+                    isinstance(entry, bool) or (isinstance(entry, Mapping) and "verified" in entry)
+                    for entry in worker_results
+                )
+            if not verified:
+                with self._cv:
+                    if future is not None and (future.cancelled() or future.done()):
+                        DiffusionEngine._clear_pause_fences_locked(self, request_id)
+                        return {"fenced": False, "commit_epoch": commit_epoch}
+                    state = self.scheduler.get_request_state(request_id)
+                    active = state is not None and not state.is_finished()
+                    if explicit_mismatch and active:
+                        already_fenced = (
+                            self._fenced_pause_requests is not None and request_id in self._fenced_pause_requests
+                        )
+                        if not already_fenced:
+                            if self._pending_boundary_fences is None:
+                                self._pending_boundary_fences = set()
+                            self._pending_boundary_fences.add(request_id)
+                        self._cv.notify_all()
+                        return {
+                            "fenced": False,
+                            "commit_epoch": commit_epoch,
+                            "awaiting_next_boundary": True,
+                        }
+                    DiffusionEngine._clear_pause_fences_locked(self, request_id)
+                return {"fenced": False, "commit_epoch": commit_epoch}
+        with self._cv:
+            if future is not None and (future.cancelled() or future.done()):
+                DiffusionEngine._clear_pause_fences_locked(self, request_id)
+                return {"fenced": False, "commit_epoch": commit_epoch}
+            if getattr(self, "_pending_boundary_fences", None) is not None:
+                assert self._pending_boundary_fences is not None
+                self._pending_boundary_fences.discard(request_id)
+            if self._fenced_pause_requests is None:
+                self._fenced_pause_requests = set()
+            self._fenced_pause_requests.add(request_id)
+            self._cv.notify_all()
+        return {"fenced": True, "commit_epoch": commit_epoch}
+
+    def _run_unfence_pause(
+        self,
+        request_id: str,
+        *,
+        complete_publish: bool = False,
+        timeout: float | None = None,
+    ) -> None:
+        stream: asyncio.Queue[DiffusionOutput] | None = None
+        chunk_state: RequestStreamState | None = None
+        with self._cv:
+            state = self.scheduler.get_request_state(request_id)
+            fenced = self._fenced_pause_requests is not None and request_id in self._fenced_pause_requests
+            pending_fence = (
+                getattr(self, "_pending_boundary_fences", None) is not None
+                and request_id in self._pending_boundary_fences  # type: ignore[operator]
+            )
+            has_stream = request_id in self._out_streams
+            has_playback = self._streaming_playback is not None and request_id in self._streaming_playback
+            if state is None and not has_stream and not fenced and not pending_fence and not has_playback:
+                return
+            DiffusionEngine._clear_pause_fences_locked(self, request_id)
+            if not complete_publish:
+                return
+            if self._streaming_playback is not None:
+                self._streaming_playback.pop(request_id, None)
+            self._cancel_request_chunk_states_locked([request_id])
+            if state is not None and not state.is_finished():
+                self.scheduler.finish_requests(request_id, DiffusionRequestStatus.FINISHED_COMPLETED)
+            self.scheduler.pop_request_state(request_id)
+            stream = self._out_streams.get(request_id)
+            chunk_state = self._request_chunk_states.pop(request_id, None)
+            if self._request_cancellations is not None:
+                self._request_cancellations.finish(request_id)
+        try:
+            if getattr(self, "execution_mode", None) == DiffusionExecutionMode.STEP_BATCH:
+                effective_timeout = 10.0 if timeout is None else max(0.0, timeout)
+                self.executor.collective_rpc("release_step_requests", timeout=effective_timeout, args=([request_id],))
+            self._remove_diffusion_kv_requests([request_id])
+        finally:
+            out = self._finish_request_stream(
+                chunk_state,
+                DiffusionOutput(finished=True, aborted=True, abort_message="Pause checkpoint published"),
+            )
+            if out is not None and stream is not None:
+                self._put_stream_output(stream, out)
+            with self._cv:
+                if self._out_streams.get(request_id) is stream:
+                    self._out_streams.pop(request_id, None)
 
     def _run_rpc_task(self, task: _RpcTask) -> None:
         fut = task.future
@@ -1255,8 +1479,21 @@ class DiffusionEngine:
                 return
             if task.method == "pause_scheduler":
                 self._run_pause_barrier(remaining)
+            elif task.method == "fence_pause":
+                request_id = task.args[0] if task.args else (task.kwargs or {})["request_id"]
+                commit_epoch = task.args[1] if len(task.args) >= 2 else (task.kwargs or {}).get("commit_epoch")
+                result = self._run_fence_pause(request_id, commit_epoch=commit_epoch, timeout=remaining, future=fut)
             elif task.method == "resume_scheduler":
                 self._open_scheduling_gate()
+            elif task.method == "unfence_pause":
+                request_id = task.args[0] if task.args else (task.kwargs or {})["request_id"]
+                complete_publish = bool(
+                    (task.kwargs or {}).get("complete_publish", task.args[1] if len(task.args) >= 2 else False)
+                )
+                self._run_unfence_pause(request_id, complete_publish=complete_publish, timeout=remaining)
+            elif task.method == "check_request_released":
+                request_id = task.args[0] if task.args else (task.kwargs or {})["request_id"]
+                result = DiffusionEngine._check_request_released(self, request_id, timeout=remaining)
             else:
                 result = self.executor.collective_rpc(
                     method=task.method,
@@ -1300,6 +1537,56 @@ class DiffusionEngine:
         with self._cv:
             self._scheduling_paused = False
             self._cv.notify_all()
+
+    def _check_request_released(self, request_id: str, timeout: float | None = None) -> dict[str, Any]:
+        deadline = None if timeout is None else time.monotonic() + max(timeout, 0.0)
+
+        def _remaining() -> float | None:
+            if deadline is None:
+                return None
+            return max(0.0, deadline - time.monotonic())
+
+        abort_timeout = _remaining()
+        if abort_timeout is not None and abort_timeout <= 0:
+            return {"request_id": request_id, "released": False}
+        try:
+            if abort_timeout is not None:
+                self._process_aborts_queue(timeout=abort_timeout)
+            else:
+                self._process_aborts_queue()
+        except TimeoutError:
+            return {"request_id": request_id, "released": False}
+        with self._cv:
+            state = self.scheduler.get_request_state(request_id)
+            released = (
+                request_id not in self.scheduler._running
+                and request_id not in self.scheduler._waiting
+                and request_id not in self.scheduler._kv_draining_requests
+                and (state is None or state.is_finished())
+            )
+        if not released:
+            return {"request_id": request_id, "released": False}
+        executor = getattr(self, "executor", None)
+        collective_rpc = getattr(executor, "collective_rpc", None)
+        if not callable(collective_rpc):
+            return {"request_id": request_id, "released": False}
+        check_timeout = _remaining()
+        if check_timeout is not None and check_timeout <= 0:
+            return {"request_id": request_id, "released": False}
+        try:
+            worker_results = collective_rpc("check_request_released", timeout=check_timeout, args=(request_id,))
+        except (AttributeError, TimeoutError):
+            return {"request_id": request_id, "released": False}
+        if isinstance(worker_results, bool):
+            released = worker_results
+        elif isinstance(worker_results, list) and worker_results:
+            released = all(
+                entry is True or (isinstance(entry, Mapping) and entry.get("released") is True)
+                for entry in worker_results
+            )
+        else:
+            released = False
+        return {"request_id": request_id, "released": released}
 
     def _run_engine_control(self, method: str, timeout: float | None, kwargs: dict | None) -> None:
         """Bootstrap-path dispatch for engine-local control methods."""
@@ -1430,7 +1717,7 @@ class DiffusionEngine:
                 self._request_cancellations.close()
         self._shutdown_complete = True
 
-    def _cleanup_stepwise_requests(self, request_ids: Iterable[str]) -> None:
+    def _cleanup_stepwise_requests(self, request_ids: Iterable[str], *, timeout: float | None = 10.0) -> None:
         finished = set(request_ids)
         if not finished or self.execution_mode != DiffusionExecutionMode.STEP_BATCH:
             return
@@ -1438,6 +1725,7 @@ class DiffusionEngine:
         try:
             self.executor.collective_rpc(
                 "execute_stepwise",
+                timeout=timeout,
                 args=(
                     DiffusionSchedulerOutput(
                         step_id=0,
@@ -1484,6 +1772,7 @@ class DiffusionEngine:
             # Detach output state before finalization permits request-id reuse.
             # Waiting on final packing must never pop a newly admitted stream.
             chunk_state = self._request_chunk_states.pop(request_id, None)
+            self._clear_pause_fences_locked(request_id)
         finished = self._finalize_finished_request(request_id, runner_output, missing_result_error)
         out = self._finish_request_stream(chunk_state, finished)
         if out is None:
@@ -1568,6 +1857,7 @@ class DiffusionEngine:
             elif req_output is not None and req_output.result is not None:
                 # This is a non-terminal chunk. It is not in scheduler's
                 # finished_ids, but it still belongs on the request stream.
+                self._promote_pending_boundary_fence_if_clean(request_id, req_output.result)
                 self._put_output(request_id, req_output.result)
 
         # Then handle other requests that are finished in this round.
@@ -2294,6 +2584,13 @@ class DiffusionEngine:
             if method == "pause_scheduler":
                 self._check_pause_request(kwargs)
                 self._scheduling_paused = True
+            elif method == "unfence_pause":
+                request_id = args[0] if args else (kwargs or {})["request_id"]
+                complete_publish = bool((kwargs or {}).get("complete_publish", args[1] if len(args) >= 2 else False))
+                if not complete_publish:
+                    self._clear_pause_fences_locked(request_id)
+                    task.future.set_result(None)
+                    return task
             self._rpc_queue.put(task)
             self._cv.notify_all()
         return task
@@ -2344,6 +2641,22 @@ class DiffusionEngine:
                         return self.track_streaming_interaction(*args, **(kwargs or {}))
                     if self._closed:
                         raise self._closed_error()
+                    if method == "check_request_released":
+                        request_id = args[0] if args else (kwargs or {})["request_id"]
+                        return DiffusionEngine._check_request_released(self, request_id, timeout=timeout)
+                    if method == "fence_pause":
+                        request_id = args[0] if args else (kwargs or {})["request_id"]
+                        commit_epoch = args[1] if len(args) >= 2 else (kwargs or {}).get("commit_epoch")
+                        return self._run_fence_pause(request_id, commit_epoch=commit_epoch, timeout=timeout)
+                    if method == "unfence_pause":
+                        request_id = args[0] if args else (kwargs or {})["request_id"]
+                        complete_publish = bool(
+                            (kwargs or {}).get("complete_publish", args[1] if len(args) >= 2 else False)
+                        )
+                        DiffusionEngine._run_unfence_pause(
+                            self, request_id, complete_publish=complete_publish, timeout=timeout
+                        )
+                        return None
                     if method in ("pause_scheduler", "resume_scheduler"):
                         return self._run_engine_control(method, timeout, kwargs)
                     return self.executor.collective_rpc(
@@ -2359,6 +2672,11 @@ class DiffusionEngine:
             return task.future.result(timeout=timeout)
         except concurrent.futures.TimeoutError as exc:
             task.future.cancel()
+            if method == "fence_pause":
+                request_id = args[0] if args else (kwargs or {}).get("request_id")
+                if isinstance(request_id, str):
+                    with self._cv:
+                        self._clear_pause_fences_locked(request_id)
             raise TimeoutError(f"RPC call to {method} timed out.") from exc
 
     async def async_collective_rpc(
@@ -2381,8 +2699,15 @@ class DiffusionEngine:
             if timeout is None:
                 return await aio_fut
             return await asyncio.wait_for(aio_fut, timeout=timeout)
-        except asyncio.TimeoutError as exc:
+        except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
             task.future.cancel()
+            if method == "fence_pause":
+                request_id = args[0] if args else (kwargs or {}).get("request_id")
+                if isinstance(request_id, str):
+                    with self._cv:
+                        self._clear_pause_fences_locked(request_id)
+            if isinstance(exc, asyncio.CancelledError):
+                raise
             raise TimeoutError(f"RPC call to {method} timed out.") from exc
 
     def _put_queue_output(
@@ -2390,7 +2715,7 @@ class DiffusionEngine:
         queue: asyncio.Queue[DiffusionOutput],
         output: DiffusionOutput,
     ) -> None:
-        loop = self.main_loop
+        loop = getattr(self, "main_loop", None)
         if loop is not None and loop.is_running():
             loop.call_soon_threadsafe(queue.put_nowait, output)
         else:
@@ -2525,15 +2850,20 @@ class DiffusionEngine:
                 self.abort_queue.put(req_id)
             self._cv.notify_all()
 
-    def _process_aborts_queue(self) -> None:
+    def _process_aborts_queue(self, *, timeout: float | None = None) -> None:
         with self._cv:
             try:
-                self._drain_abort_queue()
+                self._drain_abort_queue(timeout=timeout)
+            except TimeoutError:
+                if timeout is not None:
+                    raise
+                self._fail_engine(TimeoutError("Timed out draining abort queue"))
+                raise
             except Exception as exc:
                 self._fail_engine(exc)
                 raise
 
-    def _drain_abort_queue(self) -> None:
+    def _drain_abort_queue(self, *, timeout: float | None = None) -> None:
         if self.abort_queue.empty():
             return
 
@@ -2542,9 +2872,10 @@ class DiffusionEngine:
             ids = self.abort_queue.get_nowait()
             request_ids.extend((ids,) if isinstance(ids, str) else ids)
 
-        self._abort_requests(request_ids)
+        self._abort_requests(request_ids, timeout=timeout)
 
-    def _abort_requests(self, request_ids: str | Iterable[str]) -> None:
+    def _abort_requests(self, request_ids: str | Iterable[str], *, timeout: float | None = None) -> None:
+        deadline = None if timeout is None else time.monotonic() + max(timeout, 0.0)
         request_ids = [request_ids] if isinstance(request_ids, str) else list(request_ids)
         request_ids = list(dict.fromkeys(request_ids))
 
@@ -2552,7 +2883,13 @@ class DiffusionEngine:
         # arrives during KV drain is not delivered as success.
         self._cancel_request_chunk_states_locked(request_ids)
         self._poll_native_kv(drain_request_ids=request_ids)
+        fenced = getattr(self, "_fenced_pause_requests", None)
+        pending_fences = getattr(self, "_pending_boundary_fences", None)
         for request_id in request_ids:
+            if fenced is not None:
+                fenced.discard(request_id)
+            if pending_fences is not None:
+                pending_fences.discard(request_id)
             if self._streaming_playback is not None:
                 self._streaming_playback.pop(request_id, None)
             if self.scheduler.get_request_state(request_id) is not None:
@@ -2560,7 +2897,8 @@ class DiffusionEngine:
         if getattr(self, "execution_mode", None) == DiffusionExecutionMode.STEP_BATCH and request_ids:
             # Abort processing is serialized with execution. There may never be
             # another scheduler wave to deliver finished_req_ids to the runner.
-            self.executor.collective_rpc("release_step_requests", args=(request_ids,))
+            effective_timeout = 10.0 if deadline is None else max(0.0, deadline - time.monotonic())
+            self.executor.collective_rpc("release_step_requests", timeout=effective_timeout, args=(request_ids,))
         self._remove_diffusion_kv_requests(request_ids)
 
     def _finalize_finished_request(

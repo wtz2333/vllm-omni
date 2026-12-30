@@ -27,12 +27,16 @@ class _CompletionEvent(Protocol):
 _PENDING_PIXEL_OWNERS: list[tuple[_CompletionEvent, tuple[object, ...]]] = []
 
 
+def retire_completed_pixel_owners() -> None:
+    _PENDING_PIXEL_OWNERS[:] = [(event, held) for event, held in _PENDING_PIXEL_OWNERS if not event.query()]
+
+
 def _retain_until_complete(owners, device):
     if device.type != "npu":
         return
     # Work.wait installs a stream dependency; it need not block the host.
     # An event after reassembly also covers all receive-buffer consumers.
-    _PENDING_PIXEL_OWNERS[:] = [(event, held) for event, held in _PENDING_PIXEL_OWNERS if not event.query()]
+    retire_completed_pixel_owners()
     if len(_PENDING_PIXEL_OWNERS) >= 32:
         raise RuntimeError("Final-pixel completion owners failed to retire; restart eight workers")
     event = torch.npu.Event()

@@ -5,11 +5,11 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable
-from contextlib import nullcontext
-from dataclasses import dataclass
+from collections.abc import Iterable, Sequence
+from contextlib import AbstractContextManager, nullcontext
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, NoReturn, cast
 
 import torch
 import torch.nn as nn
@@ -42,7 +42,71 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
     from vllm_omni.diffusion.models.lingbot_world.leased_post_attention import Lease
+    from vllm_omni.experimental.ar_diffusion.spi import BlockKVSnapshot, ShardingMetadata
     from vllm_omni.experimental.ar_diffusion.worldkv import WorldKV
+
+
+class _LingBotSyncedFailureError(RuntimeError):
+    _lingbot_synced = True
+
+
+def _raise_lingbot_synced_failure(local_exc: BaseException | None, fallback_message: str) -> NoReturn:
+    if local_exc is not None:
+        try:
+            setattr(local_exc, "_lingbot_synced", True)
+        except (AttributeError, TypeError):
+            raise _LingBotSyncedFailureError(str(local_exc) or fallback_message) from local_exc
+        raise local_exc
+    raise _LingBotSyncedFailureError(fallback_message)
+
+
+def _is_lingbot_synced_failure(exc: BaseException | None) -> bool:
+    return isinstance(exc, _LingBotSyncedFailureError) or bool(getattr(exc, "_lingbot_synced", False))
+
+
+def _lingbot_tp_world_size() -> int:
+    from vllm.distributed import get_tp_group
+
+    try:
+        return int(getattr(get_tp_group(), "world_size", 1))
+    except AssertionError:
+        return 1
+
+
+def _lingbot_any_rank_failed(local_failed: bool, *, device: torch.device | None = None) -> bool:
+    """All-reduce a local failure flag across SP and TP groups before collectives."""
+    if not torch.distributed.is_initialized():
+        return local_failed
+    from vllm.distributed import get_tp_group
+
+    from vllm_omni.diffusion.distributed.parallel_state import get_sp_group
+    from vllm_omni.diffusion.distributed.utils import get_local_device
+
+    try:
+        sp_group = get_sp_group()
+    except AssertionError:
+        sp_group = None
+    try:
+        tp_group = get_tp_group()
+    except AssertionError:
+        tp_group = None
+
+    failed = local_failed
+    for coordinator in (sp_group, tp_group):
+        if coordinator is None or getattr(coordinator, "world_size", 1) <= 1:
+            continue
+        group = getattr(coordinator, "device_group", None)
+        if group is None:
+            continue
+        tensor_device = (
+            torch.device("cpu")
+            if isinstance(group, torch.distributed.ProcessGroup) and torch.distributed.get_backend(group) == "gloo"
+            else (device if device is not None else get_local_device())
+        )
+        signal = torch.tensor(1 if failed else 0, dtype=torch.int32, device=tensor_device)
+        torch.distributed.all_reduce(signal, op=torch.distributed.ReduceOp.MAX, group=group)
+        failed = bool(signal.item())
+    return failed
 
 
 @dataclass
@@ -67,7 +131,7 @@ class LingBotAttentionCache:
 class LingBotTransformerCache:
     """One request's per-layer video K/V and reusable text K/V."""
 
-    self_attention: list[LingBotAttentionCache | ARDiffusionPagedLayerContext | ARDiffusionPagedLayerInputs]
+    self_attention: Sequence[LingBotAttentionCache | ARDiffusionPagedLayerContext | ARDiffusionPagedLayerInputs | None]
     cross_attention: list[LingBotAttentionCache | None]
     worldkv: WorldKV | None = None
 
@@ -269,6 +333,7 @@ class LingBotSelfAttention(nn.Module):
         if num_heads % tp_size != 0:
             raise ValueError(f"num_heads={num_heads} must be divisible by tp_size={tp_size}.")
 
+        self._tp_size = tp_size
         self.dim = dim
         self.num_heads = num_heads
         self.head_dim = dim // num_heads
@@ -446,21 +511,84 @@ class LingBotSelfAttention(nn.Module):
 
         group = self.ulysses_group
         sp_size = self.ulysses_world_size
-        x, scale = ops.scaled_fp8_quant(hidden_states[0], use_per_token_if_dynamic=True)
-        x = _gather_sp2(x.view(torch.uint8), group, sp_size).view(x.dtype)
-        scale = _gather_sp2(scale, group, sp_size)
-        qkv = torch._scaled_mm(
-            x,
-            self._sp2_weight,
-            scale,
-            self._sp2_scale,
-            bias=self._sp2_bias,
-            out_dtype=torch.bfloat16,
-            use_fast_accum=True,
+        is_cuda_capturing = bool(
+            hidden_states.device.type == "cuda"
+            and torch.cuda.is_available()
+            and torch.cuda.is_current_stream_capturing()
         )
-        query, key, value = qkv.chunk(3, dim=-1)
-        sums = torch.stack((query.float().square().sum(-1), key.float().square().sum(-1)))
-        torch.distributed.all_reduce(sums, group=group)
+        sync_gather = (
+            sp_size > 1
+            and torch.distributed.is_initialized()
+            and not torch.compiler.is_compiling()
+            and not is_cuda_capturing
+        )
+        if sync_gather:
+            gather_prep_exc: BaseException | None = None
+            x_dtype: torch.dtype | None = None
+            x_u8: torch.Tensor | None = None
+            scale: torch.Tensor | None = None
+            x_out: torch.Tensor | None = None
+            scale_out: torch.Tensor | None = None
+            try:
+                x, scale = ops.scaled_fp8_quant(hidden_states[0], use_per_token_if_dynamic=True)
+                x_dtype = x.dtype
+                x_u8 = x.view(torch.uint8)
+                x_out = x_u8.new_empty((sp_size * x_u8.shape[0], *x_u8.shape[1:]))
+                scale_out = scale.new_empty((sp_size * scale.shape[0], *scale.shape[1:]))
+            except BaseException as exc:
+                gather_prep_exc = exc
+            if _lingbot_any_rank_failed(gather_prep_exc is not None, device=hidden_states.device):
+                _raise_lingbot_synced_failure(
+                    gather_prep_exc, "LingBot SP gathered QKV preparation failed on another rank."
+                )
+            assert x_dtype is not None and x_u8 is not None and scale is not None
+            assert x_out is not None and scale_out is not None
+            torch.distributed.all_gather_into_tensor(x_out, x_u8, group=group)
+            torch.distributed.all_gather_into_tensor(scale_out, scale, group=group)
+            x = x_out.view(x_dtype)
+            scale = scale_out
+
+            sum_prep_exc: BaseException | None = None
+            query: torch.Tensor | None = None
+            key: torch.Tensor | None = None
+            value: torch.Tensor | None = None
+            sums: torch.Tensor | None = None
+            try:
+                qkv = torch._scaled_mm(
+                    x,
+                    self._sp2_weight,
+                    scale,
+                    self._sp2_scale,
+                    bias=self._sp2_bias,
+                    out_dtype=torch.bfloat16,
+                    use_fast_accum=True,
+                )
+                query, key, value = qkv.chunk(3, dim=-1)
+                sums = torch.stack((query.float().square().sum(-1), key.float().square().sum(-1)))
+            except BaseException as exc:
+                sum_prep_exc = exc
+            if _lingbot_any_rank_failed(sum_prep_exc is not None, device=hidden_states.device):
+                _raise_lingbot_synced_failure(
+                    sum_prep_exc, "LingBot SP gathered QKV RMS preparation failed on another rank."
+                )
+            assert query is not None and key is not None and value is not None and sums is not None
+            torch.distributed.all_reduce(sums, group=group)
+        else:
+            x, scale = ops.scaled_fp8_quant(hidden_states[0], use_per_token_if_dynamic=True)
+            x = _gather_sp2(x.view(torch.uint8), group, sp_size).view(x.dtype)
+            scale = _gather_sp2(scale, group, sp_size)
+            qkv = torch._scaled_mm(
+                x,
+                self._sp2_weight,
+                scale,
+                self._sp2_scale,
+                bias=self._sp2_bias,
+                out_dtype=torch.bfloat16,
+                use_fast_accum=True,
+            )
+            query, key, value = qkv.chunk(3, dim=-1)
+            sums = torch.stack((query.float().square().sum(-1), key.float().square().sum(-1)))
+            torch.distributed.all_reduce(sums, group=group)
         cosine, sine = rotary_emb
 
         def normalize_rotate(x: torch.Tensor, total: torch.Tensor, norm: RMSNorm) -> torch.Tensor:
@@ -479,33 +607,110 @@ class LingBotSelfAttention(nn.Module):
         self, hidden_states: torch.Tensor, rotary_emb: tuple[torch.Tensor, torch.Tensor] | None
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         # Project logical [B, S, D] tokens into TP-local
-        # [B, S, num_local_heads, head_dim].
-        qkv, _ = self.qkv(hidden_states.to(dtype=self.norm_q.weight.dtype))
-        query, key, value = qkv.split((self.tp_inner_dim, self.tp_inner_dim, self.tp_inner_dim), dim=-1)
-        query = self.norm_q(query)
-        key = self.norm_k(key)
+        # [B, S, num_local_heads, head_dim]. When TP > 1, synchronize QKV
+        # projection before norm_q/norm_k TP all-reduces; when TP == 1, keep
+        # projection and norms inside the single pre-exchange try-block so SP2
+        # does not add an extra barrier.
+        is_cuda_capturing = (
+            (self._tp_size > 1 or self.ulysses_world_size > 1)
+            and hidden_states.device.type == "cuda"
+            and torch.cuda.is_available()
+            and torch.cuda.is_current_stream_capturing()
+        )
+        sync_pre_exchange = (
+            self.ulysses_world_size > 1
+            and torch.distributed.is_initialized()
+            and self.num_local_heads % self.ulysses_world_size == 0
+            and not torch.compiler.is_compiling()
+            and not is_cuda_capturing
+        )
+        query: torch.Tensor | None = None
+        key: torch.Tensor | None = None
+        value: torch.Tensor | None = None
+        if self._tp_size > 1:
+            qkv_proj_exc: BaseException | None = None
+            try:
+                qkv, _ = self.qkv(hidden_states.to(dtype=self.norm_q.weight.dtype))
+                query, key, value = qkv.split((self.tp_inner_dim, self.tp_inner_dim, self.tp_inner_dim), dim=-1)
+            except BaseException as exc:
+                qkv_proj_exc = exc
+            if not torch.compiler.is_compiling() and not is_cuda_capturing:
+                if _lingbot_any_rank_failed(qkv_proj_exc is not None, device=hidden_states.device):
+                    _raise_lingbot_synced_failure(qkv_proj_exc, "LingBot QKV projection failed on another rank.")
+            elif qkv_proj_exc is not None:
+                raise qkv_proj_exc
+            assert query is not None and key is not None and value is not None
+            query = self.norm_q(query)
+            key = self.norm_k(key)
 
-        query = query.unflatten(2, (self.num_local_heads, self.head_dim))
-        key = key.unflatten(2, (self.num_local_heads, self.head_dim))
-        value = value.unflatten(2, (self.num_local_heads, self.head_dim))
-        if rotary_emb is not None:
-            cos, sin = rotary_emb
-            query = self.rotary_embedding(query, cos, sin)
-            key = self.rotary_embedding(key, cos, sin)
+        qkv_prep_exc: BaseException | None = None
+        stacked_qkv: torch.Tensor | None = None
+        input_t: torch.Tensor | None = None
+        output_buf: torch.Tensor | None = None
+        sp_meta: tuple[int, int, int, int] | None = None
+        try:
+            if self._tp_size == 1:
+                qkv, _ = self.qkv(hidden_states.to(dtype=self.norm_q.weight.dtype))
+                query, key, value = qkv.split((self.tp_inner_dim, self.tp_inner_dim, self.tp_inner_dim), dim=-1)
+                query = self.norm_q(query)
+                key = self.norm_k(key)
+            assert query is not None and key is not None and value is not None
+            query = query.unflatten(2, (self.num_local_heads, self.head_dim))
+            key = key.unflatten(2, (self.num_local_heads, self.head_dim))
+            value = value.unflatten(2, (self.num_local_heads, self.head_dim))
+            if rotary_emb is not None:
+                cos, sin = rotary_emb
+                query = self.rotary_embedding(query, cos, sin)
+                key = self.rotary_embedding(key, cos, sin)
+
+            if self.ulysses_world_size > 1:
+                stacked_qkv = torch.stack((query, key, value), dim=2)
+                if sync_pre_exchange:
+                    bs, shard_seqlen, t_cnt, hc, hs = stacked_qkv.shape
+                    if t_cnt != 3:
+                        raise RuntimeError(f"Expected 3 QKV tensors, got {t_cnt}.")
+                    sp_size = self.ulysses_world_size
+                    seqlen = shard_seqlen * sp_size
+                    shard_hc = hc // sp_size
+                    input_t = (
+                        stacked_qkv.reshape(bs, shard_seqlen, 3, sp_size, shard_hc, hs).transpose(0, 3).contiguous()
+                    )
+                    output_buf = torch.empty_like(input_t)
+                    sp_meta = (bs, seqlen, shard_hc, hs)
+        except BaseException as exc:
+            qkv_prep_exc = exc
 
         if self.ulysses_world_size > 1:
-            # One fused sequence->head all-to-all for q/k/v instead of three:
-            # (B, S/N, 3, H, D) -> (B, S, 3, H/N, D). Same head-group assignment
-            # as the per-tensor 4D exchange (rank r receives head group r), so
-            # the result is a pure permutation of the three-call version, with a
-            # 3x larger message and one third of the latency-bound collectives.
-            qkv = all_to_all_5D(
-                torch.stack((query, key, value), dim=2),
-                scatter_idx=3,
-                gather_idx=1,
-                group=self.ulysses_group,
-            )
+            if sync_pre_exchange:
+                if _lingbot_any_rank_failed(qkv_prep_exc is not None, device=hidden_states.device):
+                    _raise_lingbot_synced_failure(qkv_prep_exc, "LingBot SP QKV preparation failed on another rank.")
+                assert input_t is not None and output_buf is not None and sp_meta is not None
+                bs, seqlen, shard_hc, hs = sp_meta
+                torch.distributed.all_to_all_single(output_buf, input_t, group=self.ulysses_group)
+                qkv = (
+                    output_buf.reshape(seqlen, 3, bs, shard_hc, hs)
+                    .transpose(0, 2)
+                    .transpose(1, 2)
+                    .contiguous()
+                    .reshape(bs, seqlen, 3, shard_hc, hs)
+                    .contiguous()
+                )
+            else:
+                if qkv_prep_exc is not None:
+                    raise qkv_prep_exc
+                assert stacked_qkv is not None
+                # One fused sequence->head all-to-all for q/k/v instead of three:
+                # (B, S/N, 3, H, D) -> (B, S, 3, H/N, D).
+                qkv = all_to_all_5D(
+                    stacked_qkv,
+                    scatter_idx=3,
+                    gather_idx=1,
+                    group=self.ulysses_group,
+                )
             query, key, value = qkv.unbind(2)
+        elif qkv_prep_exc is not None:
+            raise qkv_prep_exc
+        assert query is not None and key is not None and value is not None
         return query, key, value
 
     def forward(
@@ -519,97 +724,316 @@ class LingBotSelfAttention(nn.Module):
         update_cache: bool = True,
         _projection_lease: Lease | None = None,
         worldkv_layer: tuple[WorldKV, int] | None = None,
+        donor_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+        donor_weight: float | None = None,
+        max_donor_share: float | None = None,
+        share_cap_temperature: float = 0.5,
+        kv_capture: list[tuple[torch.Tensor, torch.Tensor]] | None = None,
     ) -> torch.Tensor:
         gather_sp2 = hasattr(self, "_sp2_weight") and isinstance(cache, ARDiffusionPagedLayerInputs)
         sp_size = self.ulysses_world_size
-        if gather_sp2:
-            local_tokens = 4680 // sp_size
-            if hidden_states.shape != (1, local_tokens, 5120) or hidden_states.dtype != torch.bfloat16:
-                raise ValueError(f"SP{sp_size} gather requires {local_tokens} local BF16 tokens of width 5120.")
-            if rotary_emb is None or any(table.shape != (4680, 64) for table in rotary_emb):
-                raise ValueError(f"SP{sp_size} gather requires the global rotary tables.")
-            query, key, value = self._gathered_qkv(hidden_states, rotary_emb)
-        else:
-            query, key, value = self._stock_qkv(hidden_states, rotary_emb)
+        if isinstance(cache, ARDiffusionPagedLayerInputs) and hidden_states.shape[0] != 1:
+            raise RuntimeError("LingBot AR-Diffusion paged attention requires batch_size=1.")
+        donor_active = kv_capture is None and donor_kv is not None and donor_weight is not None and donor_weight != 0.0
+        if donor_active:
+            from vllm_omni.experimental.ar_diffusion.spi import validate_attention_weight
 
-        if worldkv_layer is not None:
-            memory, layer = worldkv_layer
-            visible_key, visible_value = memory.assemble(layer, query, key, value)
-            output = self.attn(query, visible_key, visible_value)
-        elif isinstance(cache, ARDiffusionPagedLayerInputs):
-            if query.shape[0] != 1:
-                raise RuntimeError("LingBot AR-Diffusion paged attention requires batch_size=1.")
-            output = paged_write_attn(
-                cache,
-                query[0],
-                key[0],
-                value[0],
-                None,
-                None,
-                self.head_dim**-0.5,
-            ).unsqueeze(0)
-        else:
-            if cache is None:
+            validate_attention_weight(donor_weight)
+            if update_cache:
+                raise ValueError("LingBot donor attention is available on denoise probes only")
+            if worldkv_layer is None and cache is None:
+                raise ValueError("LingBot donor attention requires native KV")
+            if (
+                not isinstance(donor_kv, tuple)
+                or len(donor_kv) != 2
+                or not all(isinstance(tensor, torch.Tensor) for tensor in donor_kv)
+            ):
+                raise ValueError("LingBot donor_kv must be a (key, value) tensor pair")
+            donor_key, donor_value = donor_kv
+            if (
+                donor_key.ndim != 4
+                or donor_value.ndim != 4
+                or not donor_key.numel()
+                or donor_key.shape[:-1] != donor_value.shape[:-1]
+                or donor_key.shape[0] != hidden_states.shape[0]
+                or donor_key.shape[2] != self.num_sp_heads
+                or donor_key.shape[3] != self.head_dim
+                or donor_value.shape[3] != self.head_dim
+                or donor_key.device != donor_value.device
+                or donor_key.dtype != donor_value.dtype
+                or not donor_key.is_floating_point()
+            ):
+                raise ValueError(
+                    "LingBot donor K/V tensors must match [batch, tokens, num_sp_heads, head_dim] "
+                    f"with num_sp_heads={self.num_sp_heads}, head_dim={self.head_dim}"
+                )
+        elif kv_capture is None and worldkv_layer is None:
+            if cache is None and not isinstance(cache, ARDiffusionPagedLayerInputs):
                 raise ValueError("LingBot self-attention requires a cache unless WorldKV owns the history.")
-            # The direct path sees history + current K/V even when the caller
-            # asks not to mutate persistent cache state.
-            visible_key, visible_value = self._update_cache(
-                cache,
-                key,
-                value,
-                current_start,
-                sink_tokens=sink_tokens,
-                update_cache=update_cache,
-            )
-            if (query.is_cuda or query.device.type == "npu") and query.shape[0] == 1:
-                # Package the visible window as a block table and call the
-                # same block-table entry point as the realtime path
-                # (FlashAttention on CUDA, the fused kernel on NPU) so direct
-                # replay is a numerical oracle for paged execution, rather
-                # than a comparison between two different attention kernels.
-                block_size = key.shape[1]
-                key_cache = visible_key[0].unflatten(0, (-1, block_size))
-                value_cache = visible_value[0].unflatten(0, (-1, block_size))
-                block_count = key_cache.shape[0]
-                block_table = torch.arange(
-                    block_count,
-                    dtype=torch.int32,
-                    device=query.device,
-                ).unsqueeze(0)
-                query_start_loc = torch.tensor(
-                    [0, query.shape[1]],
-                    dtype=torch.int32,
-                    device=query.device,
-                )
-                seq_lens = torch.tensor(
-                    [visible_key.shape[1]],
-                    dtype=torch.int32,
-                    device=query.device,
-                )
-                output = ar_diffusion_paged_attention(
-                    query,
-                    key_cache,
-                    value_cache,
-                    block_table=block_table,
-                    query_start_loc=query_start_loc,
-                    seq_lens=seq_lens,
-                    max_query_len=query.shape[1],
-                    max_seq_len=visible_key.shape[1],
-                    softmax_scale=self.head_dim**-0.5,
-                    npu_lengths=(query.shape[1], visible_key.shape[1]) if query.device.type == "npu" else None,
-                )
+        is_cuda_capturing = (
+            (sp_size > 1 or self._tp_size > 1)
+            and hidden_states.device.type == "cuda"
+            and torch.cuda.is_available()
+            and torch.cuda.is_current_stream_capturing()
+        )
+        sync_reverse_exchange = (
+            sp_size > 1
+            and torch.distributed.is_initialized()
+            and not torch.compiler.is_compiling()
+            and not is_cuda_capturing
+        )
+        sync_tp_out = (
+            self._tp_size > 1
+            and torch.distributed.is_initialized()
+            and _projection_lease is None
+            and not torch.compiler.is_compiling()
+            and not is_cuda_capturing
+        )
+        sync_pre_out = sync_reverse_exchange or sync_tp_out
+        rev_prep_exc: BaseException | None = None
+        output: torch.Tensor | None = None
+        flattened: torch.Tensor | None = None
+        rev_use_sp2 = False
+        rev_input_t: torch.Tensor | None = None
+        rev_output_buf: torch.Tensor | None = None
+        rev_meta: tuple[int, int, int, int] | None = None
+        lease_destination: torch.Tensor | None = None
+        try:
+            if gather_sp2:
+                local_tokens = 4680 // sp_size
+                if hidden_states.shape != (1, local_tokens, 5120) or hidden_states.dtype != torch.bfloat16:
+                    raise ValueError(f"SP{sp_size} gather requires {local_tokens} local BF16 tokens of width 5120.")
+                if rotary_emb is None or any(table.shape != (4680, 64) for table in rotary_emb):
+                    raise ValueError(f"SP{sp_size} gather requires the global rotary tables.")
+                query, key, value = self._gathered_qkv(hidden_states, rotary_emb)
             else:
+                query, key, value = self._stock_qkv(hidden_states, rotary_emb)
+
+            if kv_capture is not None:
+                kv_capture.append((key.detach(), value.detach()))
+                output = self.attn(query, key, value)
+            elif donor_active:
+                assert donor_kv is not None and donor_weight is not None
+                from vllm_omni.experimental.ar_diffusion.kv_cache.paged_attention import (
+                    gather_paged_video_kv,
+                    paged_write_attn_with_lse,
+                )
+                from vllm_omni.experimental.ar_diffusion.spi import (
+                    attention_with_donor,
+                    merge_donor_attention,
+                    supports_flash_lse,
+                )
+
+                if (
+                    worldkv_layer is None
+                    and isinstance(cache, ARDiffusionPagedLayerInputs)
+                    and supports_flash_lse(query, cache.key_pool, cache.value_pool)
+                ):
+                    native = paged_write_attn_with_lse(cache, query, key, value, self.head_dim**-0.5)
+                    output = merge_donor_attention(
+                        query,
+                        native,
+                        donor_kv,
+                        donor_weight,
+                        max_donor_share=max_donor_share,
+                        share_cap_temperature=share_cap_temperature,
+                    )
+                else:
+                    if worldkv_layer is not None:
+                        memory, layer = worldkv_layer
+                        visible_key, visible_value = memory.assemble(layer, query, key, value)
+                    elif isinstance(cache, ARDiffusionPagedLayerInputs):
+                        visible_key, visible_value = gather_paged_video_kv(cache, key, value)
+                    elif cache is not None:
+                        visible_key, visible_value = self._update_cache(
+                            cache, key, value, current_start, sink_tokens=sink_tokens, update_cache=False
+                        )
+                    else:
+                        raise ValueError("LingBot donor attention requires native KV")
+                    output = attention_with_donor(
+                        query,
+                        visible_key,
+                        visible_value,
+                        donor_kv,
+                        donor_weight,
+                        max_donor_share=max_donor_share,
+                        share_cap_temperature=share_cap_temperature,
+                    )
+            elif worldkv_layer is not None:
+                memory, layer = worldkv_layer
+                visible_key, visible_value = memory.assemble(layer, query, key, value)
                 output = self.attn(query, visible_key, visible_value)
-        if self.ulysses_world_size > 1:
-            if _projection_lease is not None:
-                destination = _projection_lease.projection_input.unflatten(2, (40, 128))
-                all_to_all_4D(output, 1, 2, self.ulysses_group, _output_destination=destination)
-                _projection_lease.mark_projection_written()
-                return _projection_lease.finish()[0]
-            if gather_sp2 and output.is_cuda and output.shape == (1, 4680, self.num_sp_heads, self.head_dim):
-                output = _reverse_sp2(output, self.ulysses_group, sp_size)
+            elif isinstance(cache, ARDiffusionPagedLayerInputs):
+                if query.shape[0] != 1:
+                    raise RuntimeError("LingBot AR-Diffusion paged attention requires batch_size=1.")
+                output = paged_write_attn(
+                    cache,
+                    query[0],
+                    key[0],
+                    value[0],
+                    None,
+                    None,
+                    self.head_dim**-0.5,
+                ).unsqueeze(0)
             else:
-                output = SeqAllToAll4D.apply(self.ulysses_group, output, 1, 2, False)
+                if cache is None:
+                    raise ValueError("LingBot self-attention requires a cache unless WorldKV owns the history.")
+                # The direct path sees history + current K/V even when the caller
+                # asks not to mutate persistent cache state.
+                visible_key, visible_value = self._update_cache(
+                    cache,
+                    key,
+                    value,
+                    current_start,
+                    sink_tokens=sink_tokens,
+                    update_cache=update_cache,
+                )
+                if (query.is_cuda or query.device.type == "npu") and query.shape[0] == 1:
+                    # Package the visible window as a block table and call the
+                    # same block-table entry point as the realtime path
+                    # (FlashAttention on CUDA, the fused kernel on NPU) so direct
+                    # replay is a numerical oracle for paged execution, rather
+                    # than a comparison between two different attention kernels.
+                    block_size = key.shape[1]
+                    key_cache = visible_key[0].unflatten(0, (-1, block_size))
+                    value_cache = visible_value[0].unflatten(0, (-1, block_size))
+                    block_count = key_cache.shape[0]
+                    block_table = torch.arange(
+                        block_count,
+                        dtype=torch.int32,
+                        device=query.device,
+                    ).unsqueeze(0)
+                    query_start_loc = torch.tensor(
+                        [0, query.shape[1]],
+                        dtype=torch.int32,
+                        device=query.device,
+                    )
+                    seq_lens = torch.tensor(
+                        [visible_key.shape[1]],
+                        dtype=torch.int32,
+                        device=query.device,
+                    )
+                    output = ar_diffusion_paged_attention(
+                        query,
+                        key_cache,
+                        value_cache,
+                        block_table=block_table,
+                        query_start_loc=query_start_loc,
+                        seq_lens=seq_lens,
+                        max_query_len=query.shape[1],
+                        max_seq_len=visible_key.shape[1],
+                        softmax_scale=self.head_dim**-0.5,
+                        npu_lengths=(query.shape[1], visible_key.shape[1]) if query.device.type == "npu" else None,
+                    )
+                else:
+                    output = self.attn(query, visible_key, visible_value)
+
+            rev_use_sp2 = bool(
+                gather_sp2 and output.is_cuda and output.shape == (1, 4680, self.num_sp_heads, self.head_dim)
+            )
+            if sync_reverse_exchange and _projection_lease is not None:
+                lease_destination = _projection_lease.projection_input.unflatten(2, (40, 128))
+            elif sync_reverse_exchange:
+                if rev_use_sp2:
+                    local_tokens = output.shape[1] // sp_size
+                    rev_input_t = output.reshape(sp_size, local_tokens, output.shape[2], output.shape[3]).contiguous()
+                    rev_output_buf = torch.empty_like(rev_input_t)
+                    rev_meta = (1, local_tokens, output.shape[2], output.shape[3])
+                elif not gather_sp2 and output.ndim == 4 and output.shape[1] % sp_size == 0:
+                    bs, seqlen, shard_hc, hs = output.shape
+                    hc = shard_hc * sp_size
+                    shard_seqlen = seqlen // sp_size
+                    rev_input_t = (
+                        output.reshape(bs, sp_size, shard_seqlen, shard_hc, hs)
+                        .transpose(0, 3)
+                        .transpose(0, 1)
+                        .contiguous()
+                        .reshape(sp_size, shard_hc, shard_seqlen, bs, hs)
+                    )
+                    rev_output_buf = torch.empty_like(rev_input_t)
+                    rev_meta = (bs, shard_seqlen, hc, hs)
+            elif sync_tp_out:
+                flattened = output.flatten(2, 3)
+        except BaseException as exc:
+            rev_prep_exc = exc
+
+        if rev_prep_exc is not None and _is_lingbot_synced_failure(rev_prep_exc):
+            raise rev_prep_exc
+
+        if sync_pre_out:
+            if _lingbot_any_rank_failed(rev_prep_exc is not None, device=hidden_states.device):
+                _raise_lingbot_synced_failure(
+                    rev_prep_exc,
+                    "LingBot SP attention reverse exchange failed on another rank."
+                    if sync_reverse_exchange
+                    else "LingBot TP attention output preparation failed on another rank.",
+                )
+            assert output is not None
+            if sync_reverse_exchange:
+                if _projection_lease is not None:
+                    assert lease_destination is not None
+                    all_to_all_4D(output, 1, 2, self.ulysses_group, _output_destination=lease_destination)
+                    _projection_lease.mark_projection_written()
+                    return _projection_lease.finish()[0]
+                if rev_input_t is not None and rev_output_buf is not None and rev_meta is not None:
+                    torch.distributed.all_to_all_single(rev_output_buf, rev_input_t, group=self.ulysses_group)
+                    tp_out_prep_exc: BaseException | None = None
+                    try:
+                        if rev_use_sp2:
+                            _, local_tokens, heads, width = rev_meta
+                            output = (
+                                rev_output_buf.transpose(0, 1)
+                                .contiguous()
+                                .view(1, local_tokens, sp_size * heads, width)
+                            )
+                        else:
+                            bs, shard_seqlen, hc, hs = rev_meta
+                            output = (
+                                rev_output_buf.reshape(hc, shard_seqlen, bs, hs)
+                                .transpose(0, 2)
+                                .contiguous()
+                                .reshape(bs, shard_seqlen, hc, hs)
+                            )
+                        flattened = output.flatten(2, 3)
+                    except BaseException as exc:
+                        tp_out_prep_exc = exc
+                    if sync_tp_out:
+                        if _lingbot_any_rank_failed(tp_out_prep_exc is not None, device=hidden_states.device):
+                            _raise_lingbot_synced_failure(
+                                tp_out_prep_exc, "LingBot TP attention output preparation failed on another rank."
+                            )
+                    elif tp_out_prep_exc is not None:
+                        raise tp_out_prep_exc
+                else:
+                    output = SeqAllToAll4D.apply(self.ulysses_group, output, 1, 2, False)
+                    if sync_tp_out:
+                        tp_out_prep_exc = None
+                        try:
+                            flattened = output.flatten(2, 3)
+                        except BaseException as exc:
+                            tp_out_prep_exc = exc
+                        if _lingbot_any_rank_failed(tp_out_prep_exc is not None, device=hidden_states.device):
+                            _raise_lingbot_synced_failure(
+                                tp_out_prep_exc, "LingBot TP attention output preparation failed on another rank."
+                            )
+                    else:
+                        flattened = output.flatten(2, 3)
+            assert flattened is not None
+            return self.o(flattened)
+        elif rev_prep_exc is not None:
+            raise rev_prep_exc
+        else:
+            assert output is not None
+            if self.ulysses_world_size > 1:
+                if _projection_lease is not None:
+                    destination = _projection_lease.projection_input.unflatten(2, (40, 128))
+                    all_to_all_4D(output, 1, 2, self.ulysses_group, _output_destination=destination)
+                    _projection_lease.mark_projection_written()
+                    return _projection_lease.finish()[0]
+                if gather_sp2 and output.is_cuda and output.shape == (1, 4680, self.num_sp_heads, self.head_dim):
+                    output = _reverse_sp2(output, self.ulysses_group, sp_size)
+                else:
+                    output = SeqAllToAll4D.apply(self.ulysses_group, output, 1, 2, False)
         return self.o(output.flatten(2, 3))
 
 
@@ -634,6 +1058,7 @@ class LingBotCrossAttention(nn.Module):
         if num_heads % tp_size != 0:
             raise ValueError(f"num_heads={num_heads} must be divisible by tp_size={tp_size}.")
 
+        self._tp_size = tp_size
         self.dim = dim
         self.num_heads = num_heads
         self.head_dim = dim // num_heads
@@ -705,6 +1130,75 @@ class LingBotCrossAttention(nn.Module):
         *,
         cache: LingBotAttentionCache | None,
     ) -> tuple[torch.Tensor, LingBotAttentionCache]:
+        is_cuda_capturing = bool(
+            self._tp_size > 1
+            and hidden_states.device.type == "cuda"
+            and torch.cuda.is_available()
+            and torch.cuda.is_current_stream_capturing()
+        )
+        sync_tp = (
+            self._tp_size > 1
+            and torch.distributed.is_initialized()
+            and not torch.compiler.is_compiling()
+            and not is_cuda_capturing
+        )
+        if sync_tp:
+            q_prep_exc: BaseException | None = None
+            q_proj: torch.Tensor | None = None
+            try:
+                q_proj = self.q(hidden_states.to(dtype=self.norm_q.weight.dtype))
+            except BaseException as exc:
+                q_prep_exc = exc
+            if _lingbot_any_rank_failed(q_prep_exc is not None, device=hidden_states.device):
+                _raise_lingbot_synced_failure(
+                    q_prep_exc, "LingBot cross-attention query projection failed on another rank."
+                )
+            assert q_proj is not None
+            query = self.norm_q(q_proj).unflatten(2, (self.num_local_heads, self.head_dim))
+
+            if cache is None:
+                k_prep_exc: BaseException | None = None
+                k_proj: torch.Tensor | None = None
+                v_proj: torch.Tensor | None = None
+                try:
+                    if encoder_hidden_states is None:
+                        raise ValueError("encoder_hidden_states are required when the cross-attention cache is empty.")
+                    k_proj = self.k(encoder_hidden_states)
+                    v_proj = self.v(encoder_hidden_states)
+                except BaseException as exc:
+                    k_prep_exc = exc
+                if _lingbot_any_rank_failed(k_prep_exc is not None, device=hidden_states.device):
+                    _raise_lingbot_synced_failure(
+                        k_prep_exc, "LingBot cross-attention key projection failed on another rank."
+                    )
+                assert k_proj is not None and v_proj is not None
+                key = self.norm_k(k_proj).unflatten(2, (self.num_local_heads, self.head_dim))
+                value = v_proj.unflatten(2, (self.num_local_heads, self.head_dim))
+                cache = LingBotAttentionCache(
+                    key=key,
+                    value=value,
+                    end=key.shape[1],
+                    absolute_end=key.shape[1],
+                    last_start=0,
+                )
+            else:
+                key = cache.key[:, : cache.end]
+                value = cache.value[:, : cache.end]
+
+            out_prep_exc: BaseException | None = None
+            flattened: torch.Tensor | None = None
+            try:
+                output = self.attn(query, key, value)
+                flattened = output.flatten(2, 3)
+            except BaseException as exc:
+                out_prep_exc = exc
+            if _lingbot_any_rank_failed(out_prep_exc is not None, device=hidden_states.device):
+                _raise_lingbot_synced_failure(
+                    out_prep_exc, "LingBot cross-attention output preparation failed on another rank."
+                )
+            assert flattened is not None
+            return self.o(flattened), cache
+
         query = self.norm_q(self.q(hidden_states.to(dtype=self.norm_q.weight.dtype)))
         query = query.unflatten(2, (self.num_local_heads, self.head_dim))
 
@@ -817,7 +1311,28 @@ class LingBotAttentionBlock(nn.Module):
         Depends only on ``camera_hidden_states``, so a caller holding the camera trajectory fixed -- every
         denoise forward of one AR chunk does -- can build this once and pass it back through ``forward``.
         """
-        camera_features = self.cam_injector_layer2(F.silu(self.cam_injector_layer1(camera_hidden_states)))
+        tp_size_attr = getattr(self.self_attn, "_tp_size", 1)
+        is_cuda_capturing = (
+            tp_size_attr > 1
+            and camera_hidden_states.device.type == "cuda"
+            and torch.cuda.is_available()
+            and torch.cuda.is_current_stream_capturing()
+        )
+        if tp_size_attr > 1 and not torch.compiler.is_compiling() and not is_cuda_capturing:
+            cam_prep_exc: BaseException | None = None
+            cam_1: torch.Tensor | None = None
+            try:
+                cam_1 = F.silu(self.cam_injector_layer1(camera_hidden_states))
+            except BaseException as exc:
+                cam_prep_exc = exc
+            if _lingbot_any_rank_failed(cam_prep_exc is not None, device=camera_hidden_states.device):
+                _raise_lingbot_synced_failure(
+                    cam_prep_exc, "LingBot camera modulation preparation failed on another rank."
+                )
+            assert cam_1 is not None
+            camera_features = self.cam_injector_layer2(cam_1)
+        else:
+            camera_features = self.cam_injector_layer2(F.silu(self.cam_injector_layer1(camera_hidden_states)))
         camera_features = camera_features + camera_hidden_states
         return self.cam_scale_layer(camera_features), self.cam_shift_layer(camera_features)
 
@@ -836,54 +1351,100 @@ class LingBotAttentionBlock(nn.Module):
         rotary_emb: tuple[torch.Tensor, torch.Tensor],
         camera_modulation: tuple[torch.Tensor, torch.Tensor] | None = None,
         worldkv_layer: tuple[WorldKV, int] | None = None,
+        donor_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+        donor_weight: float | None = None,
+        max_donor_share: float | None = None,
+        share_cap_temperature: float = 0.5,
+        kv_capture: list[tuple[torch.Tensor, torch.Tensor]] | None = None,
     ) -> tuple[torch.Tensor, LingBotAttentionCache]:
-        batch_size, token_count, dim = hidden_states.shape
-        if (
-            timestep_projection.ndim != 4
-            or timestep_projection.shape[0] != batch_size
-            or timestep_projection.shape[2:] != (6, dim)
-        ):
-            raise ValueError("LingBot timestep projection must have shape (batch, frames or tokens, 6, dim).")
-        num_frames = timestep_projection.shape[1]
-        if num_frames == 0 or token_count % num_frames:
-            raise ValueError("LingBot timestep projection must align with hidden tokens.")
-        sp_size = self.self_attn.ulysses_world_size
-        grouped_timestep = (
-            hasattr(self.self_attn, "_sp2_weight")
-            and isinstance(self_cache, ARDiffusionPagedLayerInputs)
-            and sp_size in (2, 4)
-            and token_count == 4680 // sp_size
-            and num_frames == 3
-            and hidden_states.is_cuda
+        sp_size_attr = self.self_attn.ulysses_world_size
+        tp_size_attr = getattr(self.self_attn, "_tp_size", 1)
+        is_cuda_capturing = (
+            (sp_size_attr > 1 or tp_size_attr > 1)
+            and hidden_states.device.type == "cuda"
+            and torch.cuda.is_available()
+            and torch.cuda.is_current_stream_capturing()
         )
-        if sp_size > 1 and num_frames != token_count and not grouped_timestep:
-            raise ValueError("LingBot Ulysses requires one timestep projection per local token or frame group.")
-        tokens_per_frame = token_count // num_frames
-        # Timestep, camera, and text remain separate conditioning paths.
-        modulation = self.modulation.unsqueeze(1) + timestep_projection.float()
-        shift_msa, scale_msa, gate_msa, shift_ffn, scale_ffn, gate_ffn = modulation.chunk(6, dim=2)
-
-        # Ascend norm3 requires the residual to match its BF16 affine parameters,
-        # including in eager mode when no post-attention graph is installed.
-        use_leased_attention = hasattr(self, "_lingbot_leased_post_attention")
-        preserve_residual_dtype = hidden_states.device.type == "npu" or use_leased_attention
+        num_frames = 0
+        tokens_per_frame = 0
+        use_leased_attention = False
+        preserve_residual_dtype = False
         residual_dtype = hidden_states.dtype
-        hidden_grid = hidden_states.unflatten(1, (num_frames, tokens_per_frame))
-        norm_input = hidden_states.float() if preserve_residual_dtype else hidden_states
-        normalized = self.norm1(norm_input).float().unflatten(1, (num_frames, tokens_per_frame))
-        normalized = (normalized * (1 + scale_msa) + shift_msa).flatten(1, 2).to(self.self_attn.norm_q.weight.dtype)
+        hidden_grid: torch.Tensor | None = None
+        normalized: torch.Tensor | None = None
+        gate_msa: torch.Tensor | None = None
+        shift_ffn: torch.Tensor | None = None
+        scale_ffn: torch.Tensor | None = None
+        gate_ffn: torch.Tensor | None = None
+        camera_scale: torch.Tensor | None = None
+        camera_shift: torch.Tensor | None = None
+        block_prep_exc: BaseException | None = None
+        try:
+            batch_size, token_count, dim = hidden_states.shape
+            if (
+                timestep_projection.ndim != 4
+                or timestep_projection.shape[0] != batch_size
+                or timestep_projection.shape[2:] != (6, dim)
+            ):
+                raise ValueError("LingBot timestep projection must have shape (batch, frames or tokens, 6, dim).")
+            num_frames = timestep_projection.shape[1]
+            if num_frames == 0 or token_count % num_frames:
+                raise ValueError("LingBot timestep projection must align with hidden tokens.")
+            sp_size = self.self_attn.ulysses_world_size
+            grouped_timestep = (
+                hasattr(self.self_attn, "_sp2_weight")
+                and isinstance(self_cache, ARDiffusionPagedLayerInputs)
+                and sp_size in (2, 4)
+                and token_count == 4680 // sp_size
+                and num_frames == 3
+                and hidden_states.is_cuda
+            )
+            if sp_size > 1 and num_frames != token_count and not grouped_timestep:
+                raise ValueError("LingBot Ulysses requires one timestep projection per local token or frame group.")
+            tokens_per_frame = token_count // num_frames
+            # Timestep, camera, and text remain separate conditioning paths.
+            modulation = self.modulation.unsqueeze(1) + timestep_projection.float()
+            shift_msa, scale_msa, gate_msa, shift_ffn, scale_ffn, gate_ffn = modulation.chunk(6, dim=2)
+
+            # Ascend norm3 requires the residual to match its BF16 affine parameters,
+            # including in eager mode when no post-attention graph is installed.
+            use_leased_attention = hasattr(self, "_lingbot_leased_post_attention")
+            preserve_residual_dtype = hidden_states.device.type == "npu" or use_leased_attention
+            hidden_grid = hidden_states.unflatten(1, (num_frames, tokens_per_frame))
+            norm_input = hidden_states.float() if preserve_residual_dtype else hidden_states
+            normalized = self.norm1(norm_input).float().unflatten(1, (num_frames, tokens_per_frame))
+            normalized = (normalized * (1 + scale_msa) + shift_msa).flatten(1, 2).to(self.self_attn.norm_q.weight.dtype)
+            if use_leased_attention:
+                camera_scale, camera_shift = (
+                    self.camera_modulation(camera_hidden_states) if camera_modulation is None else camera_modulation
+                )
+        except BaseException as exc:
+            block_prep_exc = exc
+        if (sp_size_attr > 1 or tp_size_attr > 1) and not torch.compiler.is_compiling() and not is_cuda_capturing:
+            if _lingbot_any_rank_failed(block_prep_exc is not None, device=hidden_states.device):
+                _raise_lingbot_synced_failure(block_prep_exc, "LingBot block preparation failed on another rank.")
+        elif block_prep_exc is not None:
+            raise block_prep_exc
+        assert (
+            hidden_grid is not None
+            and normalized is not None
+            and gate_msa is not None
+            and shift_ffn is not None
+            and scale_ffn is not None
+            and gate_ffn is not None
+        )
+        post_context: AbstractContextManager[Lease | None]
         if use_leased_attention:
             from vllm_omni.diffusion.models.lingbot_world.leased_post_attention import acquire
 
-            camera_scale, camera_shift = (
-                self.camera_modulation(camera_hidden_states) if camera_modulation is None else camera_modulation
-            )
+            assert camera_scale is not None and camera_shift is not None
             post_context = acquire(self, hidden_states, gate_msa, camera_scale, camera_shift)
         else:
-            camera_scale = camera_shift = None
             post_context = nullcontext(None)
         with post_context as lease:
-            projection_kwargs = {"_projection_lease": lease} if lease is not None else {}
+            projection_kwargs: dict[str, Lease | tuple[WorldKV, int]] = (
+                {"_projection_lease": lease} if lease is not None else {}
+            )
             if worldkv_layer is not None:
                 projection_kwargs["worldkv_layer"] = worldkv_layer
             attention_output = self.self_attn(
@@ -893,6 +1454,11 @@ class LingBotAttentionBlock(nn.Module):
                 rotary_emb=rotary_emb,
                 sink_tokens=sink_tokens,
                 update_cache=update_cache,
+                donor_kv=donor_kv,
+                donor_weight=donor_weight,
+                max_donor_share=max_donor_share,
+                share_cap_temperature=share_cap_temperature,
+                kv_capture=kv_capture,
                 **projection_kwargs,
             )
             if lease is None:
@@ -914,11 +1480,36 @@ class LingBotAttentionBlock(nn.Module):
             # This independent tensor is the final consumer; graph views never enter long-lived state.
             hidden_states = hidden_states + attention_output
 
-        hidden_grid = hidden_states.unflatten(1, (num_frames, tokens_per_frame))
-        norm_input = hidden_states.float() if preserve_residual_dtype else hidden_states
-        normalized = self.norm2(norm_input).float().unflatten(1, (num_frames, tokens_per_frame))
-        normalized = (normalized * (1 + scale_ffn) + shift_ffn).flatten(1, 2).to(self.self_attn.norm_q.weight.dtype)
-        ffn_output = self.ffn(normalized).unflatten(1, (num_frames, tokens_per_frame))
+        if (
+            tp_size_attr > 1
+            and torch.distributed.is_initialized()
+            and not torch.compiler.is_compiling()
+            and not is_cuda_capturing
+            and isinstance(self.ffn, nn.Sequential)
+            and len(self.ffn) == 3
+        ):
+            ffn_prep_exc: BaseException | None = None
+            ffn_hidden: torch.Tensor | None = None
+            try:
+                hidden_grid = hidden_states.unflatten(1, (num_frames, tokens_per_frame))
+                norm_input = hidden_states.float() if preserve_residual_dtype else hidden_states
+                normalized = self.norm2(norm_input).float().unflatten(1, (num_frames, tokens_per_frame))
+                normalized = (
+                    (normalized * (1 + scale_ffn) + shift_ffn).flatten(1, 2).to(self.self_attn.norm_q.weight.dtype)
+                )
+                ffn_hidden = self.ffn[1](self.ffn[0](normalized))
+            except BaseException as exc:
+                ffn_prep_exc = exc
+            if _lingbot_any_rank_failed(ffn_prep_exc is not None, device=hidden_states.device):
+                _raise_lingbot_synced_failure(ffn_prep_exc, "LingBot block FFN preparation failed on another rank.")
+            assert ffn_hidden is not None
+            ffn_output = self.ffn[2](ffn_hidden).unflatten(1, (num_frames, tokens_per_frame))
+        else:
+            hidden_grid = hidden_states.unflatten(1, (num_frames, tokens_per_frame))
+            norm_input = hidden_states.float() if preserve_residual_dtype else hidden_states
+            normalized = self.norm2(norm_input).float().unflatten(1, (num_frames, tokens_per_frame))
+            normalized = (normalized * (1 + scale_ffn) + shift_ffn).flatten(1, 2).to(self.self_attn.norm_q.weight.dtype)
+            ffn_output = self.ffn(normalized).unflatten(1, (num_frames, tokens_per_frame))
         hidden_states = (hidden_grid + ffn_output * gate_ffn).flatten(1, 2)
         if preserve_residual_dtype:
             hidden_states = hidden_states.to(residual_dtype)
@@ -1014,17 +1605,20 @@ def _sinusoidal_embedding(dim: int, timestep: torch.Tensor) -> torch.Tensor:
     return torch.cat((phase.cos(), phase.sin()), dim=1)
 
 
-def _rope_axis(max_seq_len: int, dim: int, *, start: int = 0) -> tuple[torch.Tensor, torch.Tensor]:
+def _rope_axis(
+    max_seq_len: int, dim: int, *, start: int = 0, device: torch.device | str | None = None
+) -> tuple[torch.Tensor, torch.Tensor]:
     if dim == 0:
-        empty = torch.empty(max_seq_len, 0, device="cpu", dtype=torch.float64)
+        empty = torch.empty(max_seq_len, 0, device="cpu" if device is None else device, dtype=torch.float64)
         return empty, empty.clone()
     if dim % 2:
         raise ValueError(f"RoPE axis dimension must be even, got {dim}.")
     frequencies = 1.0 / torch.pow(
         10000,
-        torch.arange(0, dim, 2, device="cpu", dtype=torch.float64) / dim,
+        torch.arange(0, dim, 2, device="cpu" if device is None else device, dtype=torch.float64) / dim,
     )
-    phase = torch.outer(torch.arange(start, start + max_seq_len, device="cpu", dtype=torch.float64), frequencies)
+    positions = torch.arange(start, start + max_seq_len, device=frequencies.device, dtype=torch.float64)
+    phase = torch.outer(positions, frequencies)
     frequencies = torch.polar(torch.ones_like(phase), phase)
     return frequencies.real, frequencies.imag
 
@@ -1445,6 +2039,12 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
             sine.reshape(frames * height * width, -1).to(device=device, dtype=table_dtype),
         )
 
+    def _validate_start_frame(self, start_frame: int) -> None:
+        if not isinstance(start_frame, int) or isinstance(start_frame, bool) or start_frame < 0:
+            raise ValueError("start_frame must be a non-negative integer latent-frame offset.")
+        if start_frame % self.config.patch_size[0]:
+            raise ValueError("start_frame must align to the temporal patch size.")
+
     def _validate_inputs(
         self,
         hidden_states: torch.Tensor,
@@ -1458,8 +2058,7 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
             raise ValueError("hidden_states must be rank 5 [batch, channels, frames, height, width].")
         if hidden_states.shape[1] != self.config.in_channels:
             raise ValueError(f"hidden_states must have {self.config.in_channels} channels.")
-        if not isinstance(start_frame, int) or isinstance(start_frame, bool) or start_frame < 0:
-            raise ValueError("start_frame must be a non-negative integer latent-frame offset.")
+        self._validate_start_frame(start_frame)
         patch_frames, patch_height, patch_width = self.config.patch_size
         batch_size, _, frames, height, width = hidden_states.shape
         if frames % patch_frames or height % patch_height or width % patch_width:
@@ -1470,8 +2069,6 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
                 f"Each LingBot forward must contain exactly {self.config.num_frames_per_block} post-patch frames, "
                 f"got {post_patch_frames}."
             )
-        if start_frame % patch_frames:
-            raise ValueError("start_frame must align to the temporal patch size.")
         if encoder_hidden_states.ndim != 3:
             raise ValueError("encoder_hidden_states must be rank 3 [batch, tokens, text_dim].")
         if encoder_hidden_states.shape[0] != batch_size or encoder_hidden_states.shape[2] != self.config.text_dim:
@@ -1494,6 +2091,12 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
             cache.cross_attention
         ) != self.config.num_layers:
             raise ValueError("LingBotTransformerCache layer counts must match num_layers.")
+        if (
+            cache.self_attention
+            and isinstance(cache.self_attention[0], (ARDiffusionPagedLayerContext, ARDiffusionPagedLayerInputs))
+            and batch_size != 1
+        ):
+            raise RuntimeError("LingBot AR-Diffusion paged attention requires batch_size=1.")
         return batch_size, frames, height, width, patch_frames
 
     def _timestep_embeddings(
@@ -1549,13 +2152,34 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
                     f"expected {global_tokens} tokens of width {self.dim}, got {tuple(hidden_states.shape)}."
                 )
             return self.head(hidden_states, timestep_embedding, tokens_per_frame=None, token_offset=0)
-        hidden_states = self.head(
-            hidden_states,
-            timestep_embedding,
-            tokens_per_frame=tokens_per_frame if sp_size > 1 else None,
-            token_offset=get_sp_group().ulysses_rank * (global_tokens // sp_size) if sp_size > 1 else 0,
+        head_exc: BaseException | None = None
+        head_out: torch.Tensor | None = None
+        try:
+            head_out = self.head(
+                hidden_states,
+                timestep_embedding,
+                tokens_per_frame=tokens_per_frame if sp_size > 1 else None,
+                token_offset=get_sp_group().ulysses_rank * (global_tokens // sp_size) if sp_size > 1 else 0,
+            )
+        except BaseException as exc:
+            head_exc = exc
+        is_cuda_capturing = (
+            hidden_states.device.type == "cuda"
+            and torch.cuda.is_available()
+            and torch.cuda.is_current_stream_capturing()
         )
-        return self.sp_output_gather(hidden_states)
+        if (
+            sp_size > 1
+            and torch.distributed.is_initialized()
+            and not torch.compiler.is_compiling()
+            and not is_cuda_capturing
+        ):
+            if _lingbot_any_rank_failed(head_exc is not None, device=hidden_states.device):
+                _raise_lingbot_synced_failure(head_exc, "LingBot output head projection failed on another rank.")
+        elif head_exc is not None:
+            raise head_exc
+        assert head_out is not None
+        return self.sp_output_gather(head_out)
 
     def _unpatchify(
         self,
@@ -1580,6 +2204,100 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
         hidden_states = hidden_states.permute(0, 7, 1, 4, 2, 5, 3, 6)
         return hidden_states.flatten(6, 7).flatten(4, 5).flatten(2, 3)
 
+    def ar_diffusion_sharding(self) -> ShardingMetadata:
+        from vllm_omni.experimental.ar_diffusion.spi import ShardingMetadata
+
+        attention = self.blocks[0].self_attn
+        return ShardingMetadata(
+            sp_size=attention.ulysses_world_size,
+            sp_rank=attention.ulysses_rank,
+            tp_size=get_tensor_model_parallel_world_size(),
+            tp_rank=get_tensor_model_parallel_rank(),
+        )
+
+    def _validate_donor_kv(
+        self,
+        snapshot: BlockKVSnapshot,
+        *,
+        batch_size: int | None = None,
+        active_layers: frozenset[int] | None = None,
+        enforce_local_sp_heads: bool = True,
+    ) -> None:
+        sharding = self.ar_diffusion_sharding()
+        sharding.validate_compatible(snapshot.sharding)
+        snapshot.validate_layers()
+        if len(snapshot.layers) != len(self.blocks):
+            raise ValueError("LingBot donor K/V snapshot layer count does not match the transformer")
+        if active_layers is not None and (
+            not isinstance(active_layers, frozenset)
+            or not active_layers
+            or any(type(idx) is not int or not 0 <= idx < len(self.blocks) for idx in active_layers)
+        ):
+            raise ValueError("Invalid active donor layer selection")
+        target_layers = active_layers if active_layers is not None else range(len(self.blocks))
+        for layer_idx in target_layers:
+            donor_key, donor_value = snapshot.layers[layer_idx]
+            if donor_key.ndim != 4 or donor_value.ndim != 4 or donor_key.shape != donor_value.shape:
+                raise ValueError(f"Invalid donor K/V tensor geometry at layer {layer_idx}")
+            if batch_size is not None and donor_key.shape[0] != batch_size:
+                raise ValueError(
+                    f"Donor K/V batch size at layer {layer_idx} ({donor_key.shape[0]}) "
+                    f"does not match batch_size={batch_size}"
+                )
+            attn = getattr(self.blocks[layer_idx], "self_attn", None)
+            num_sp_heads = getattr(attn, "num_sp_heads", None)
+            if isinstance(num_sp_heads, int):
+                expected_heads = num_sp_heads
+                attn_sp_size = getattr(attn, "ulysses_world_size", None)
+                if (
+                    not enforce_local_sp_heads
+                    and isinstance(attn_sp_size, int)
+                    and sharding.sp_size > 0
+                    and (num_sp_heads * attn_sp_size) % sharding.sp_size == 0
+                ):
+                    expected_heads = (num_sp_heads * attn_sp_size) // sharding.sp_size
+                if donor_key.shape[2] != expected_heads:
+                    raise ValueError(
+                        f"Donor K/V head count at layer {layer_idx} ({donor_key.shape[2]}) "
+                        f"does not match num_sp_heads={expected_heads}"
+                    )
+            head_dim = getattr(attn, "head_dim", None)
+            if isinstance(head_dim, int) and donor_key.shape[3] != head_dim:
+                raise ValueError(
+                    f"Donor K/V head dimension at layer {layer_idx} ({donor_key.shape[3]}) "
+                    f"does not match head_dim={head_dim}"
+                )
+
+    @torch.no_grad()
+    def rebase_kv_snapshot(
+        self,
+        snapshot: BlockKVSnapshot,
+        *,
+        target_start_frame: int,
+        target_device: torch.device | str | None = None,
+    ) -> BlockKVSnapshot:
+        """Shift an isolated donor block. Same-device values are shared and must stay read-only."""
+        self._validate_start_frame(target_start_frame)
+        self._validate_start_frame(snapshot.start_frame)
+        self._validate_donor_kv(snapshot, enforce_local_sp_heads=False)
+        delta = (target_start_frame - snapshot.start_frame) // self.config.patch_size[0]
+        pairs: Iterable[tuple[torch.Tensor, torch.Tensor]] = snapshot.layers
+        if target_device is not None:
+            pairs = ((k.to(target_device), v.to(target_device)) for k, v in snapshot.layers)
+        if delta == 0:
+            return snapshot if target_device is None else replace(snapshot, layers=tuple(pairs))
+
+        from vllm_omni.diffusion.models.lingbot_world.kv_rebase import rebase_key
+
+        temporal_dim = self._rope_temporal_cosine.shape[1] * 2
+        device = target_device if target_device is not None else snapshot.layers[0][0].device
+        cos, sin = _rope_axis(1, temporal_dim, start=delta, device=device)
+        cos, sin = cos.contiguous(), sin.contiguous()
+        rotary = self.blocks[0].self_attn.rotary_embedding
+        with torch.accelerator.device_index(cos.device.index):
+            layers = tuple((rebase_key(key, cos, sin, rotary), value) for key, value in pairs)
+        return replace(snapshot, layers=layers, start_frame=target_start_frame)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -1587,11 +2305,65 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
         encoder_hidden_states: torch.Tensor,
         camera_hidden_states: torch.Tensor,
         *,
-        cache: LingBotTransformerCache,
+        cache: LingBotTransformerCache | None,
         start_frame: int,
         update_cache: bool,
         camera_modulation_cache: CameraModulationCache | None = None,
+        donor_kv: BlockKVSnapshot | None = None,
+        donor_weight: float | None = None,
+        max_donor_share: float | None = None,
+        share_cap_temperature: float = 0.5,
+        active_layers: frozenset[int] | None = None,
+        kv_capture: list[tuple[torch.Tensor, torch.Tensor]] | None = None,
     ) -> torch.Tensor:
+        prep_exc: BaseException | None = None
+        try:
+            if kv_capture is not None:
+                if update_cache:
+                    raise ValueError("LingBot K/V capture requires update_cache=False")
+                cache = LingBotTransformerCache([None] * len(self.blocks), [None] * len(self.blocks))
+                donor_kv = None
+                camera_modulation_cache = None
+            elif donor_kv is not None and donor_weight is not None and donor_weight != 0.0:
+                from vllm_omni.experimental.ar_diffusion.spi import validate_attention_weight
+
+                validate_attention_weight(donor_weight)
+                batch_size = (
+                    hidden_states.shape[0]
+                    if isinstance(hidden_states, torch.Tensor) and hidden_states.ndim >= 1
+                    else None
+                )
+                self._validate_donor_kv(donor_kv, batch_size=batch_size, active_layers=active_layers)
+            else:
+                donor_kv = None
+            if cache is None:
+                raise ValueError("LingBot transformer requires a cache outside K/V capture")
+            if not isinstance(update_cache, bool):
+                raise ValueError("update_cache must be a boolean.")
+            self._validate_inputs(
+                hidden_states,
+                timestep,
+                encoder_hidden_states,
+                camera_hidden_states,
+                cache,
+                start_frame,
+            )
+        except BaseException as exc:
+            prep_exc = exc
+        is_cuda_capturing = (
+            isinstance(hidden_states, torch.Tensor)
+            and hidden_states.device.type == "cuda"
+            and torch.cuda.is_available()
+            and torch.cuda.is_current_stream_capturing()
+        )
+        if not torch.compiler.is_compiling() and not is_cuda_capturing:
+            if _lingbot_any_rank_failed(prep_exc is not None, device=getattr(hidden_states, "device", None)):
+                _raise_lingbot_synced_failure(
+                    prep_exc, "LingBot transformer pre-collective validation failed on another rank."
+                )
+        elif prep_exc is not None:
+            raise prep_exc
+        assert cache is not None
         transaction = (
             cache.worldkv.forward(start_frame, hidden_states.shape[2], commit=update_cache)
             if cache.worldkv is not None
@@ -1607,6 +2379,12 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
                 start_frame=start_frame,
                 update_cache=update_cache,
                 camera_modulation_cache=camera_modulation_cache,
+                donor_kv=donor_kv,
+                donor_weight=donor_weight,
+                max_donor_share=max_donor_share,
+                share_cap_temperature=share_cap_temperature,
+                active_layers=active_layers,
+                kv_capture=kv_capture,
             )
 
     def _forward(
@@ -1620,6 +2398,12 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
         start_frame: int,
         update_cache: bool,
         camera_modulation_cache: CameraModulationCache | None = None,
+        donor_kv: BlockKVSnapshot | None = None,
+        donor_weight: float | None = None,
+        max_donor_share: float | None = None,
+        share_cap_temperature: float = 0.5,
+        active_layers: frozenset[int] | None = None,
+        kv_capture: list[tuple[torch.Tensor, torch.Tensor]] | None = None,
     ) -> torch.Tensor:
         if (
             torch.compiler.is_compiling()
@@ -1648,6 +2432,10 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
         # The caller owns an immutable camera condition for the lifetime of
         # CameraModulationCache (one AR block). Cache before SP sharding, so
         # every forward still passes through the same SP hooks and layouts.
+        input_device = hidden_states.device
+        is_cuda_capturing = (
+            input_device.type == "cuda" and torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+        )
         prepared = None
         if camera_modulation_cache is not None and not torch.is_grad_enabled():
             prepared = camera_modulation_cache.prepared
@@ -1660,109 +2448,162 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
             hidden_states.dtype,
             hidden_states.device,
         )
-        if prepared is not None and prepared[0] != signature:
-            raise ValueError("CameraModulationCache must be recreated for each AR block and model")
+        rotary_emb: tuple[torch.Tensor, torch.Tensor] | None = None
+        cosine: torch.Tensor | None = None
+        sine: torch.Tensor | None = None
+        timestep_embedding: torch.Tensor | None = None
+        timestep_projection: torch.Tensor | None = None
+        projected_text: torch.Tensor | None = None
+        sp_size = 1
+        global_tokens = 0
+        hidden_dim = 0
+        rope_dim = 0
+        gather_sp2 = False
+        tp_world_size = _lingbot_tp_world_size()
+        sync_tp_prep = tp_world_size > 1 and not torch.compiler.is_compiling() and not is_cuda_capturing
+        forward_prep_exc: BaseException | None = None
+        cam_hidden_1: torch.Tensor | None = None
+        cam_proj_input: torch.Tensor | None = None
+        pre_c2ws_exc: BaseException | None = None
         if prepared is None:
-            rotary_emb = self._rotary_embedding(
-                frames=patched_frames,
-                height=patched_height,
-                width=patched_width,
-                start_frame=patched_start_frame,
-                dtype=hidden_states.dtype,
-                device=hidden_states.device,
-            )
-            camera_hidden_states = self.patch_embedding_wancamctrl(camera_hidden_states)
-            camera_hidden_states = camera_hidden_states + self.c2ws_hidden_states_layer2(
-                F.silu(self.c2ws_hidden_states_layer1(camera_hidden_states))
-            )
-            if camera_modulation_cache is not None and not torch.is_grad_enabled():
-                camera_modulation_cache.prepared = (signature, rotary_emb, camera_hidden_states)
+            try:
+                rotary_emb = self._rotary_embedding(
+                    frames=patched_frames,
+                    height=patched_height,
+                    width=patched_width,
+                    start_frame=patched_start_frame,
+                    dtype=hidden_states.dtype,
+                    device=hidden_states.device,
+                )
+                cam_hidden_1 = self.patch_embedding_wancamctrl(camera_hidden_states)
+                cam_proj_input = F.silu(self.c2ws_hidden_states_layer1(cam_hidden_1))
+            except BaseException as exc:
+                pre_c2ws_exc = exc
         else:
-            _, rotary_emb, camera_hidden_states = prepared
-        hidden_states = self.patch_embedding(hidden_states).flatten(2).transpose(1, 2)
-        if hidden_states.shape != camera_hidden_states.shape:
-            raise ValueError("Patched video and camera token shapes must match.")
+            try:
+                if prepared[0] != signature:
+                    raise ValueError("CameraModulationCache must be recreated for each AR block and model")
+                _, rotary_emb, camera_hidden_states = prepared
+            except BaseException as exc:
+                pre_c2ws_exc = exc
+        if sync_tp_prep:
+            if _lingbot_any_rank_failed(pre_c2ws_exc is not None, device=input_device):
+                _raise_lingbot_synced_failure(
+                    pre_c2ws_exc, "LingBot transformer pre-TP preparation failed on another rank."
+                )
+        elif pre_c2ws_exc is not None:
+            forward_prep_exc = pre_c2ws_exc
+        if forward_prep_exc is None:
+            try:
+                if prepared is None:
+                    assert cam_hidden_1 is not None and cam_proj_input is not None
+                    camera_hidden_states = cam_hidden_1 + self.c2ws_hidden_states_layer2(cam_proj_input)
+                    if camera_modulation_cache is not None and not torch.is_grad_enabled():
+                        camera_modulation_cache.prepared = (signature, rotary_emb, camera_hidden_states)
+                hidden_states = self.patch_embedding(hidden_states).flatten(2).transpose(1, 2)
+                if hidden_states.shape != camera_hidden_states.shape:
+                    raise ValueError("Patched video and camera token shapes must match.")
 
-        timestep_embedding, timestep_projection = self._timestep_embeddings(
-            timestep,
-            batch_size=batch_size,
-            frames=patched_frames,
-            dtype=hidden_states.dtype,
-        )
-        projected_text = (
-            self.text_embedding(encoder_hidden_states)
-            if any(value is None for value in cache.cross_attention)
-            else None
-        )
-        if cache.self_attention and isinstance(cache.self_attention[0], ARDiffusionPagedLayerContext):
-            if batch_size != 1:
-                raise RuntimeError("LingBot AR-Diffusion paged attention requires batch_size=1.")
-            forward_context = cache.self_attention[0].forward_ctx
-            expected_seq_len = patched_frames * tokens_per_frame
-            if forward_context.seq_len != expected_seq_len:
-                raise RuntimeError(
-                    "LingBot AR-Diffusion paged context token count does not "
-                    f"match this block: {forward_context.seq_len} != "
-                    f"{expected_seq_len}."
+                timestep_embedding, timestep_projection = self._timestep_embeddings(
+                    timestep,
+                    batch_size=batch_size,
+                    frames=patched_frames,
+                    dtype=hidden_states.dtype,
                 )
-            forward_context.prepare(
-                device=hidden_states.device,
-                action_len=0,
-                query_len=hidden_states.shape[1],
-            )
-            if hasattr(self.blocks[0].self_attn, "_sp2_weight"):
-                cache.self_attention = [
-                    layer_context.to_layer_inputs(sp2_fast_path=True) for layer_context in cache.self_attention
-                ]
-            else:
-                cache.self_attention = [layer_context.to_layer_inputs() for layer_context in cache.self_attention]
-            if hidden_states.device.type == "npu":
-                # prepare() already owns these exact valid lengths on the CPU.
-                # Keep them forward-local: max_seq_len includes padded capacity.
-                lengths = (int(forward_context.query_len), int(forward_context.kv_len))
-                cache.self_attention = [entry._replace(npu_lengths=lengths) for entry in cache.self_attention]
-        sp_size = self.blocks[0].self_attn.ulysses_world_size
-        global_tokens = patched_frames * tokens_per_frame
-        hidden_dim = hidden_states.shape[-1]
-        rope_dim = rotary_emb[0].shape[-1]
-        if global_tokens % sp_size:
-            raise ValueError("LingBot Ulysses requires the token count to be divisible by its degree.")
-        gather_sp2 = hasattr(self.blocks[0].self_attn, "_sp2_weight") and isinstance(
-            cache.self_attention[0], ARDiffusionPagedLayerInputs
-        )
-        hidden_states, camera_hidden_states, timestep_projection, cosine, sine = self.sp_prepare(
-            hidden_states,
-            camera_hidden_states,
-            timestep_projection,
-            rotary_emb,
-            gather_sp2,
-        )
-        if sp_size > 1:
-            local_tokens = global_tokens // sp_size
-            expected_hidden = (batch_size, local_tokens, hidden_dim)
-            local_groups = local_tokens
-            if (
-                gather_sp2
-                and sp_size in (2, 4)
-                and patched_frames == 3
-                and tokens_per_frame == 1560
-                and hidden_states.is_cuda
-            ):
-                local_groups = 3
-            if (
-                hidden_states.shape != expected_hidden
-                or camera_hidden_states.shape != expected_hidden
-                or timestep_projection.shape != (batch_size, local_groups, 6, hidden_dim)
-                or cosine.shape != (local_tokens, rope_dim)
-                or sine.shape != (local_tokens, rope_dim)
-            ):
-                raise RuntimeError(
-                    "LingBot SP input hooks did not shard all conditioning tensors consistently; "
-                    f"expected {local_tokens} tokens per rank. Check SP hook registration and input dimensions."
+                projected_text = (
+                    self.text_embedding(encoder_hidden_states)
+                    if any(value is None for value in cache.cross_attention)
+                    else None
                 )
-        timestep_projection = self._stage_timestep_projection(timestep_projection)
-        if not gather_sp2:
-            rotary_emb = (cosine, sine)
+                if cache.self_attention and isinstance(cache.self_attention[0], ARDiffusionPagedLayerContext):
+                    if batch_size != 1:
+                        raise RuntimeError("LingBot AR-Diffusion paged attention requires batch_size=1.")
+                    forward_context = cache.self_attention[0].forward_ctx
+                    expected_seq_len = patched_frames * tokens_per_frame
+                    if forward_context.seq_len != expected_seq_len:
+                        raise RuntimeError(
+                            "LingBot AR-Diffusion paged context token count does not "
+                            f"match this block: {forward_context.seq_len} != "
+                            f"{expected_seq_len}."
+                        )
+                    forward_context.prepare(
+                        device=hidden_states.device,
+                        action_len=0,
+                        query_len=hidden_states.shape[1],
+                    )
+                    contexts = cast(Sequence[ARDiffusionPagedLayerContext], cache.self_attention)
+                    fast_path = hasattr(self.blocks[0].self_attn, "_sp2_weight")
+                    paged_inputs = [
+                        ctx.to_layer_inputs(sp2_fast_path=True) if fast_path else ctx.to_layer_inputs()
+                        for ctx in contexts
+                    ]
+                    if hidden_states.device.type == "npu":
+                        # prepare() already owns these exact valid lengths on the CPU.
+                        # Keep them forward-local: max_seq_len includes padded capacity.
+                        lengths = (int(forward_context.query_len), int(forward_context.kv_len))
+                        paged_inputs = [entry._replace(npu_lengths=lengths) for entry in paged_inputs]
+                    cache.self_attention = paged_inputs
+                sp_size = self.blocks[0].self_attn.ulysses_world_size
+                global_tokens = patched_frames * tokens_per_frame
+                hidden_dim = hidden_states.shape[-1]
+                assert rotary_emb is not None
+                rope_dim = rotary_emb[0].shape[-1]
+                if global_tokens % sp_size:
+                    raise ValueError("LingBot Ulysses requires the token count to be divisible by its degree.")
+                gather_sp2 = (
+                    hasattr(self.blocks[0].self_attn, "_sp2_weight")
+                    and bool(cache.self_attention)
+                    and isinstance(cache.self_attention[0], ARDiffusionPagedLayerInputs)
+                )
+                hidden_states, camera_hidden_states, timestep_projection, cosine, sine = self.sp_prepare(
+                    hidden_states,
+                    camera_hidden_states,
+                    timestep_projection,
+                    rotary_emb,
+                    gather_sp2,
+                )
+                if sp_size > 1:
+                    local_tokens = global_tokens // sp_size
+                    expected_hidden = (batch_size, local_tokens, hidden_dim)
+                    local_groups = local_tokens
+                    if (
+                        gather_sp2
+                        and sp_size in (2, 4)
+                        and patched_frames == 3
+                        and tokens_per_frame == 1560
+                        and hidden_states.is_cuda
+                    ):
+                        local_groups = 3
+                    if (
+                        hidden_states.shape != expected_hidden
+                        or camera_hidden_states.shape != expected_hidden
+                        or timestep_projection.shape != (batch_size, local_groups, 6, hidden_dim)
+                        or cosine.shape != (local_tokens, rope_dim)
+                        or sine.shape != (local_tokens, rope_dim)
+                    ):
+                        raise RuntimeError(
+                            "LingBot SP input hooks did not shard all conditioning tensors consistently; "
+                            f"expected {local_tokens} tokens per rank. Check SP hook registration and input dimensions."
+                        )
+                timestep_projection = self._stage_timestep_projection(timestep_projection)
+                if not gather_sp2:
+                    rotary_emb = (cosine, sine)
+            except BaseException as exc:
+                forward_prep_exc = exc
+        if not torch.compiler.is_compiling() and not is_cuda_capturing:
+            if _lingbot_any_rank_failed(forward_prep_exc is not None, device=input_device):
+                _raise_lingbot_synced_failure(
+                    forward_prep_exc, "LingBot transformer local preparation failed on another rank."
+                )
+        elif forward_prep_exc is not None:
+            raise forward_prep_exc
+        assert (
+            rotary_emb is not None
+            and cosine is not None
+            and sine is not None
+            and timestep_embedding is not None
+            and timestep_projection is not None
+        )
         compact_camera = False
         if (
             gather_sp2
@@ -1812,6 +2653,15 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
                 sink_tokens=sink_tokens,
                 update_cache=update_cache,
                 rotary_emb=rotary_emb,
+                donor_kv=(
+                    donor_kv.layers[index]
+                    if donor_kv is not None and (active_layers is None or index in active_layers)
+                    else None
+                ),
+                donor_weight=donor_weight,
+                max_donor_share=max_donor_share,
+                share_cap_temperature=share_cap_temperature,
+                kv_capture=kv_capture,
             )
             cache.cross_attention[index] = cross_cache
 

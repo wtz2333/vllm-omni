@@ -70,6 +70,9 @@ def create_diffusion_client(
     )
 
 
+_ABORT_SEND_TIMEOUT_S = 0.5
+
+
 class StageDiffusionClient(StageClientBase):
     """Communicates with StageDiffusionProc via ZMQ for use inside the Orchestrator.
 
@@ -125,6 +128,7 @@ class StageDiffusionClient(StageClientBase):
     ) -> None:
         self._set_stage_metadata(metadata)
         self._proc_manager = proc_manager
+        self._remote_replica = proc_manager is None
         self._connect_transport(request_address, response_address)
 
         self._output_queue: asyncio.Queue[OmniRequestOutput] = asyncio.Queue()
@@ -191,6 +195,7 @@ class StageDiffusionClient(StageClientBase):
         # Background thread to detect silent process death (SIGKILL, segfault)
         # where the subprocess cannot send the ZMQ death sentinel.
         # Mirrors MPClient.start_engine_core_monitor() in vLLM.
+        assert self._proc_manager is not None
         proc = self._proc_manager.proc
         self_ref = weakref.ref(self)
 
@@ -377,8 +382,9 @@ class StageDiffusionClient(StageClientBase):
             )
         )
 
-    def _send_request(self, data: bytes) -> None:
+    def _send_request(self, data: bytes, *, timeout: float | None = None) -> None:
         # The subprocess can die before _engine_dead is set, and a blocking send to it never returns.
+        deadline = None if timeout is None else time.monotonic() + max(timeout, 0.0)
         while True:
             try:
                 self._request_socket.send(data, flags=zmq.NOBLOCK)
@@ -387,7 +393,32 @@ class StageDiffusionClient(StageClientBase):
                 if self._proc_manager is not None and not self._proc_manager.proc.is_alive():
                     self._engine_dead = True
                     raise EngineDeadError() from None
-                self._request_socket.poll(100, zmq.POLLOUT)
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(
+                            f"Timed out sending request to stage-{self.stage_id} diffusion subprocess"
+                        ) from None
+                    poll_ms = max(1, min(100, int(remaining * 1000)))
+                else:
+                    poll_ms = 100
+                self._request_socket.poll(poll_ms, zmq.POLLOUT)
+
+    async def _send_request_async(self, data: bytes, *, timeout: float | None = None) -> None:
+        deadline = None if timeout is None else time.monotonic() + max(timeout, 0.0)
+        while True:
+            try:
+                self._request_socket.send(data, flags=zmq.NOBLOCK)
+                return
+            except zmq.Again:
+                if self._proc_manager is not None and not self._proc_manager.proc.is_alive():
+                    self._engine_dead = True
+                    raise EngineDeadError() from None
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        f"Timed out sending request to stage-{self.stage_id} diffusion subprocess"
+                    ) from None
+                await asyncio.sleep(0.005)
 
     def get_diffusion_output_nowait(self) -> OmniRequestOutput | None:
         self._drain_responses()
@@ -484,19 +515,30 @@ class StageDiffusionClient(StageClientBase):
     async def abort_requests_async(self, request_ids: list[str]) -> None:
         if self._engine_dead:
             return
-        try:
-            # The subprocess can die before _engine_dead is set, and a blocking send to it never returns.
-            self._request_socket.send(
-                self._encoder.encode(
-                    {
-                        "type": "abort",
-                        "request_ids": list(request_ids),
-                    }
-                ),
-                flags=zmq.NOBLOCK,
-            )
-        except zmq.Again:
-            pass
+        payload = self._encoder.encode(
+            {
+                "type": "abort",
+                "request_ids": list(request_ids),
+            }
+        )
+        deadline = time.monotonic() + _ABORT_SEND_TIMEOUT_S
+        while True:
+            try:
+                # The subprocess can die before _engine_dead is set, and a blocking send to it never returns.
+                self._request_socket.send(payload, flags=zmq.NOBLOCK)
+                return
+            except zmq.Again:
+                if self._proc_manager is None:
+                    if not getattr(self, "_remote_replica", False):
+                        return
+                elif not self._proc_manager.proc.is_alive():
+                    self._engine_dead = True
+                    return
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        f"Timed out sending abort for {list(request_ids)} to live diffusion subprocess"
+                    ) from None
+                await asyncio.sleep(0.005)
 
     async def submit_interaction_async(
         self,
@@ -537,21 +579,22 @@ class StageDiffusionClient(StageClientBase):
 
         kwargs = kwargs or {}
         rpc_id = uuid.uuid4().hex
-        self._send_request(
-            self._encoder.encode(
-                {
-                    "type": "collective_rpc",
-                    "rpc_id": rpc_id,
-                    "method": method,
-                    "timeout": timeout,
-                    "args": list(args),
-                    "kwargs": kwargs,
-                }
-            )
+        deadline = time.monotonic() + timeout if timeout is not None else None
+        payload = self._encoder.encode(
+            {
+                "type": "collective_rpc",
+                "rpc_id": rpc_id,
+                "method": method,
+                "timeout": timeout,
+                "args": list(args),
+                "kwargs": kwargs,
+            }
         )
+        if timeout is not None:
+            await self._send_request_async(payload, timeout=timeout)
+        else:
+            await self._send_request_async(payload)
         self._pending_rpcs.add(rpc_id)
-
-        deadline = time.monotonic() + timeout if timeout else None
         # Wait for the matching RPC response, buffering result messages.
         try:
             while True:
@@ -559,12 +602,12 @@ class StageDiffusionClient(StageClientBase):
                 result = self._rpc_results.pop(rpc_id, _MISSING_RPC_RESULT)
                 if result is not _MISSING_RPC_RESULT:
                     return result
-                proc = self._proc_manager.proc
-                if self._engine_dead or not proc.is_alive():
+                proc = self._proc_manager.proc if self._proc_manager is not None else None
+                if self._engine_dead or (proc is not None and not proc.is_alive()):
                     self._engine_dead = True
+                    exit_code = None if proc is None else proc.exitcode
                     raise EngineDeadError(
-                        f"StageDiffusionProc died while waiting for "
-                        f"collective_rpc '{method}' (exit code {proc.exitcode})"
+                        f"StageDiffusionProc died while waiting for collective_rpc '{method}' (exit code {exit_code})"
                     )
                 if deadline is not None and time.monotonic() > deadline:
                     raise TimeoutError(f"collective_rpc_async '{method}' timed out after {timeout}s")

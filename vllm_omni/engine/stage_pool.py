@@ -395,6 +395,15 @@ class StagePool:
         # Kept separate from the legacy ``_request_bindings`` so the two
         # binding shapes do not collide.
         self._affinity: dict[str, str] = {}
+        self._unregistered_replica_hints: OrderedDict[str, tuple[int, int | None]] = OrderedDict()
+        self._next_replica_instance_id: int = len(self.clients) + 1
+        self._replica_instance_ids: dict[int, int] = {
+            idx: idx + 1 for idx, client in enumerate(self.clients) if client is not None
+        }
+        initial_client = self.stage_client
+        self._last_stage_type: str | None = (
+            None if initial_client is None else getattr(initial_client, "stage_type", None)
+        )
         # An owner may restart a pipeline suffix while keeping its logical
         # request open. Each physical admission then has its own worker and
         # connector namespace, independent of the stable replica binding.
@@ -423,6 +432,12 @@ class StagePool:
     def stage_type(self) -> str | None:
         client = self.stage_client
         return None if client is None else client.stage_type
+
+    @property
+    def last_stage_type(self) -> str | None:
+        client = self.stage_client
+        stage_type = None if client is None else getattr(client, "stage_type", None)
+        return stage_type or getattr(self, "_last_stage_type", None)
 
     @property
     def per_sample_kv(self) -> bool:
@@ -550,9 +565,25 @@ class StagePool:
             self._replica_metrics.append(_ReplicaMetrics())
         self.clients[replica_id] = client
         self._set_replica_address(replica_id, input_addr)
+        client_stage_type = getattr(client, "stage_type", None)
+        if client_stage_type is not None:
+            self._last_stage_type = client_stage_type
+        next_inst = getattr(self, "_next_replica_instance_id", len(self.clients) + 1)
+        self._next_replica_instance_id = next_inst + 1
+        self._replica_instance_id_map()[replica_id] = next_inst
         self._unavailable_replicas.discard(replica_id)
         self._notify_membership_changed()
         return replica_id
+
+    def _replica_instance_id_map(self) -> dict[int, int]:
+        instance_ids = getattr(self, "_replica_instance_ids", None)
+        if not isinstance(instance_ids, dict):
+            instance_ids = {}
+            self._replica_instance_ids = instance_ids
+        return instance_ids
+
+    def get_replica_instance_id(self, replica_id: int) -> int | None:
+        return self._replica_instance_id_map().get(replica_id)
 
     def remove_client(self, input_addr: str) -> Any | None:
         """Remove the client at ``input_addr``. Returns the removed client or ``None``.
@@ -564,6 +595,7 @@ class StagePool:
             return None
         client = self.clients[replica_id]
         self.clients[replica_id] = None
+        self._replica_instance_id_map().pop(replica_id, None)
         self._notify_membership_changed()
         return client
 
@@ -765,9 +797,31 @@ class StagePool:
         self._affinity.pop(request_id, None)
         self.release_binding(request_id)
 
+    def _unregistered_replica_hint_map(self) -> OrderedDict[str, tuple[int, int | None]]:
+        hints = getattr(self, "_unregistered_replica_hints", None)
+        if not isinstance(hints, OrderedDict):
+            hints = OrderedDict()
+            self._unregistered_replica_hints = hints
+        return hints
+
+    def get_unregistered_replica_hint(self, request_id: str) -> tuple[int, int | None] | None:
+        return self._unregistered_replica_hint_map().get(request_id)
+
+    def pop_unregistered_replica_hint(self, request_id: str) -> tuple[int, int | None] | None:
+        return self._unregistered_replica_hint_map().pop(request_id, None)
+
     def invalidate_addr(self, input_addr: str) -> list[str]:
         """Return requests routed to ``input_addr``, dropping their affinity rows."""
         affected: list[str] = [rid for rid, addr in self._affinity.items() if addr == input_addr]
+        replica_id = self._addr_to_replica_id.get(input_addr)
+        if replica_id is not None and affected:
+            instance_id = self.get_replica_instance_id(replica_id)
+            hints = self._unregistered_replica_hint_map()
+            for rid in affected:
+                hints[rid] = (replica_id, instance_id)
+                hints.move_to_end(rid)
+                while len(hints) > 4096:
+                    hints.popitem(last=False)
         for rid in affected:
             self._affinity.pop(rid, None)
         return affected
